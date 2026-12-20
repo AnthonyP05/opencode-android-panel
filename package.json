@@ -1,0 +1,75 @@
+{
+  "name": "opencode-android-panel",
+  "version": "0.1.0",
+  "description": "Live Android emulator and physical device side panel for OpenCode Desktop, shared by you and your coding agent over local or remote servers.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AnthonyP05/opencode-android-panel.git"
+  },
+  "homepage": "https://github.com/AnthonyP05/opencode-android-panel#readme",
+  "bugs": {
+    "url": "https://github.com/AnthonyP05/opencode-android-panel/issues"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "android",
+    "emulator",
+    "adb",
+    "scrcpy",
+    "desktop",
+    "mobile"
+  ],
+  "exports": {
+    ".": "./src/index.ts",
+    "./rpc": "./src/rpc.ts",
+    "./tui": "./src/tui.tsx",
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "files": [
+    "src",
+    "gui",
+    "skills",
+    "docs",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck:server": "tsc --noEmit -p tsconfig.json",
+    "typecheck:gui": "tsc --noEmit -p gui/tsconfig.json",
+    "typecheck": "npm run typecheck:server && npm run typecheck:gui",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm test"
+  },
+  "dependencies": {
+    "@opencode/plugin": "^2.6.3",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.18.1",
+    "typescript": "^5.7.0",
+    "vitest": "^3.2.0"
+  },
+  "peerDependencies": {
+    "@opentui/core": ">=0.8.0",
+    "@opentui/solid": ">=0.8.0",
+    "solid-js": ">=1.9.0"
+  },
+  "peerDependenciesMeta": {
+    "@opentui/core": {
+      "optional": true
+    },
+    "@opentui/solid": {
+      "optional": true
+    },
+    "solid-js": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
