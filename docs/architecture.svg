@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="440" viewBox="0 0 1040 440" fill="none">
+  <rect width="1040" height="440" rx="14" fill="#0B0C0F" stroke="#23252C" stroke-width="1"/>
+
+  <text x="32" y="38" fill="#F1F3F9" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="15" font-weight="700">opencode-android-panel — Dual-Topology Architecture</text>
+  <text x="32" y="58" fill="#8C909E" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12">One package (server + RPC + Desktop GUI 1.22 + TUI) working identically across local and remote OpenCode servers</text>
+
+  <!-- Left column: OpenCode Desktop / TUI -->
+  <rect x="32" y="84" width="290" height="324" rx="10" fill="#12141A" stroke="#292D38" stroke-width="1"/>
+  <text x="50" y="110" fill="#93C5FD" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700">OPENCODE DESKTOP (GUI 1.22)</text>
+  <text x="50" y="127" fill="#7E8290" font-family="ui-monospace, monospace" font-size="10.5">gui/plugin.toml · gui/init.js</text>
+
+  <rect x="50" y="142" width="254" height="58" rx="7" fill="#181B24" stroke="#2F3545" stroke-width="1"/>
+  <text x="64" y="162" fill="#E6E8EF" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Side Panel &amp; GPU Surface</text>
+  <text x="64" y="180" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">ui.surface · Images.UpdateEncodedAsync</text>
+  <text x="64" y="193" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">ui.canvas touch trails · Filmstrip · Tabs</text>
+
+  <rect x="50" y="212" width="254" height="56" rx="7" fill="#181B24" stroke="#2F3545" stroke-width="1"/>
+  <text x="64" y="232" fill="#E6E8EF" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">StreamController</text>
+  <text x="64" y="250" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">Local: WS (127.0.0.1) → RPC fallback</text>
+  <text x="64" y="263" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">Remote: Authenticated RPC long-poll</text>
+
+  <rect x="50" y="280" width="254" height="60" rx="7" fill="#16211C" stroke="#244B34" stroke-width="1"/>
+  <text x="64" y="300" fill="#A7F3D0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Desktop-Local ADB Bridge</text>
+  <text x="64" y="317" fill="#86EFAC" font-family="ui-monospace, monospace" font-size="10">Process.Spawn(adb) → local surface</text>
+  <text x="64" y="330" fill="#86EFAC" font-family="ui-monospace, monospace" font-size="10">bridgeCommandPoll + chunked APK pull</text>
+
+  <rect x="50" y="352" width="254" height="40" rx="7" fill="#181B24" stroke="#2F3545" stroke-width="1"/>
+  <text x="64" y="370" fill="#E6E8EF" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="600">TUI Companion (./tui)</text>
+  <text x="64" y="384" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">/android dialogs + home.footer.status</text>
+
+  <!-- Center column: OpenCode V2 Server Plugin -->
+  <rect x="382" y="84" width="320" height="324" rx="10" fill="#12141A" stroke="#292D38" stroke-width="1"/>
+  <text x="400" y="110" fill="#C4B5FD" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700">OPENCODE V2 SERVER PLUGIN</text>
+  <text x="400" y="127" fill="#7E8290" font-family="ui-monospace, monospace" font-size="10.5">src/index.ts · src/rpc.ts · src/tools/</text>
+
+  <rect x="400" y="142" width="284" height="58" rx="7" fill="#181B24" stroke="#2F3545" stroke-width="1"/>
+  <text x="414" y="162" fill="#E6E8EF" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">AndroidService &amp; Session Leases</text>
+  <text x="414" y="180" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">Exclusive leases · FIFO OperationQueue</text>
+  <text x="414" y="193" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">Protected policies · session.deleted cleanup</text>
+
+  <rect x="400" y="212" width="284" height="58" rx="7" fill="#181B24" stroke="#2F3545" stroke-width="1"/>
+  <text x="414" y="232" fill="#E6E8EF" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">3-Tier FrameHub &amp; Watchdog</text>
+  <text x="414" y="250" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">screenrecord→ffmpeg→MJPEG · raw · PNG</text>
+  <text x="414" y="263" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">SHA-256 dedupe · Filmstrip · CrashWatchdog</text>
+
+  <rect x="400" y="282" width="284" height="54" rx="7" fill="#181B24" stroke="#2F3545" stroke-width="1"/>
+  <text x="414" y="302" fill="#E6E8EF" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">15 Agent Tools + Bundled Skill</text>
+  <text x="414" y="320" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">android.* · Set-of-Marks · PNG FileContent</text>
+  <text x="414" y="331" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">ctx.permission.assert gates · Form Factors</text>
+
+  <rect x="400" y="348" width="284" height="44" rx="7" fill="#181B24" stroke="#2F3545" stroke-width="1"/>
+  <text x="414" y="368" fill="#E6E8EF" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">BridgeRegistry &amp; LocalWsServer</text>
+  <text x="414" y="383" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">timingSafeEqual auth · 48 MiB APK chunks</text>
+
+  <!-- Right column: Android Targets -->
+  <rect x="762" y="84" width="246" height="324" rx="10" fill="#12141A" stroke="#292D38" stroke-width="1"/>
+  <text x="780" y="110" fill="#86EFAC" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700">ANDROID TARGETS</text>
+  <text x="780" y="127" fill="#7E8290" font-family="ui-monospace, monospace" font-size="10.5">Server-side or Desktop-local</text>
+
+  <rect x="780" y="146" width="210" height="72" rx="7" fill="#181B24" stroke="#2F3545" stroke-width="1"/>
+  <text x="794" y="168" fill="#E6E8EF" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Android Emulators (AVDs)</text>
+  <text x="794" y="186" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">Headless boot · GPU fallback</text>
+  <text x="794" y="201" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">Snapshots · Wipe · wm presets</text>
+
+  <rect x="780" y="232" width="210" height="72" rx="7" fill="#181B24" stroke="#2F3545" stroke-width="1"/>
+  <text x="794" y="254" fill="#E6E8EF" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Physical Phones (USB/Wi-Fi)</text>
+  <text x="794" y="272" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">adb pair / connect / mDNS</text>
+  <text x="794" y="287" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">Protected serial/model guard</text>
+
+  <rect x="780" y="318" width="210" height="72" rx="7" fill="#181B24" stroke="#2F3545" stroke-width="1"/>
+  <text x="794" y="340" fill="#E6E8EF" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Workspace Builds &amp; Logs</text>
+  <text x="794" y="358" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">Gradle / Flutter / RN APKs</text>
+  <text x="794" y="373" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">aapt2 badging · logcat crash</text>
+
+  <!-- Connecting arrows -->
+  <path d="M322 184H380" stroke="#60A5FA" stroke-width="1.8"/>
+  <path d="M374 179L381 184L374 189" stroke="#60A5FA" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="352" y="176" text-anchor="middle" fill="#93C5FD" font-family="ui-monospace, monospace" font-size="9">RPC/Events</text>
+
+  <path d="M380 242H324" stroke="#A78BFA" stroke-width="1.8"/>
+  <path d="M330 237L323 242L330 247" stroke="#A78BFA" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="352" y="234" text-anchor="middle" fill="#C4B5FD" font-family="ui-monospace, monospace" font-size="9">WS / JPEG</text>
+
+  <path d="M322 310H380" stroke="#34D399" stroke-width="1.8" stroke-dasharray="4 3"/>
+  <path d="M374 305L381 310L374 315" stroke="#34D399" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="352" y="302" text-anchor="middle" fill="#6EE7B7" font-family="ui-monospace, monospace" font-size="9">BridgePoll</text>
+
+  <path d="M702 224H760" stroke="#4ADE80" stroke-width="1.8"/>
+  <path d="M754 219L761 224L754 229" stroke="#4ADE80" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="732" y="216" text-anchor="middle" fill="#86EFAC" font-family="ui-monospace, monospace" font-size="9">ADB / AVD</text>
+</svg>

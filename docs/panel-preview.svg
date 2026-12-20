@@ -1,0 +1,237 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="680" viewBox="0 0 1120 680" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1120" y2="680" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0A0A0C"/>
+      <stop offset="100%" stop-color="#111216"/>
+    </linearGradient>
+    <linearGradient id="screenGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#141824"/>
+      <stop offset="100%" stop-color="#0D1017"/>
+    </linearGradient>
+    <linearGradient id="cardGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1D2436"/>
+      <stop offset="100%" stop-color="#151A28"/>
+    </linearGradient>
+    <filter id="softShadow" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+    <clipPath id="windowClip">
+      <rect x="20" y="20" width="1080" height="640" rx="14"/>
+    </clipPath>
+    <clipPath id="phoneScreenClip">
+      <rect x="783" y="198" width="194" height="330" rx="18"/>
+    </clipPath>
+  </defs>
+
+  <!-- Canvas backdrop -->
+  <rect width="1120" height="680" fill="url(#bgGrad)"/>
+
+  <!-- Desktop App Frame -->
+  <g filter="url(#softShadow)">
+    <rect x="20" y="20" width="1080" height="640" rx="14" fill="#0B0B0D" stroke="#25262B" stroke-width="1"/>
+  </g>
+
+  <g clip-path="url(#windowClip)">
+    <!-- Window Titlebar -->
+    <rect x="20" y="20" width="1080" height="40" fill="#101114"/>
+    <line x1="20" y1="60" x2="1100" y2="60" stroke="#222328" stroke-width="1"/>
+    <!-- Traffic lights -->
+    <circle cx="42" cy="40" r="5.5" fill="#3A3B42"/>
+    <circle cx="60" cy="40" r="5.5" fill="#3A3B42"/>
+    <circle cx="78" cy="40" r="5.5" fill="#3A3B42"/>
+    <text x="104" y="44" fill="#9A9DA8" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="500">OpenCode Desktop</text>
+    <text x="234" y="44" fill="#5A5D68" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12">/</text>
+    <text x="248" y="44" fill="#E6E7EB" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="500">android-demo-app</text>
+
+    <!-- Titlebar Android Pill -->
+    <rect x="936" y="28" width="146" height="24" rx="6" fill="#181A20" stroke="#2B2E38" stroke-width="1"/>
+    <circle cx="950" cy="40" r="3.5" fill="#22C55E"/>
+    <text x="960" y="44" fill="#E4E6EC" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="500">Pixel 8 · EMU</text>
+
+    <!-- Left Chat Region (x=20..670) -->
+    <rect x="20" y="60" width="650" height="600" fill="#0B0B0D"/>
+    <line x1="670" y1="60" x2="670" y2="660" stroke="#222328" stroke-width="1"/>
+
+    <!-- User bubble -->
+    <rect x="44" y="84" width="470" height="44" rx="10" fill="#17181D" stroke="#262830" stroke-width="1"/>
+    <text x="60" y="102" fill="#ECEDF2" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12.5">Install the debug APK, tap "Continue", and check how the</text>
+    <text x="60" y="119" fill="#ECEDF2" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12.5">dashboard adapts on Foldable Unfolded.</text>
+
+    <!-- Agent Tool Calls -->
+    <rect x="44" y="146" width="596" height="30" rx="7" fill="#121318" stroke="#22242C" stroke-width="1"/>
+    <circle cx="60" cy="161" r="4" fill="#22C55E"/>
+    <text x="72" y="165" fill="#D5D7E0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">android.apk</text>
+    <text x="164" y="165" fill="#8C909E" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">install(latest: true, launch: true) → com.example.app (v1.4.2)</text>
+
+    <rect x="44" y="184" width="596" height="30" rx="7" fill="#121318" stroke="#22242C" stroke-width="1"/>
+    <circle cx="60" cy="199" r="4" fill="#22C55E"/>
+    <text x="72" y="203" fill="#D5D7E0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">android.snapshot</text>
+    <text x="196" y="203" fill="#8C909E" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">14 interactive marks (1.8 KB) · [4] Button "Continue"</text>
+
+    <rect x="44" y="222" width="596" height="30" rx="7" fill="#121318" stroke="#22242C" stroke-width="1"/>
+    <circle cx="60" cy="237" r="4" fill="#3B82F6"/>
+    <text x="72" y="241" fill="#D5D7E0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">android.tap</text>
+    <text x="164" y="241" fill="#8C909E" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">label: 4 → (540, 1980) · filmstrip #3 recorded</text>
+
+    <rect x="44" y="260" width="596" height="30" rx="7" fill="#121318" stroke="#22242C" stroke-width="1"/>
+    <circle cx="60" cy="275" r="4" fill="#22C55E"/>
+    <text x="72" y="279" fill="#D5D7E0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">android.form_factor</text>
+    <text x="218" y="279" fill="#8C909E" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">preset: "foldable-unfolded" (1856×2160 @ 420 dpi)</text>
+
+    <!-- Assistant prose -->
+    <text x="44" y="320" fill="#E6E7EB" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13">Installed <tspan font-family="ui-monospace, monospace" fill="#93C5FD">app-debug.apk</tspan>, tapped <tspan font-weight="600">[4] Continue</tspan>, and verified the layout:</text>
+    <text x="44" y="344" fill="#B5B8C4" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12.5">• Standard phone (1080×2400): single-column cards align cleanly, 0 logcat errors.</text>
+    <text x="44" y="366" fill="#B5B8C4" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12.5">• Foldable unfolded (1856×2160): two-pane navigation rail expands as expected.</text>
+    <text x="44" y="388" fill="#B5B8C4" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12.5">• Restored native display size and saved before/after frames to the filmstrip.</text>
+
+    <!-- Composer area -->
+    <rect x="44" y="534" width="602" height="104" rx="12" fill="#131419" stroke="#272932" stroke-width="1"/>
+    <!-- Composer Pill -->
+    <rect x="58" y="546" width="160" height="22" rx="11" fill="#18221D" stroke="#244B34" stroke-width="1"/>
+    <circle cx="70" cy="557" r="3" fill="#22C55E"/>
+    <text x="80" y="561" fill="#A7F3D0" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="11" font-weight="500">Pixel 8 · Android</text>
+    <rect x="226" y="546" width="142" height="22" rx="11" fill="#1A1D26" stroke="#2D3242" stroke-width="1"/>
+    <text x="238" y="561" fill="#C4C9D6" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="11">Attach screenshot</text>
+    <text x="60" y="596" fill="#6F7382" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13">Ask OpenCode to test dark mode or inspect another screen…</text>
+    <rect x="582" y="604" width="52" height="24" rx="6" fill="#E6E7EB"/>
+    <text x="594" y="620" fill="#0B0B0D" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="600">Send</text>
+
+    <!-- RIGHT SIDEBAR PANEL: Android Panel (x=670..1100, width=430) -->
+    <rect x="670" y="60" width="430" height="600" fill="#0E0F12"/>
+
+    <!-- Panel Header (40px) -->
+    <rect x="670" y="60" width="430" height="40" fill="#111216"/>
+    <line x1="670" y1="100" x2="1100" y2="100" stroke="#23252C" stroke-width="1"/>
+    <!-- Device Selector Pill -->
+    <rect x="680" y="67" width="194" height="26" rx="7" fill="#181A20" stroke="#2B2D36" stroke-width="1"/>
+    <circle cx="693" cy="80" r="3.5" fill="#22C55E"/>
+    <text x="703" y="84" fill="#EAECEF" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12" font-weight="500">Pixel 8 API 35</text>
+    <rect x="802" y="72" width="34" height="16" rx="4" fill="#232630"/>
+    <text x="808" y="83" fill="#B0B4C2" font-family="ui-monospace, monospace" font-size="9.5" font-weight="600">EMU</text>
+    <path d="M852 78L856 82L860 78" stroke="#8C909E" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Header action buttons -->
+    <rect x="882" y="68" width="24" height="24" rx="5" fill="#17191F"/>
+    <path d="M890 80A4 4 0 1 1 898 80" stroke="#B4B8C4" stroke-width="1.4" stroke-linecap="round"/>
+    <rect x="910" y="68" width="24" height="24" rx="5" fill="#17191F"/>
+    <rect x="917" y="75" width="3" height="10" rx="0.8" fill="#B4B8C4"/>
+    <rect x="923" y="75" width="3" height="10" rx="0.8" fill="#B4B8C4"/>
+    <rect x="938" y="68" width="24" height="24" rx="5" fill="#17191F"/>
+    <rect x="943" y="74" width="14" height="12" rx="1.8" stroke="#B4B8C4" stroke-width="1.3"/>
+    <line x1="950" y1="74" x2="950" y2="86" stroke="#B4B8C4" stroke-width="1.2" stroke-dasharray="2 1.5"/>
+
+    <!-- Agent Access Pill -->
+    <rect x="968" y="68" width="84" height="24" rx="12" fill="#14291E" stroke="#22543D" stroke-width="1"/>
+    <circle cx="980" cy="80" r="3" fill="#22C55E"/>
+    <text x="989" y="84" fill="#86EFAC" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="11" font-weight="500">Agent On</text>
+
+    <!-- Overflow -->
+    <rect x="1060" y="68" width="28" height="24" rx="5" fill="#17191F"/>
+    <circle cx="1068" cy="80" r="1.4" fill="#A0A4B0"/>
+    <circle cx="1074" cy="80" r="1.4" fill="#A0A4B0"/>
+    <circle cx="1080" cy="80" r="1.4" fill="#A0A4B0"/>
+
+    <!-- Mode Tabs Bar (34px) -->
+    <rect x="670" y="100" width="430" height="34" fill="#0E0F12"/>
+    <line x1="670" y1="134" x2="1100" y2="134" stroke="#22232A" stroke-width="1"/>
+    <text x="694" y="121" fill="#F0F2F7" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12" font-weight="600">Screen</text>
+    <rect x="688" y="132" width="54" height="2" fill="#60A5FA"/>
+    <text x="774" y="121" fill="#8A8E9C" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12">Apps</text>
+    <rect x="808" y="109" width="18" height="15" rx="7.5" fill="#1E2028"/>
+    <text x="814" y="120" fill="#B0B4C2" font-family="ui-monospace, monospace" font-size="10">2</text>
+    <text x="854" y="121" fill="#8A8E9C" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12">Logs</text>
+    <text x="914" y="121" fill="#8A8E9C" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12">Devices</text>
+    <rect x="974" y="109" width="114" height="17" rx="4" fill="#171B24" stroke="#273147" stroke-width="1"/>
+    <text x="982" y="121" fill="#93C5FD" font-family="ui-monospace, monospace" font-size="9.5">Standard Phone</text>
+
+    <!-- Crash-to-Chat Alert Strip (compact example banner) -->
+    <rect x="682" y="144" width="406" height="32" rx="7" fill="#231317" stroke="#6B212E" stroke-width="1"/>
+    <circle cx="696" cy="160" r="3.5" fill="#F87171"/>
+    <text x="706" y="164" fill="#FECACA" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="11" font-weight="500">NullPointerException · MainActivity.kt:84</text>
+    <rect x="968" y="149" width="112" height="22" rx="5" fill="#3B1A22" stroke="#7F293B" stroke-width="1"/>
+    <text x="978" y="164" fill="#FCA5A5" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="600">Send to chat</text>
+
+    <!-- Stage + Phone Bezel -->
+    <rect x="670" y="184" width="430" height="356" fill="#0B0C0F"/>
+    <!-- Bezel -->
+    <rect x="774" y="189" width="212" height="348" rx="25" fill="#17191F" stroke="#2D303A" stroke-width="1.2"/>
+    <!-- Screen inside bezel -->
+    <g clip-path="url(#phoneScreenClip)">
+      <rect x="783" y="198" width="194" height="330" fill="url(#screenGrad)"/>
+      <!-- Android status bar -->
+      <text x="798" y="213" fill="#CBD5E1" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="600">12:04</text>
+      <rect x="945" y="205" width="18" height="8" rx="2" stroke="#CBD5E1" stroke-width="1"/>
+      <rect x="947" y="207" width="13" height="4" rx="1" fill="#22C55E"/>
+      <!-- App header -->
+      <text x="798" y="244" fill="#F8FAFC" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700">Dashboard</text>
+      <text x="798" y="259" fill="#94A3B8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Live Android Preview</text>
+      <!-- Metric cards -->
+      <rect x="796" y="274" width="80" height="62" rx="10" fill="url(#cardGrad)" stroke="#2A344D" stroke-width="1"/>
+      <text x="806" y="294" fill="#94A3B8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9">Active</text>
+      <text x="806" y="320" fill="#F8FAFC" font-family="ui-sans-serif, system-ui, sans-serif" font-size="18" font-weight="700">128</text>
+      <rect x="884" y="274" width="80" height="62" rx="10" fill="url(#cardGrad)" stroke="#2A344D" stroke-width="1"/>
+      <text x="894" y="294" fill="#94A3B8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9">Latency</text>
+      <text x="894" y="320" fill="#4ADE80" font-family="ui-sans-serif, system-ui, sans-serif" font-size="18" font-weight="700">24ms</text>
+      <!-- List rows -->
+      <rect x="796" y="348" width="168" height="36" rx="8" fill="#171D2C" stroke="#242E45" stroke-width="1"/>
+      <circle cx="812" cy="366" r="6" fill="#3B82F6" fill-opacity="0.25"/>
+      <rect x="826" y="358" width="84" height="6" rx="3" fill="#CBD5E1"/>
+      <rect x="826" y="369" width="54" height="5" rx="2.5" fill="#64748B"/>
+      <rect x="796" y="392" width="168" height="36" rx="8" fill="#171D2C" stroke="#242E45" stroke-width="1"/>
+      <circle cx="812" cy="410" r="6" fill="#22C55E" fill-opacity="0.25"/>
+      <rect x="826" y="402" width="96" height="6" rx="3" fill="#CBD5E1"/>
+      <rect x="826" y="413" width="66" height="5" rx="2.5" fill="#64748B"/>
+
+      <!-- Primary CTA Button -->
+      <rect x="796" y="448" width="168" height="34" rx="9" fill="#3B82F6"/>
+      <text x="854" y="469" fill="#FFFFFF" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Continue</text>
+
+      <!-- Live Touch Trail Visualizer Overlay (ui.canvas) -->
+      <line x1="836" y1="382" x2="880" y2="465" stroke="#60A5FA" stroke-width="2" stroke-dasharray="4 3" opacity="0.85"/>
+      <circle cx="880" cy="465" r="16" stroke="#60A5FA" stroke-width="2" fill="#3B82F6" fill-opacity="0.22"/>
+      <circle cx="880" cy="465" r="5" fill="#93C5FD"/>
+      <rect x="898" y="454" width="44" height="16" rx="4" fill="#0F172A" stroke="#3B82F6" stroke-width="1"/>
+      <text x="904" y="465" fill="#BFDBFE" font-family="ui-monospace, monospace" font-size="9">tap #4</text>
+
+      <!-- Gesture bar -->
+      <rect x="854" y="518" width="52" height="3.5" rx="1.75" fill="#64748B"/>
+    </g>
+
+    <!-- Action Filmstrip Tray -->
+    <rect x="670" y="540" width="430" height="76" fill="#111216"/>
+    <line x1="670" y1="540" x2="1100" y2="540" stroke="#22242B" stroke-width="1"/>
+    <text x="682" y="556" fill="#8E92A0" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="600">ACTION FILMSTRIP (3)</text>
+    <!-- Filmstrip cards -->
+    <rect x="682" y="564" width="124" height="44" rx="6" fill="#181A20" stroke="#2A2D36" stroke-width="1"/>
+    <rect x="688" y="570" width="20" height="32" rx="3" fill="#1E293B" stroke="#334155" stroke-width="0.8"/>
+    <text x="716" y="582" fill="#E4E6EC" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" font-weight="500">#1 Install APK</text>
+    <text x="716" y="597" fill="#7E8290" font-family="ui-monospace, monospace" font-size="9.5">12:04:08 · agent</text>
+
+    <rect x="814" y="564" width="124" height="44" rx="6" fill="#181F2E" stroke="#3B82F6" stroke-width="1"/>
+    <rect x="820" y="570" width="20" height="32" rx="3" fill="#1E3A5F" stroke="#60A5FA" stroke-width="0.8"/>
+    <text x="848" y="582" fill="#EFF6FF" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" font-weight="600">#2 Tap Continue</text>
+    <text x="848" y="597" fill="#93C5FD" font-family="ui-monospace, monospace" font-size="9.5">12:04:11 · agent</text>
+
+    <rect x="946" y="564" width="142" height="44" rx="6" fill="#181A20" stroke="#2A2D36" stroke-width="1"/>
+    <rect x="952" y="570" width="26" height="32" rx="3" fill="#1E293B" stroke="#334155" stroke-width="0.8"/>
+    <text x="986" y="582" fill="#E4E6EC" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" font-weight="500">#3 Unfolded</text>
+    <text x="986" y="597" fill="#7E8290" font-family="ui-monospace, monospace" font-size="9.5">12:04:15 · agent</text>
+
+    <!-- Bottom Hardware Navigation Dock (44px) -->
+    <rect x="670" y="616" width="430" height="44" fill="#111216"/>
+    <line x1="670" y1="616" x2="1100" y2="616" stroke="#22242B" stroke-width="1"/>
+    <!-- Back / Home / Recents -->
+    <path d="M694 633L688 638L694 643" stroke="#C4C8D4" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="722" cy="638" r="4.8" stroke="#C4C8D4" stroke-width="1.6"/>
+    <rect x="748" y="633" width="9.5" height="9.5" rx="1.8" stroke="#C4C8D4" stroke-width="1.6"/>
+    <line x1="774" y1="629" x2="774" y2="647" stroke="#282A33" stroke-width="1"/>
+    <!-- Rotate / Power / Screenshot -->
+    <path d="M792 638A5 5 0 1 1 802 638" stroke="#C4C8D4" stroke-width="1.5" stroke-linecap="round"/>
+    <path d="M826 632V637" stroke="#C4C8D4" stroke-width="1.5" stroke-linecap="round"/>
+    <path d="M829.5 634.5A4.6 4.6 0 1 1 822.5 634.5" stroke="#C4C8D4" stroke-width="1.5" stroke-linecap="round"/>
+    <rect x="850" y="633" width="12" height="10" rx="2" stroke="#C4C8D4" stroke-width="1.4"/>
+    <circle cx="856" cy="638" r="2.2" stroke="#C4C8D4" stroke-width="1.3"/>
+    <!-- Live Stats -->
+    <text x="954" y="642" fill="#7D8190" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">18 fps · JPEG · Remote</text>
+  </g>
+</svg>
