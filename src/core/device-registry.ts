@@ -1,0 +1,404 @@
+import type { BridgeRegistry } from "../bridge/bridge-registry";
+import { evaluateDevicePolicy } from "../config/safety";
+import type { ResolvedPluginOptions } from "../options";
+import {
+  formatAvdId,
+  formatDeviceId,
+  parseDeviceId,
+  type AvdRecord,
+  type DeviceMetadata,
+  type DeviceRecord,
+  type ResolvedTools,
+} from "../types";
+import { mapWithConcurrency } from "../util/async";
+import { AndroidPanelError } from "../util/errors";
+import type { AdbClient } from "./adb/client";
+import { AdbClient as AdbClientClass } from "./adb/client";
+import {
+  getEmulatorAvdName,
+  listAdbDevices,
+  listLocalAvds,
+  type AdbDeviceRow,
+} from "./adb/discovery";
+import { fetchDeviceMetadata } from "./adb/metadata";
+import { buildSdkEnv, discoverTools } from "./tool-discovery";
+
+const SERVER_HOST_ID = "host";
+const METADATA_TTL_MS = 10_000;
+const ENRICH_CONCURRENCY = 4;
+
+export interface DeviceRegistryListOptions {
+  refresh?: boolean;
+  leases?: Map<string, { sessionID: string; leaseId: string }>;
+  signal?: AbortSignal;
+}
+
+export interface DeviceRegistryListResult {
+  devices: DeviceRecord[];
+  avds: AvdRecord[];
+  tools: ResolvedTools;
+}
+
+interface CachedMetadata {
+  metadata: DeviceMetadata;
+  at: number;
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof AndroidPanelError && err.code === "OPERATION_CANCELLED";
+}
+
+function adbSetupHint(): string {
+  return (
+    "Android Debug Bridge (adb) was not found. Install Android SDK Platform-Tools and add adb to PATH, " +
+    "set ANDROID_HOME/ANDROID_SDK_ROOT, or pass the adbPath plugin option. " +
+    "macOS: brew install --cask android-platform-tools; Linux: install adb or Android SDK platform-tools; " +
+    "Windows: install Android SDK Platform-Tools."
+  );
+}
+
+export class DeviceRegistry {
+  readonly options: ResolvedPluginOptions;
+  readonly bridgeRegistry: BridgeRegistry;
+
+  private tools: ResolvedTools | null = null;
+  private toolsPromise: Promise<ResolvedTools> | null = null;
+  private adbClient: AdbClient | null = null;
+  private adbClientPath: string | null = null;
+  private readonly metadataCache = new Map<string, CachedMetadata>();
+
+  constructor(options: ResolvedPluginOptions, bridgeRegistry: BridgeRegistry);
+  constructor(config: { options: ResolvedPluginOptions; bridgeRegistry: BridgeRegistry });
+  constructor(
+    optionsOrConfig: ResolvedPluginOptions | { options: ResolvedPluginOptions; bridgeRegistry: BridgeRegistry },
+    bridgeRegistry?: BridgeRegistry,
+  ) {
+    if (bridgeRegistry) {
+      this.options = optionsOrConfig as ResolvedPluginOptions;
+      this.bridgeRegistry = bridgeRegistry;
+    } else {
+      const config = optionsOrConfig as {
+        options: ResolvedPluginOptions;
+        bridgeRegistry: BridgeRegistry;
+      };
+      this.options = config.options;
+      this.bridgeRegistry = config.bridgeRegistry;
+    }
+  }
+
+  async getTools(forceRefresh = false): Promise<ResolvedTools> {
+    if (!forceRefresh && this.tools) return this.tools;
+    if (!forceRefresh && this.toolsPromise) return this.toolsPromise;
+
+    let promise: Promise<ResolvedTools>;
+    promise = discoverTools(this.options)
+      .then((tools) => {
+        this.tools = tools;
+        if (this.adbClientPath !== (tools.adb.path ?? null)) {
+          this.adbClient = null;
+          this.adbClientPath = null;
+        }
+        return tools;
+      })
+      .finally(() => {
+        if (this.toolsPromise === promise) this.toolsPromise = null;
+      });
+    this.toolsPromise = promise;
+    return promise;
+  }
+
+  async getAdbClient(): Promise<AdbClient> {
+    const tools = await this.getTools();
+    const adbPath = tools.adb.path;
+    if (!adbPath || tools.adb.source === "missing" || !tools.adb.runnable) {
+      throw new AndroidPanelError("ADB_NOT_FOUND", adbSetupHint());
+    }
+    if (!this.adbClient || this.adbClientPath !== adbPath) {
+      this.adbClient = new AdbClientClass(adbPath, buildSdkEnv(tools));
+      this.adbClientPath = adbPath;
+    }
+    return this.adbClient;
+  }
+
+  getCachedMetadata(deviceId: string): DeviceMetadata | undefined {
+    return this.metadataCache.get(deviceId)?.metadata;
+  }
+
+  setCachedMetadata(deviceId: string, metadata: DeviceMetadata, at: number = Date.now()): void {
+    this.metadataCache.set(deviceId, { metadata, at });
+  }
+
+  invalidateMetadata(deviceId?: string): void {
+    if (deviceId === undefined) this.metadataCache.clear();
+    else this.metadataCache.delete(deviceId);
+  }
+
+  async refreshDeviceMetadata(
+    deviceId: string,
+    signal?: AbortSignal,
+  ): Promise<DeviceMetadata | undefined> {
+    const parsed = parseDeviceId(deviceId);
+    if (!parsed || parsed.source !== "server" || !parsed.serial) return undefined;
+    const adb = await this.getAdbClient();
+    const metadata = await fetchDeviceMetadata(adb, parsed.serial, {
+      signal,
+      isEmulator: parsed.serial.startsWith("emulator-"),
+    });
+    this.metadataCache.set(deviceId, { metadata, at: Date.now() });
+    return metadata;
+  }
+
+  async listAll(opts: DeviceRegistryListOptions = {}): Promise<DeviceRegistryListResult> {
+    if (opts.signal?.aborted) {
+      throw new AndroidPanelError("OPERATION_CANCELLED", "Device listing cancelled");
+    }
+    const tools = await this.getTools(opts.refresh === true);
+    const leases = opts.leases;
+    const serverDevices: DeviceRecord[] = [];
+    const serverAvds: AvdRecord[] = [];
+    const runningAvdSerials = new Map<string, string>();
+
+    let adb: AdbClient | null = null;
+    let adbRows: AdbDeviceRow[] = [];
+    if (tools.adb.runnable && tools.adb.path) {
+      try {
+        adb = await this.getAdbClient();
+        adbRows = await listAdbDevices(adb, opts.signal);
+      } catch (err) {
+        if (opts.signal?.aborted || isAbortError(err)) throw err;
+        adbRows = [];
+      }
+    }
+
+    if (adb && adbRows.length > 0) {
+      const currentAdb = adb;
+      const enriched = await mapWithConcurrency(adbRows, ENRICH_CONCURRENCY, async (row) => {
+        const deviceId = formatDeviceId({
+          source: "server",
+          hostId: SERVER_HOST_ID,
+          serial: row.serial,
+        });
+        let metadata: DeviceMetadata | undefined;
+        let metadataAt: number | undefined;
+        let error: string | undefined;
+        const cached = this.metadataCache.get(deviceId);
+        const now = Date.now();
+
+        if (row.state === "device") {
+          if (!opts.refresh && cached && now - cached.at < METADATA_TTL_MS) {
+            metadata = cached.metadata;
+            metadataAt = cached.at;
+          } else {
+            try {
+              metadata = await fetchDeviceMetadata(currentAdb, row.serial, {
+                signal: opts.signal,
+                isEmulator: row.isEmulator,
+              });
+              metadataAt = Date.now();
+              this.metadataCache.set(deviceId, { metadata, at: metadataAt });
+            } catch (err) {
+              if (opts.signal?.aborted || isAbortError(err)) throw err;
+              if (cached) {
+                metadata = cached.metadata;
+                metadataAt = cached.at;
+              }
+              error = err instanceof Error ? err.message : String(err);
+            }
+          }
+        }
+
+        let avdName = metadata?.emulatorAvd;
+        if (
+          (row.isEmulator || row.connection === "emulator") &&
+          row.state === "device" &&
+          !avdName
+        ) {
+          try {
+            avdName = await getEmulatorAvdName(currentAdb, row.serial, opts.signal);
+          } catch (err) {
+            if (opts.signal?.aborted || isAbortError(err)) throw err;
+          }
+        }
+        if (avdName) runningAvdSerials.set(avdName, row.serial);
+
+        const modelHint = row.modelHint?.replace(/_/g, " ");
+        const policy = evaluateDevicePolicy(
+          {
+            serial: row.serial,
+            ...((metadata?.model ?? modelHint)
+              ? { model: metadata?.model ?? modelHint }
+              : {}),
+            ...(metadata?.manufacturer ? { manufacturer: metadata.manufacturer } : {}),
+            ...(avdName ? { avdName } : {}),
+          },
+          this.options,
+        );
+        const name = metadata?.model ?? modelHint ?? avdName ?? row.serial;
+        const record: DeviceRecord = {
+          id: deviceId,
+          key: { source: "server", hostId: SERVER_HOST_ID, serial: row.serial },
+          source: "server",
+          kind: row.isEmulator || row.connection === "emulator" ? "emulator" : "physical",
+          serial: row.serial,
+          name,
+          ...(avdName ? { avdName } : {}),
+          state: row.state,
+          connection: row.connection,
+          attachable: row.state === "device",
+          protected: policy.protected,
+          agentPolicy: policy.agentPolicy,
+          ownedBy: leases?.get(deviceId) ?? leases?.get(row.serial) ?? null,
+          ...(metadata ? { metadata } : {}),
+          ...(metadataAt !== undefined ? { metadataAt } : {}),
+          ...(error ? { error } : {}),
+        };
+        return record;
+      });
+      serverDevices.push(...enriched);
+    }
+
+    const emulatorPath = tools.emulator.runnable ? tools.emulator.path : undefined;
+    let localAvds: Array<{
+      name: string;
+      apiLevel?: number;
+      target?: string;
+      deviceProfile?: string;
+      abi?: string;
+    }> = [];
+    try {
+      localAvds = await listLocalAvds(emulatorPath, buildSdkEnv(tools), opts.signal);
+    } catch (err) {
+      if (opts.signal?.aborted || isAbortError(err)) throw err;
+      localAvds = [];
+    }
+
+    for (const avd of localAvds) {
+      const serial = runningAvdSerials.get(avd.name);
+      const runningDevice = serial
+        ? serverDevices.find((device) => device.serial === serial)
+        : undefined;
+      const policy = evaluateDevicePolicy(
+        {
+          serial: serial ?? "",
+          avdName: avd.name,
+        },
+        this.options,
+      );
+      const record: AvdRecord = {
+        id: formatAvdId("server", SERVER_HOST_ID, avd.name),
+        name: avd.name,
+        source: "server",
+        hostId: SERVER_HOST_ID,
+        ...(avd.apiLevel !== undefined ? { apiLevel: avd.apiLevel } : {}),
+        ...(avd.target !== undefined ? { target: avd.target } : {}),
+        ...(avd.deviceProfile !== undefined ? { deviceProfile: avd.deviceProfile } : {}),
+        ...(avd.abi !== undefined ? { abi: avd.abi } : {}),
+        state: serial ? "running" : "stopped",
+        ...(serial ? { serial } : {}),
+        protected: policy.protected || runningDevice?.protected === true,
+      };
+      serverAvds.push(record);
+    }
+
+    const bridgeDevices: DeviceRecord[] = this.bridgeRegistry.listDevices().map((raw) => {
+      const parsed = typeof raw.id === "string" ? parseDeviceId(raw.id) : null;
+      const hostId = raw.key?.hostId ?? parsed?.hostId ?? "bridge";
+      const serial =
+        typeof raw.serial === "string" && raw.serial.length > 0
+          ? raw.serial
+          : parsed?.serial ?? "";
+      const key =
+        raw.key && raw.key.source === "desktop"
+          ? raw.key
+          : { source: "desktop" as const, hostId, serial };
+      const id = typeof raw.id === "string" && raw.id.length > 0 ? raw.id : formatDeviceId(key);
+      const state = raw.state ?? "unknown";
+      const kind =
+        raw.kind ??
+        (serial.startsWith("emulator-") || raw.connection === "emulator"
+          ? "emulator"
+          : "physical");
+      const connection =
+        raw.connection ??
+        (serial.startsWith("emulator-")
+          ? "emulator"
+          : serial.includes("._adb-tls-") || serial.includes("._tcp")
+            ? "mdns"
+            : /^\[[0-9a-fA-F:%]+\]:\d+$/.test(serial) || /^[^:\s]+:\d+$/.test(serial)
+              ? "network"
+              : "usb");
+      const avdName =
+        typeof raw.avdName === "string" && raw.avdName.length > 0 ? raw.avdName : undefined;
+      const policy = evaluateDevicePolicy(
+        {
+          serial,
+          ...(raw.metadata?.model ? { model: raw.metadata.model } : {}),
+          ...(raw.metadata?.manufacturer
+            ? { manufacturer: raw.metadata.manufacturer }
+            : {}),
+          ...(avdName ? { avdName } : {}),
+        },
+        this.options,
+      );
+      const name =
+        typeof raw.name === "string" && raw.name.length > 0
+          ? raw.name
+          : raw.metadata?.model ?? avdName ?? (serial || id);
+      return {
+        ...raw,
+        id,
+        key,
+        source: "desktop",
+        kind,
+        serial,
+        name,
+        ...(avdName ? { avdName } : {}),
+        state,
+        connection,
+        attachable: state === "device",
+        protected: policy.protected,
+        agentPolicy: policy.agentPolicy,
+        ownedBy: leases?.get(id) ?? (serial ? leases?.get(serial) : undefined) ?? null,
+      };
+    });
+
+    const bridgeAvds: AvdRecord[] = this.bridgeRegistry.listAvds().map((raw) => {
+      const parsed = typeof raw.id === "string" ? parseDeviceId(raw.id) : null;
+      const name =
+        typeof raw.name === "string" && raw.name.length > 0
+          ? raw.name
+          : parsed?.avdName ?? (typeof raw.id === "string" ? raw.id : "avd");
+      const hostId = raw.hostId ?? parsed?.hostId ?? "bridge";
+      const id =
+        typeof raw.id === "string" && raw.id.length > 0
+          ? raw.id
+          : formatAvdId("desktop", hostId, name);
+      const serial =
+        typeof raw.serial === "string" && raw.serial.length > 0 ? raw.serial : undefined;
+      const state = raw.state ?? (serial ? "running" : "stopped");
+      const policy = evaluateDevicePolicy(
+        {
+          serial: serial ?? "",
+          avdName: name,
+        },
+        this.options,
+      );
+      return {
+        ...raw,
+        id,
+        name,
+        source: "desktop",
+        hostId,
+        state,
+        ...(serial ? { serial } : {}),
+        protected: policy.protected,
+      };
+    });
+
+    return {
+      devices: [...serverDevices, ...bridgeDevices],
+      avds: [...serverAvds, ...bridgeAvds],
+      tools,
+    };
+  }
+}
