@@ -11,22 +11,22 @@
 
   <rect x="50" y="142" width="254" height="58" rx="7" fill="#181B24" stroke="#2F3545" stroke-width="1"/>
   <text x="64" y="162" fill="#E6E8EF" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Side Panel &amp; GPU Surface</text>
-  <text x="64" y="180" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">ui.surface · Images.UpdateEncodedAsync</text>
-  <text x="64" y="193" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">ui.canvas touch trails · Filmstrip · Tabs</text>
+  <text x="64" y="180" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="9.2">ui.surface · Images.UpdateEncodedAsync</text>
+  <text x="64" y="193" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="9.2">ui.canvas trails · Filmstrip · 4 Tabs</text>
 
   <rect x="50" y="212" width="254" height="56" rx="7" fill="#181B24" stroke="#2F3545" stroke-width="1"/>
   <text x="64" y="232" fill="#E6E8EF" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">StreamController</text>
-  <text x="64" y="250" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">Local: WS (127.0.0.1) → RPC fallback</text>
-  <text x="64" y="263" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">Remote: Authenticated RPC long-poll</text>
+  <text x="64" y="250" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="9.2">Local: WS (127.0.0.1) → RPC fallback</text>
+  <text x="64" y="263" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="9.2">Remote: Authenticated RPC long-poll</text>
 
   <rect x="50" y="280" width="254" height="60" rx="7" fill="#16211C" stroke="#244B34" stroke-width="1"/>
   <text x="64" y="300" fill="#A7F3D0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">Desktop-Local ADB Bridge</text>
-  <text x="64" y="317" fill="#86EFAC" font-family="ui-monospace, monospace" font-size="10">Process.Spawn(adb) → local surface</text>
-  <text x="64" y="330" fill="#86EFAC" font-family="ui-monospace, monospace" font-size="10">bridgeCommandPoll + chunked APK pull</text>
+  <text x="64" y="317" fill="#86EFAC" font-family="ui-monospace, monospace" font-size="9.2">Process.Spawn(adb) → local surface</text>
+  <text x="64" y="330" fill="#86EFAC" font-family="ui-monospace, monospace" font-size="9.2">bridgeCommandPoll + chunked APK pull</text>
 
   <rect x="50" y="352" width="254" height="40" rx="7" fill="#181B24" stroke="#2F3545" stroke-width="1"/>
   <text x="64" y="370" fill="#E6E8EF" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="600">TUI Companion (./tui)</text>
-  <text x="64" y="384" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">/android dialogs + home.footer.status</text>
+  <text x="64" y="384" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="9.2">/android dialogs + home.footer.status</text>
 
   <!-- Center column: OpenCode V2 Server Plugin -->
   <rect x="382" y="84" width="320" height="324" rx="10" fill="#12141A" stroke="#292D38" stroke-width="1"/>
@@ -35,22 +35,22 @@
 
   <rect x="400" y="142" width="284" height="58" rx="7" fill="#181B24" stroke="#2F3545" stroke-width="1"/>
   <text x="414" y="162" fill="#E6E8EF" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">AndroidService &amp; Session Leases</text>
-  <text x="414" y="180" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">Exclusive leases · FIFO OperationQueue</text>
-  <text x="414" y="193" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">Protected policies · session.deleted cleanup</text>
+  <text x="414" y="180" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="9.2">Exclusive leases · FIFO OperationQueue</text>
+  <text x="414" y="193" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="9.2">Protected policies · session cleanup</text>
 
   <rect x="400" y="212" width="284" height="58" rx="7" fill="#181B24" stroke="#2F3545" stroke-width="1"/>
   <text x="414" y="232" fill="#E6E8EF" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">3-Tier FrameHub &amp; Watchdog</text>
-  <text x="414" y="250" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">screenrecord→ffmpeg→MJPEG · raw · PNG</text>
-  <text x="414" y="263" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">SHA-256 dedupe · Filmstrip · CrashWatchdog</text>
+  <text x="414" y="250" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="9.2">screenrecord→ffmpeg→MJPEG · raw · PNG</text>
+  <text x="414" y="263" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="9.2">SHA-256 dedupe · Filmstrip · Watchdog</text>
 
   <rect x="400" y="282" width="284" height="54" rx="7" fill="#181B24" stroke="#2F3545" stroke-width="1"/>
   <text x="414" y="302" fill="#E6E8EF" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">15 Agent Tools + Bundled Skill</text>
-  <text x="414" y="320" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">android.* · Set-of-Marks · PNG FileContent</text>
-  <text x="414" y="331" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">ctx.permission.assert gates · Form Factors</text>
+  <text x="414" y="320" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="9.2">android.* · Set-of-Marks · PNG Vision</text>
+  <text x="414" y="331" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="9.2">permission.assert gates · Form Factors</text>
 
   <rect x="400" y="348" width="284" height="44" rx="7" fill="#181B24" stroke="#2F3545" stroke-width="1"/>
   <text x="414" y="368" fill="#E6E8EF" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600">BridgeRegistry &amp; LocalWsServer</text>
-  <text x="414" y="383" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="10">timingSafeEqual auth · 48 MiB APK chunks</text>
+  <text x="414" y="383" fill="#9A9EAD" font-family="ui-monospace, monospace" font-size="9.2">timingSafeEqual auth · 48 MiB chunks</text>
 
   <!-- Right column: Android Targets -->
   <rect x="762" y="84" width="246" height="324" rx="10" fill="#12141A" stroke="#292D38" stroke-width="1"/>

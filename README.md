@@ -3,7 +3,7 @@
 A native **Android emulator and physical device side panel** for **OpenCode Desktop (V2, GUI contract `1.22`)** and **OpenCode TUI** — shared seamlessly between you and your coding agent across **local and remote** OpenCode servers.
 
 <p align="center">
-  <img src="docs/panel-preview.svg" alt="opencode-android-panel layout inside OpenCode Desktop" width="100%" />
+  <img src="docs/panel-preview.png" alt="opencode-android-panel layout inside OpenCode Desktop" width="100%" />
 </p>
 
 > *Layout preview generated directly from the `gui/panel.js` component structure and OpenCode Desktop's semantic token system. To view live in OpenCode Desktop, launch with `opencode-desktop --plugin-dir ./gui` or add the plugin to `opencode.jsonc` (see [Installation](#installation)).*
@@ -28,7 +28,7 @@ Most OpenCode Android plugins either target the deprecated Electron `.cjs` GUI f
 ## Architecture
 
 <p align="center">
-  <img src="docs/architecture.svg" alt="opencode-android-panel dual-topology architecture" width="100%" />
+  <img src="docs/architecture.png" alt="opencode-android-panel dual-topology architecture" width="100%" />
 </p>
 
 ### Three-Tier Adaptive Frame Pipeline
