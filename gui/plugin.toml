@@ -1,0 +1,21 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "android-panel"
+name = "Android Panel"
+version = "0.1.0"
+contract = "1.22"
+description = "Live Android emulator and physical device side panel for OpenCode Desktop, shared by you and your coding agent."
+entry = "init.js"
+license = "MIT"
+capabilities = ["process", "network", "server-write"]
+
+[[stores]]
+name = "settings"
+scope = "global"
+
+[[stores]]
+name = "bridge-id"
+scope = "global"
+
+[[stores]]
+name = "panel-state"
+scope = "session"
