@@ -3368,6 +3368,10 @@ function createState(env) {
     let removed = 0;
     for (const [sid, entry] of Array.from(bySession.entries())) {
       if (entry.active === true || open.has(sid)) continue;
+      // Closing a session's tab releases its device lease on the server as well.
+      if (!disposed && entry.attached === true && entry.device) {
+        void env.rpc("detach", { sessionID: sid }).catch(() => {});
+      }
       disposeSession(sid);
       removed += 1;
     }

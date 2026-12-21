@@ -1698,6 +1698,56 @@ describe("GUI panel regressions", () => {
     expect(finalState).toMatchObject({ attached: true, device: { id: deviceId, serial: SERIAL } });
   });
 
+  it("detaches the device when its session tab is closed, but keeps it when only the side panel closes", async () => {
+    const { gui, pluginHost, sessionID, renderPanel } = await setupGuiPanel("gui-tab-close-detach");
+    const panelSpec = gui.registrations.panels.find((spec) => spec.id === "main")!;
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+    const callsOf = (method: string) => gui.rpcCalls.filter((call) => call.method === method);
+
+    await pluginHost.callRpc("attach", { sessionID, serial: SERIAL });
+    await waitForAsync(async () => {
+      const state = await pluginHost.callRpc("state", { sessionID });
+      return state.attached === true && state.device?.serial === SERIAL;
+    }, 8000, "attached on the server");
+    await waitForAsync(
+      async () => Boolean(renderPanel()) && !collectUiText(renderPanel()).includes("No device attached"),
+      8000,
+      "panel shows attached",
+    );
+
+    // Closing only the side panel while the session tab stays open keeps the device attached.
+    panelSpec.onClose({ sessionId: sessionID });
+    await settle();
+    expect(callsOf("detach")).toHaveLength(0);
+    expect((await pluginHost.callRpc("state", { sessionID })).attached).toBe(true);
+
+    // Closing the session tab removes it from Sessions.Open()/Routed() and closes the panel.
+    const sessions = gui.services.Sessions;
+    const origOpen = sessions.Open;
+    const origRouted = sessions.Routed;
+    const origPanelState = gui.services.Layout.PanelState;
+    sessions.Open = () => [];
+    sessions.Routed = () => null;
+    gui.services.Layout.PanelState = () => "closed";
+    try {
+      sessions.RoutedChanged.Fire(undefined);
+      await waitForAsync(
+        async () => callsOf("detach").some((call) => call.input?.sessionID === sessionID),
+        8000,
+        "detach RPC sent on tab close",
+      );
+      await waitForAsync(
+        async () => (await pluginHost.callRpc("state", { sessionID })).attached === false,
+        8000,
+        "device detached on server",
+      );
+    } finally {
+      sessions.Open = origOpen;
+      sessions.Routed = origRouted;
+      gui.services.Layout.PanelState = origPanelState;
+    }
+  });
+
   it("shapes the bezel from a live landscape frame and maps taps into it while metadata still says portrait", async () => {
     const { env, gui, pluginHost, sessionID, renderPanel } = await setupGuiPanel("gui-live-rotation");
     // The device turned: the capture is landscape, the display metadata is still portrait.

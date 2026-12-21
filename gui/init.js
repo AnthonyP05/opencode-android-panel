@@ -192,6 +192,7 @@ module.exports = plugin.defineWindow((ctx) => {
     },
     onClose(props) {
       panel.onClose(env, props);
+      pruneClosedSessions();
     },
     onFocus(props) {
       panel.onFocus(env, props);
@@ -583,6 +584,7 @@ module.exports = plugin.defineWindow((ctx) => {
       }
       if (!visible) env.state.setEntryActive(entry.sessionId, false);
     }
+    pruneClosedSessions();
     env.redraw();
   });
 
