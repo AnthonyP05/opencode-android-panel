@@ -221,8 +221,9 @@ OpenCode allows actions that no permission rule matches. To get a prompt before 
 
 - **Local server**: a loopback WebSocket bound to `127.0.0.1`, gated by a 32-byte random token compared with `timingSafeEqual`, pushes binary frames straight into the panel's image surface. Any socket error falls back to RPC.
 - **Remote server**: the `getFrame` RPC (via `Server.RpcAsync`) long-polls by frame sequence number (`cursor`, `waitMs`), and identical frames are dropped by SHA-256 etag before they are sent.
-- **Desktop-local bridge**: Desktop spawns `adb` on your machine, renders to its own surface, and serves agent tool calls relayed through `bridgeCommandPoll` / `bridgeCommandResult`. Workspace APKs reach the bridge in chunks through `bridgeBlobGet`, up to 48 MiB.
-- **Idle**: capture stops when nobody is watching (tab hidden, panel closed, window unfocused) and resumes on focus.
+- **Desktop-local bridge**: Desktop runs the same tiered capture locally — live `screenrecord` → `ffmpeg` `mpjpeg` when local `ffmpeg` is available, raw `screencap` → `Images.UpdateRgba` (zero PNG overhead) when supported, and PNG fallback. It renders to its own surface and serves agent tool calls relayed through `bridgeCommandPoll` / `bridgeCommandResult`. Workspace APKs reach the bridge in chunks through `bridgeBlobGet`, up to 48 MiB.
+- **Foldables & rotation**: a lightweight display watcher (`cmd display get-displays`, ~20 ms) follows fold/unfold, physical rotation, and active `displayId` changes live on both server and Desktop-local streams.
+- **Idle**: capture stops when nobody is watching (tab hidden, panel closed) and resumes immediately when you return.
 
 </details>
 
@@ -258,7 +259,7 @@ Everything works with no options. To set some, switch the plugin entry to its ob
 | `stream.width` | `540` | Mirror width in pixels (`240`–`1080`, made even) |
 | `stream.jpegQuality` | `5` | `ffmpeg` MJPEG quality (`2` best … `20` smallest) |
 | `stream.maxFrameBytes` | `262144` | Frame size budget. Larger frames make the encoder shrink |
-| `stream.localMaxFps` / `remoteMaxFps` / `idleFps` | `20` / `12` / `1` | Frame-rate ceilings: local, remote, and when idle |
+| `stream.localMaxFps` / `remoteMaxFps` / `idleFps` | `20` / `20` / `1` | Frame-rate ceilings: local, remote, and idle polling |
 | `stream.captureIdleStopMs` | `15000` | Stops capture this long after the last viewer leaves |
 | `stream.localWs` | `true` | Use the loopback WebSocket when the server is local |
 | `stream.mode` | `"auto"` | `"auto"`, `"mjpeg"` or `"screencap"` |
