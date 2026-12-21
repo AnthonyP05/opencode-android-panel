@@ -10,6 +10,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import * as ts from "typescript";
 import tuiPlugin from "../src/tui.tsx";
+import { POST_ATTACH_CRASH_LOGCAT, trackCrashWatchdogs } from "./helpers/crash-watchdog.ts";
 import { createFakeAndroidEnv, type FakeAndroidEnv } from "./helpers/fake-adb.ts";
 import { createPluginHost, waitFor, type PluginHost } from "./helpers/mock-opencode.ts";
 import {
@@ -574,6 +575,8 @@ describe("live GUI ↔ real server integration", () => {
     const gui: GuiHost = createGuiHost({ env, workspaceDir: workspace, pluginHost, sessionID });
     const restoreTask = installTaskGlobal();
     cleanups.push(() => restoreTask());
+    const watchdogs = trackCrashWatchdogs();
+    cleanups.push(() => watchdogs.restore());
 
     const loaded = gui.loadPlugin();
     expect(loaded.half).toEqual({ __pluginHalf: true });
@@ -585,8 +588,13 @@ describe("live GUI ↔ real server integration", () => {
     expect(gui.registrations.commands.map((spec) => spec.id).sort()).toEqual(
       ["install-latest", "refresh", "screenshot", "settings", "toggle"].sort(),
     );
-    expect(gui.registrations.menus.map((spec) => `${spec.menu}:${spec.id}`)).toEqual(
-      expect.arrayContaining(["session.panel:android-panel", "composer.add:android-screenshot"]),
+    // The panel is listed in the session "+" menu exactly once: by AddPanel's own
+    // launcher (launcher !== false) or by one session.panel menu item, never both.
+    const sessionPanelItems = gui.registrations.menus.filter((spec) => spec.menu === "session.panel");
+    const launcherEntries = panelSpec.launcher === false ? 0 : 1;
+    expect(launcherEntries + sessionPanelItems.length).toBe(1);
+    expect(gui.registrations.menus.map((spec) => `${spec.menu}:${spec.id}`)).toContain(
+      "composer.add:android-screenshot",
     );
     expect(gui.registrations.titlebar.map((spec) => spec.id)).toEqual(["android-status"]);
     expect(gui.registrations.composerPills.map((spec) => spec.id)).toEqual(["android-pill"]);
@@ -870,10 +878,24 @@ describe("live GUI ↔ real server integration", () => {
       if (!tray) return false;
       return JSON.stringify(tray).includes("film_");
     }, 8000, "filmstrip tray rendered");
-    expect(gui.images.encoded.length).toBeGreaterThan(0);
+    // Thumbnails are fetched and decoded after the render that shows them, not during it.
+    await waitForAsync(async () => {
+      renderPanel();
+      return gui.images.encoded.length > 0;
+    }, 8000, "filmstrip thumbnails decoded");
 
-    // Crash banner renders from the live crash event/state.
+    // A crash already in the buffer at attach time is the watchdog baseline: no banner.
     switchTab("screen");
+    const watchdog = watchdogs.latest();
+    expect(watchdog.sessionID).toBe(sessionID);
+    await watchdog.checkNow();
+    await watchdog.checkNow();
+    expect(pluginHost.rpcEvents.some((event) => event.name === "crash")).toBe(false);
+    expect(findByKey(renderPanel(), "android-crash-strip")).toBeUndefined();
+
+    // A crash after attach renders the banner from the live crash event/state, toasting once.
+    env.setState({ crashLogcat: POST_ATTACH_CRASH_LOGCAT });
+    await watchdog.checkNow();
     await waitForAsync(async () => {
       const rendered = renderPanel();
       return Boolean(findByKey(rendered, "android-crash-strip"));
@@ -881,7 +903,9 @@ describe("live GUI ↔ real server integration", () => {
     tree = renderPanel();
     const crashStrip = findByKey(tree, "android-crash-strip")!;
     expect(collectUiText(crashStrip)).toContain("com.example.app");
-    expect(collectUiText(crashStrip)).toContain("IllegalStateException");
+    expect(collectUiText(crashStrip)).toContain("NullPointerException");
+    await watchdog.checkNow();
+    expect(gui.toasts.filter((toast) => toast.title === "App crash detected")).toHaveLength(1);
 
     // Settings page renders every declared entry id.
     const settingsTree = settingsPage.render(gui.view, { target: undefined });
@@ -956,6 +980,8 @@ describe("TUI wired to the real server RPC handlers", () => {
     });
     hosts.push(pluginHost);
     const sessionID = "tui-session";
+    const watchdogs = trackCrashWatchdogs();
+    cleanups.push(() => watchdogs.restore());
 
     const toasts: any[] = [];
     const alerts: any[] = [];
@@ -1126,18 +1152,30 @@ describe("TUI wired to the real server RPC handlers", () => {
     expect(installToast.message).toContain("launched");
     expect(env.getState().installedPackages).toContain("com.example.tui");
 
-    // Crash event updates TUI state, toast and footer slot.
+    // The crash already in the buffer at attach time is the watchdog baseline: no toast.
+    const watchdog = watchdogs.latest();
+    expect(watchdog.sessionID).toBe(sessionID);
+    await watchdog.checkNow();
+    await watchdog.checkNow();
+    expect(toasts.some((toast) => String(toast.title).startsWith("Android crash:"))).toBe(false);
+    expect(state.crashCount).toBe(0);
+
+    // A crash after attach updates TUI state, toast and footer slot, once.
+    env.setState({ crashLogcat: POST_ATTACH_CRASH_LOGCAT });
+    await watchdog.checkNow();
     await waitFor(
       () => toasts.some((toast) => String(toast.title).startsWith("Android crash:")),
       8000,
       "TUI crash event toast",
     );
-    expect(state.crashCount).toBeGreaterThanOrEqual(1);
+    await watchdog.checkNow();
+    expect(toasts.filter((toast) => String(toast.title).startsWith("Android crash:"))).toHaveLength(1);
+    expect(state.crashCount).toBe(1);
     await commands.get("android.crash").run();
     const crashAlert = alerts.find((alert) => String(alert.title).startsWith("Android Crash:"));
     expect(crashAlert).toBeTruthy();
-    expect(crashAlert.message).toContain("IllegalStateException");
-    expect(crashAlert.message).toContain("MainActivity.onCreate");
+    expect(crashAlert.message).toContain("NullPointerException");
+    expect(crashAlert.message).toContain("DetailActivity.onResume");
 
     // Recent logcat via the menu dialog.
     selectQueue.push(() => "logcat");
@@ -1370,6 +1408,388 @@ describe("gui/local-adb.js bridge command compatibility", () => {
       restoreTask();
       await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// GUI panel regressions
+// ---------------------------------------------------------------------------
+
+interface GuiPanelHarness {
+  env: FakeAndroidEnv;
+  pluginHost: PluginHost;
+  gui: GuiHost;
+  sessionID: string;
+  renderPanel: () => any;
+  switchTab: (mode: string) => void;
+}
+
+/** Loads the GUI against a real server on a fake device; nothing is attached yet. */
+async function setupGuiPanel(sessionID: string): Promise<GuiPanelHarness> {
+  const env = await createFakeAndroidEnv();
+  envs.push(env);
+  const workspace = path.join(env.rootDir, "workspace");
+  await fs.mkdir(workspace, { recursive: true });
+  env.setState({
+    devices: [
+      {
+        serial: SERIAL,
+        kind: "physical",
+        state: "device",
+        model: "Pixel 8",
+        manufacturer: "Google",
+        androidRelease: "15",
+        sdkInt: 35,
+        abi: "arm64-v8a",
+      },
+    ],
+    foreground: { packageName: "com.example.app", activity: ".MainActivity" },
+    pngWidth: 108,
+    pngHeight: 240,
+    ffmpegIntervalMs: 20,
+  });
+  const pluginHost = await createPluginHost({
+    env,
+    workspaceDir: workspace,
+    pluginOptions: {
+      adbPath: env.adbPath,
+      sdkPath: env.sdkRoot,
+      emulatorPath: env.emulatorPath,
+      avdmanagerPath: env.avdmanagerPath,
+      aapt2Path: env.aapt2Path,
+      ffmpegPath: env.ffmpegPath,
+      stream: { width: 240, jpegQuality: 5, localMaxFps: 10 },
+    },
+  });
+  hosts.push(pluginHost);
+  const gui = createGuiHost({ env, workspaceDir: workspace, pluginHost, sessionID });
+  const restoreTask = installTaskGlobal();
+  cleanups.push(() => restoreTask());
+  gui.loadPlugin();
+  // Runs before restoreTask (cleanups are LIFO) so the GUI winds down with `task` present.
+  cleanups.push(async () => {
+    gui.signals.disposing.Fire("quit");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  });
+  const panelSpec = gui.registrations.panels.find((spec) => spec.id === "main");
+  if (!panelSpec) throw new Error("gui/init.js did not register the main panel");
+  const props = {
+    sessionId: sessionID,
+    directory: workspace,
+    active: true,
+    placement: "side" as const,
+    width: 420,
+    height: 800,
+  };
+  const renderPanel = () => panelSpec.render(gui.view, props);
+  const switchTab = (mode: string) => {
+    const tabs = findAllUi(renderPanel(), (node) => node.type === "tabs")[0];
+    if (!tabs) throw new Error("panel tabs not rendered");
+    tabs.props.onChange({ value: mode });
+  };
+  return { env, pluginHost, gui, sessionID, renderPanel, switchTab };
+}
+
+describe("GUI panel regressions", () => {
+  it("renders every tab, the Logs filter field included, within the host's ui.field rules", async () => {
+    const { gui, renderPanel, switchTab } = await setupGuiPanel("gui-tabs-render");
+    // The rule that used to crash the Logs tab: a "filter" field takes only a numeric size.
+    expect(() => gui.ui.field({ key: "probe", variant: "filter", size: "small" })).toThrow(
+      "size must be a number, got string",
+    );
+    expect(gui.ui.field({ key: "probe", variant: "filter", size: 12 }).type).toBe("field");
+
+    for (const mode of ["screen", "apps", "devices", "logs"]) {
+      switchTab(mode);
+      const tree = renderPanel();
+      expect(findAllUi(tree, (node) => node.type === "tabs")[0]!.props.value).toBe(mode);
+      expect(findByKey(tree, "android-tab-error"), `${mode} tab error card`).toBeUndefined();
+    }
+
+    const tree = renderPanel();
+    const filter = findByKey(tree, "logs-filter")!;
+    expect(filter).toBeTruthy();
+    expect(filter.type).toBe("field");
+    expect(filter.props.editor).toBeTruthy();
+    expect(filter.props.placeholder).toBe("Filter tag, message, or package");
+    expect(filter.props.variant === "filter" && typeof filter.props.size !== "number").toBe(false);
+    expect(findByKey(tree, "logs-refresh")).toBeTruthy();
+  });
+
+  it("keeps the header, tabs and dock alive when a tab throws, with a way back to the screen", async () => {
+    const { gui, renderPanel, switchTab } = await setupGuiPanel("gui-tab-error");
+    const originalField = gui.ui.field;
+    gui.ui.field = (props?: any) => {
+      if (props?.key === "logs-filter") throw new Error("logs filter exploded");
+      return originalField(props);
+    };
+    try {
+      switchTab("logs");
+      const tree = renderPanel();
+      const card = findByKey(tree, "android-tab-error")!;
+      expect(card, "tab error card").toBeTruthy();
+      expect(card.props.role).toBe("alert");
+      const cardText = collectUiText(card);
+      expect(cardText).toContain("Something went wrong showing this tab.");
+      expect(cardText).toContain("logs filter exploded");
+      // The broken tab's content is gone; everything around it still renders.
+      expect(findByKey(tree, "logs-toolbar-1")).toBeUndefined();
+      const root = findByKey(tree, "android-panel-root")!;
+      expect(root.children.map((child) => child.props?.key)).toEqual([
+        "android-header",
+        "android-tabs-bar",
+        "android-tab-error",
+        "android-dock",
+      ]);
+      expect(findByKey(tree, "android-tabs")!.props.value).toBe("logs");
+      expect(findByKey(tree, "android-dock")!.children.length).toBeGreaterThan(0);
+
+      expect(findByKey(card, "tab-error-retry")!.props.text).toBe("Retry");
+      const back = findByKey(card, "tab-error-back")!;
+      expect(back.props.text).toBe("Back to Screen");
+      back.props.onPress();
+      const after = renderPanel();
+      expect(findByKey(after, "android-tab-error")).toBeUndefined();
+      expect(findByKey(after, "android-tabs")!.props.value).toBe("screen");
+      expect(collectUiText(after)).toContain("No device attached");
+
+      // The other tabs stay usable while the Logs tab is still broken.
+      switchTab("devices");
+      expect(findByKey(renderPanel(), "android-tab-error")).toBeUndefined();
+    } finally {
+      gui.ui.field = originalField;
+    }
+
+    // Once rendering works again, the Logs tab comes back.
+    switchTab("logs");
+    const healed = renderPanel();
+    expect(findByKey(healed, "android-tab-error")).toBeUndefined();
+    expect(findByKey(healed, "logs-filter")).toBeTruthy();
+  });
+
+  it("leaves Tab, Escape and app shortcuts to the host while the screen surface has focus", async () => {
+    const { pluginHost, sessionID, renderPanel } = await setupGuiPanel("gui-surface-keys");
+    await pluginHost.callRpc("attach", { sessionID, serial: SERIAL });
+    let surface: any = null;
+    await waitForAsync(async () => {
+      surface = findByKey(renderPanel(), "android-surface") ?? null;
+      return Boolean(surface && typeof surface.props.onKeyDown === "function");
+    }, 8000, "interactive screen surface");
+    expect(surface.type).toBe("surface");
+    expect(surface.props).toMatchObject({ focusable: true, captureKeys: false });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// GUI shared helpers
+// ---------------------------------------------------------------------------
+
+/** A PNG with `idatBytes` of image data split into `chunkBytes` IDAT chunks. */
+function syntheticPng(width: number, height: number, idatBytes: number, chunkBytes = 8192): Uint8Array {
+  const chunk = (type: string, length: number): Uint8Array => {
+    const out = new Uint8Array(12 + length);
+    new DataView(out.buffer).setUint32(0, length);
+    for (let i = 0; i < 4; i += 1) out[4 + i] = type.charCodeAt(i);
+    out.fill(0x5a, 8, 8 + length);
+    // CRCs are not verified, except IEND's fixed one.
+    if (type === "IEND") out.set([0xae, 0x42, 0x60, 0x82], 8);
+    return out;
+  };
+  const ihdr = chunk("IHDR", 13);
+  const view = new DataView(ihdr.buffer);
+  view.setUint32(8, width);
+  view.setUint32(12, height);
+  ihdr.set([8, 6, 0, 0, 0], 16);
+  const parts: Uint8Array[] = [Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), ihdr];
+  for (let left = idatBytes; left > 0; left -= chunkBytes) parts.push(chunk("IDAT", Math.min(chunkBytes, left)));
+  parts.push(chunk("IEND", 0));
+  const out = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+describe("GUI shared helpers", () => {
+  const req = createRequire(import.meta.url);
+  const encoding = req(path.join(GUI_DIR, "shared", "encoding.js"));
+  const geometry = req(path.join(GUI_DIR, "shared", "geometry.js"));
+  const localAdb = req(path.join(GUI_DIR, "local-adb.js"));
+
+  it("findPngBytes rejects truncated PNGs and walks a 2 MiB PNG's chunks in under 25 ms", () => {
+    const { findPngBytes } = encoding;
+    const small = syntheticPng(64, 142, 300, 100);
+    expect(findPngBytes(small)).toMatchObject({ width: 64, height: 142 });
+    // Truncated: inside IEND, without IEND, mid-IDAT, and right after IHDR.
+    for (const cut of [small.length - 4, small.length - 12, small.length - 60, 8 + 25]) {
+      expect(findPngBytes(small.subarray(0, cut)), `cut at ${cut}`).toBeNull();
+    }
+    const badIend = small.slice();
+    badIend[badIend.length - 1] ^= 0xff;
+    expect(findPngBytes(badIend)).toBeNull();
+
+    // A 1080x2400 screencap-sized PNG behind a line of device noise.
+    const png = syntheticPng(1080, 2400, 2 * 1024 * 1024);
+    const noise = Uint8Array.from(Array.from("WARNING: linker: unused DT entry\n", (c) => c.charCodeAt(0)));
+    const raw = new Uint8Array(noise.length + png.length);
+    raw.set(noise, 0);
+    raw.set(png, noise.length);
+
+    findPngBytes(raw); // warm-up
+    let parsed: any = null;
+    let best = Infinity;
+    for (let run = 0; run < 3; run += 1) {
+      const started = performance.now();
+      parsed = findPngBytes(raw);
+      best = Math.min(best, performance.now() - started);
+    }
+    expect(parsed).toMatchObject({ width: 1080, height: 2400 });
+    expect(parsed.bytes.length).toBe(png.length);
+    expect(parsed.bytes[0]).toBe(0x89);
+    expect(best).toBeLessThan(25);
+
+    expect(findPngBytes(raw.subarray(0, raw.length - 12))).toBeNull();
+  });
+
+  it("base64ToBytesAsync decodes multi-megabyte data in budgeted slices, yielding between them", async () => {
+    const { base64ToBytes, base64ToBytesAsync } = encoding;
+    const bytes = new Uint8Array(1024 * 1024);
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = (i * 31 + 7) & 0xff;
+    const b64 = Buffer.from(bytes).toString("base64");
+    const slices = Math.ceil(b64.length / 16384);
+    expect(slices).toBeGreaterThan(50);
+
+    // Each Date.now() advances 50 ms, so every slice overruns the default 40 ms budget.
+    let now = 1_000_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => (now += 50));
+    const previousTask = (globalThis as any).task;
+    try {
+      let yields = 0;
+      const decoded = await base64ToBytesAsync(b64, async () => {
+        yields += 1;
+      });
+      expect(Buffer.from(decoded).equals(Buffer.from(bytes))).toBe(true);
+      expect(yields).toBe(slices - 1);
+
+      // Without a yieldFn it waits on the GUI runtime's task.wait().
+      const wait = vi.fn(async () => 0);
+      (globalThis as any).task = { wait };
+      const viaTask = await base64ToBytesAsync(`data:image/png;base64,${b64}`);
+      expect(viaTask.length).toBe(bytes.length);
+      expect(wait).toHaveBeenCalledTimes(slices - 1);
+    } finally {
+      clock.mockRestore();
+      if (previousTask === undefined) delete (globalThis as any).task;
+      else (globalThis as any).task = previousTask;
+    }
+
+    // Inside the budget it never yields, and matches the synchronous decoder.
+    let idleYields = 0;
+    const quick = await base64ToBytesAsync(b64, () => {
+      idleYields += 1;
+    }, 60_000);
+    expect(idleYields).toBe(0);
+    expect(Buffer.from(quick).equals(Buffer.from(base64ToBytes(b64)))).toBe(true);
+    expect((await base64ToBytesAsync("")).length).toBe(0);
+  });
+
+  it("parseAdbDevices keeps only real device rows, skipping adb banners and errors", () => {
+    const { normalizeAdbState, parseAdbDevices } = localAdb;
+    const rows = parseAdbDevices(
+      [
+        "adb server is out of date.  killing...",
+        "* daemon not running; starting now at tcp:5037",
+        "* daemon started successfully",
+        "List of devices attached",
+        "error: protocol fault (couldn't read status): Connection reset by peer",
+        "warning: adb server version (41) doesn't match this client (39); killing...",
+        "adb: unable to connect for root: closed",
+        "cannot connect to daemon at tcp:5037: Connection refused",
+        "SER123456              device usb:1-1 product:shiba model:Pixel_8 device:shiba transport_id:1",
+        "emulator-5554          offline transport_id:2",
+        "0123456789ABCDEF       no permissions (missing udev rules? user is in the plugdev group); see [http://developer.android.com/tools/device.html] usb:3-2",
+        "192.0.2.10:5555        unauthorized transport_id:4",
+        "",
+      ].join("\r\n"),
+    );
+    expect(rows.map((row: any) => [row.serial, row.state])).toEqual([
+      ["SER123456", "device"],
+      ["emulator-5554", "offline"],
+      ["0123456789ABCDEF", "no permissions"],
+      ["192.0.2.10:5555", "unauthorized"],
+    ]);
+    expect(rows[0].tokens).toEqual({
+      usb: "1-1",
+      product: "shiba",
+      model: "Pixel_8",
+      device: "shiba",
+      transport_id: "1",
+    });
+    expect(rows[2].tokens).toEqual({ usb: "3-2" });
+    expect(normalizeAdbState(rows[2].state)).toBe("no-permissions");
+    expect(parseAdbDevices("adb server is out of date.  killing...\n* daemon started successfully\n")).toEqual([]);
+  });
+
+  it("pickAvdName refuses console banners, authentication prompts and KO replies", () => {
+    const { pickAvdName } = localAdb;
+    expect(pickAvdName("Pixel_8_API_35\r\nOK\r\n")).toBe("Pixel_8_API_35");
+    expect(
+      pickAvdName("Android Console: type 'help' for a list of commands\nOK\nPixel_Fold_API_34\nOK\n"),
+    ).toBe("Pixel_Fold_API_34");
+    expect(
+      pickAvdName(
+        [
+          "Android Console: Authentication required",
+          "Android Console: type 'auth <auth_token>' to authenticate",
+          "Android Console: you can find your <auth_token> in",
+          "'~/.emulator_console_auth_token'",
+          "OK",
+        ].join("\n"),
+      ),
+    ).toBe("");
+    expect(pickAvdName("KO: unknown command, try 'help'\n")).toBe("");
+    expect(pickAvdName("KO\nOK\n")).toBe("");
+    expect(pickAvdName("error: no emulators found\n")).toBe("");
+    expect(pickAvdName("")).toBe("");
+  });
+
+  it("parseSnapshotList reads both the `* name` list and the ID/TAG table", () => {
+    const { parseSnapshotList } = localAdb;
+    const table = [
+      "List of snapshots present on all disks:",
+      "ID        TAG                 VM SIZE                DATE       VM CLOCK",
+      "--        default_boot           1.2G 2026-12-20 10:00:00   00:05:12.345",
+      "--        before-login           1.1G 2026-12-20 11:30:00   00:12:01.002",
+      "OK",
+    ].join("\r\n");
+    expect(parseSnapshotList(table)).toEqual(["default_boot", "before-login"]);
+    expect(parseSnapshotList("* default_boot\n* clean_state\nOK\n")).toEqual(["default_boot", "clean_state"]);
+    expect(parseSnapshotList("1         snap_one               1.0G 2026-12-20 10:00:00   00:00:01.000\n")).toEqual([
+      "snap_one",
+    ]);
+    expect(parseSnapshotList("KO: no snapshots\n")).toEqual([]);
+    expect(parseSnapshotList("")).toEqual([]);
+  });
+
+  it("mapSurfaceKeyEvent types AltGr (Ctrl+Alt) text instead of treating it as a shortcut", () => {
+    const { mapSurfaceKeyEvent } = geometry;
+    const altGr = (key: string, text: string) =>
+      mapSurfaceKeyEvent({ kind: "key-down", key, ctrl: true, alt: true, text });
+    expect(altGr("q", "@")).toEqual({ kind: "type", text: "@" });
+    expect(altGr("7", "{")).toEqual({ kind: "type", text: "{" });
+    expect(altGr("e", "€")).toEqual({ kind: "type", text: "€" });
+    // Without printable text, Ctrl+Alt is not typing.
+    expect(mapSurfaceKeyEvent({ kind: "key-down", key: "q", ctrl: true, alt: true })).toBeNull();
+    expect(altGr("a", "\u0001")).toBeNull();
+    // Plain Ctrl shortcuts still map to edit keys.
+    expect(mapSurfaceKeyEvent({ kind: "key-down", key: "v", ctrl: true, text: "v" })).toEqual({
+      kind: "key",
+      key: "paste",
+    });
+    expect(mapSurfaceKeyEvent({ kind: "key-down", key: "a", ctrl: true })).toEqual({ kind: "key", key: "selectAll" });
+    expect(mapSurfaceKeyEvent({ kind: "key-up", key: "q", ctrl: true, alt: true, text: "@" })).toBeNull();
   });
 });
 

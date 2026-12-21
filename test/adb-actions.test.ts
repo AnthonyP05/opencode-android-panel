@@ -3,7 +3,8 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { resolvePluginOptions } from "../src/options.ts";
 import { discoverTools } from "../src/core/tool-discovery.ts";
-import { AdbClient } from "../src/core/adb/client.ts";
+import { AdbClient, type AdbShellOptions } from "../src/core/adb/client.ts";
+import type { RunCommandResult } from "../src/core/process-runner.ts";
 import { computeDeviceDisplay } from "../src/core/adb/metadata.ts";
 import {
   ALLOWLISTED_SHELL_COMMANDS,
@@ -132,6 +133,52 @@ function hasAdbCommand(env: FakeAndroidEnv, fragment: string): boolean {
 
 function countAdbCommands(env: FakeAndroidEnv, fragment: string): number {
   return adbLog(env).filter((line) => line.includes(fragment)).length;
+}
+
+function cmdResult(stdout: string, ok = true, stderr = ""): RunCommandResult {
+  return {
+    ok,
+    code: ok ? 0 : 1,
+    stdout,
+    stderr,
+    stdoutBuffer: Buffer.from(stdout),
+    stderrBuffer: Buffer.from(stderr),
+    timedOut: false,
+    aborted: false,
+  };
+}
+
+/**
+ * Wraps a real AdbClient so selected `shell` / `shellRaw` calls get a canned
+ * answer; an override returning undefined passes the call through to the device.
+ */
+function proxyAdb(
+  adb: AdbClient,
+  overrides: {
+    shell?: (serial: string, args: string[], opts?: AdbShellOptions) => Promise<RunCommandResult> | undefined;
+    shellRaw?: (
+      serial: string,
+      command: string,
+      opts?: AdbShellOptions,
+    ) => Promise<RunCommandResult> | undefined;
+  },
+): AdbClient {
+  return new Proxy(adb, {
+    get(target, prop) {
+      if (prop === "shell" && overrides.shell) {
+        const override = overrides.shell;
+        return (serial: string, args: string[], opts?: AdbShellOptions) =>
+          override(serial, args, opts) ?? target.shell(serial, args, opts);
+      }
+      if (prop === "shellRaw" && overrides.shellRaw) {
+        const override = overrides.shellRaw;
+        return (serial: string, command: string, opts?: AdbShellOptions) =>
+          override(serial, command, opts) ?? target.shellRaw(serial, command, opts);
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
 }
 
 function makeDevice(env: FakeAndroidEnv, extra: Record<string, unknown> = {}): void {
@@ -270,83 +317,94 @@ describe("adb input actions", () => {
     });
   });
 
-  it("uses clipboard and ADB IME fallbacks for %s and Unicode text", async () => {
+  it("types a literal %s with split input text calls and never touches the clipboard", async () => {
     const { env, adb } = await setupEnv();
     makeDevice(env);
 
+    // `input text` decodes every %s as a space, so "100%s" is typed as "100%" then "s".
     const literalPercentS = await typeText(adb, SERIAL, "100%s sure");
-    expect(literalPercentS.method).toBe("clipboard");
-    expect(hasAdbCommand(env, "cmd clipboard set-text")).toBe(true);
-    expect(hasAdbCommand(env, "shell input keyevent 279")).toBe(true);
+    expect(literalPercentS.method).toBe("input-text");
+    expect(adbLog(env).filter((line) => line.includes("shell input text"))).toEqual([
+      `-s ${SERIAL} shell input text '100%'`,
+      `-s ${SERIAL} shell input text 's%ssure'`,
+    ]);
+    expect(hasAdbCommand(env, "clipboard")).toBe(false);
+    expect(hasAdbCommand(env, "keyevent 279")).toBe(false);
+    expect(hasAdbCommand(env, "ADB_INPUT_B64")).toBe(false);
+  });
 
-    const unicode = await typeText(adb, SERIAL, "héllo 世界 🚀");
-    expect(unicode.method).toBe("clipboard");
-    expect(
-      adbLog(env).some((line) => line.includes("cmd clipboard set-text") && line.includes("héllo")),
-    ).toBe(true);
+  it("types Unicode through the ADB IME and restores the previous keyboard in finally", async () => {
+    const { env, adb } = await setupEnv();
+    makeDevice(env);
+    const PREVIOUS_IME = "com.example.keyboard/.LatinIME";
+    const isRestore = (line: string) => line.includes("ime set") && line.includes(PREVIOUS_IME);
+    // The fake device reports `null` for default_input_method; report a real keyboard instead.
+    const withKeyboard = (
+      broadcast?: (command: string) => Promise<RunCommandResult>,
+    ): AdbClient =>
+      proxyAdb(adb, {
+        shell: (_serial, args) =>
+          args.join(" ") === "settings get secure default_input_method"
+            ? Promise.resolve(cmdResult(`${PREVIOUS_IME}\n`))
+            : undefined,
+        shellRaw: (_serial, command) =>
+          broadcast && command.startsWith("am broadcast -a ADB_INPUT_B64")
+            ? broadcast(command)
+            : undefined,
+      });
 
-    // Clipboard failure falls through to the ADBKeyboard IME path.
-    const imeAdb = {
-      shell: (serial: string, args: string[], opts?: any) => adb.shell(serial, args, opts),
-      shellRaw: (serial: string, command: string, opts?: any) => {
-        if (command.includes("cmd clipboard set-text")) {
-          return Promise.resolve({
-            ok: false,
-            code: 1,
-            stdout: "",
-            stderr: "Unknown command: clipboard",
-            stdoutBuffer: Buffer.alloc(0),
-            stderrBuffer: Buffer.from("Unknown command: clipboard"),
-            timedOut: false,
-            aborted: false,
-          });
-        }
-        return adb.shellRaw(serial, command, opts);
-      },
-      assertSuccess: (result: any, context: string) => adb.assertSuccess(result, context),
-      exec: (args: string[], opts?: any) => adb.exec(args, opts),
-      execOut: (args: string[], opts: any) => adb.execOut(args, opts),
-    } as unknown as AdbClient;
+    const text = "héllo 世界 🚀";
+    const unicode = await typeText(withKeyboard(), SERIAL, text);
+    expect(unicode.method).toBe("adb-ime");
+    const log = adbLog(env);
+    const b64 = Buffer.from(text, "utf8").toString("base64");
+    const switchAt = log.findIndex(
+      (line) => line.includes("ime set") && line.includes("com.android.adbkeyboard/.AdbIME"),
+    );
+    const broadcastAt = log.findIndex(
+      (line) => line.includes("am broadcast -a ADB_INPUT_B64 --es msg") && line.includes(b64),
+    );
+    const restoreAt = log.findIndex(isRestore);
+    expect(switchAt).toBeGreaterThanOrEqual(0);
+    expect(broadcastAt).toBeGreaterThan(switchAt);
+    expect(restoreAt).toBeGreaterThan(broadcastAt);
+    expect(hasAdbCommand(env, "clipboard")).toBe(false);
 
-    const ime = await typeText(imeAdb, SERIAL, "naïve");
-    expect(ime.method).toBe("adb-ime");
-    expect(hasAdbCommand(env, "am broadcast -a ADB_INPUT_B64")).toBe(true);
+    // A failed broadcast still gives the user their keyboard back.
+    await expect(
+      typeText(
+        withKeyboard(() => Promise.resolve(cmdResult("", false, "Error: broadcast failed"))),
+        SERIAL,
+        "naïve",
+      ),
+    ).rejects.toMatchObject({ code: "TEXT_INPUT_UNSUPPORTED" });
+    expect(adbLog(env).filter(isRestore)).toHaveLength(2);
 
-    // When both fallbacks fail the typed error is TEXT_INPUT_UNSUPPORTED.
-    const deadAdb = {
-      shell: (serial: string, args: string[], opts?: any) => {
-        if (args[0] === "pm" && args[1] === "path") {
-          return Promise.resolve({
-            ok: true,
-            code: 0,
-            stdout: "",
-            stderr: "",
-            stdoutBuffer: Buffer.alloc(0),
-            stderrBuffer: Buffer.alloc(0),
-            timedOut: false,
-            aborted: false,
-          });
-        }
-        return adb.shell(serial, args, opts);
-      },
-      shellRaw: () =>
-        Promise.resolve({
-          ok: false,
-          code: 1,
-          stdout: "",
-          stderr: "unsupported",
-          stdoutBuffer: Buffer.alloc(0),
-          stderrBuffer: Buffer.from("unsupported"),
-          timedOut: false,
-          aborted: false,
+    // So does a cancellation in the middle of typing.
+    const controller = new AbortController();
+    await expect(
+      typeText(
+        withKeyboard(() => {
+          controller.abort();
+          return Promise.resolve({ ...cmdResult("", false), aborted: true });
         }),
-      assertSuccess: (result: any, context: string) => adb.assertSuccess(result, context),
-      exec: (args: string[], opts?: any) => adb.exec(args, opts),
-      execOut: (args: string[], opts: any) => adb.execOut(args, opts),
-    } as unknown as AdbClient;
-    await expect(typeText(deadAdb, SERIAL, "日本語")).rejects.toMatchObject({
+        SERIAL,
+        "日本語",
+        { signal: controller.signal },
+      ),
+    ).rejects.toMatchObject({ code: "OPERATION_CANCELLED" });
+    expect(adbLog(env).filter(isRestore)).toHaveLength(3);
+
+    // Without ADBKeyboard installed the IME is never switched and the error is typed.
+    const imeCommandsBefore = countAdbCommands(env, "shell ime ");
+    const noKeyboard = proxyAdb(adb, {
+      shell: (_serial, args) =>
+        args[0] === "pm" && args[1] === "path" ? Promise.resolve(cmdResult("")) : undefined,
+    });
+    await expect(typeText(noKeyboard, SERIAL, "日本語")).rejects.toMatchObject({
       code: "TEXT_INPUT_UNSUPPORTED",
     });
+    expect(countAdbCommands(env, "shell ime ")).toBe(imeCommandsBefore);
   });
 
   it("presses named, numeric and repeated keys and rejects invalid ones", async () => {
@@ -504,6 +562,76 @@ describe("adb input actions", () => {
     });
   });
 
+  it("rejects smuggled subcommands, lock screen changes and unredacted dumps before adb runs", async () => {
+    const { env, adb } = await setupEnv();
+    makeDevice(env);
+    env.setState({ installedPackages: ["com.example.app"] });
+    const commandsBefore = adbLog(env).length;
+
+    // One argument that the device shell would split into `pm uninstall com.example.app`.
+    await expect(
+      runAllowlistedShell(adb, SERIAL, "pm", ["uninstall com.example.app"]),
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    await expect(
+      runAllowlistedShell(adb, SERIAL, "pm", ["path com.example.app;uninstall"]),
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    // Changing the lock screen credential.
+    await expect(
+      runAllowlistedShell(adb, SERIAL, "cmd", ["lock_settings", "set-pin", "1234"]),
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    await expect(
+      runAllowlistedShell(adb, SERIAL, "cmd", ["lock_settings", "clear", "--old", "1234"]),
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    // Notification dumps keep message contents redacted, whatever the case.
+    await expect(
+      runAllowlistedShell(adb, SERIAL, "dumpsys", ["notification", "--noredact"]),
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    await expect(
+      runAllowlistedShell(adb, SERIAL, "DUMPSYS", ["notification", "--NoRedact"]),
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+
+    expect(adbLog(env)).toHaveLength(commandsBefore);
+    expect(env.getState().installedPackages).toContain("com.example.app");
+
+    // The redacted dump is still allowed (every word is single-quoted for the device shell).
+    await expect(runAllowlistedShell(adb, SERIAL, "dumpsys", ["notification"])).resolves.toBeTypeOf(
+      "string",
+    );
+    const ran = adbLog(env).slice(commandsBefore);
+    expect(ran.some((line) => line.includes("shell 'dumpsys' 'notification'"))).toBe(true);
+    expect(ran.some((line) => /noredact/i.test(line))).toBe(false);
+  });
+
+  it("rotates with wm user-rotation or the rotation settings, never wm rotation or fixed-to-user-rotation", async () => {
+    const { env, adb } = await setupEnv();
+    makeDevice(env);
+
+    await expect(setRotation(adb, SERIAL, { direction: "right" })).resolves.toEqual({ rotation: 1 });
+    await setRotation(adb, SERIAL, { direction: "left" });
+    await setRotation(adb, SERIAL, { orientation: "landscape" });
+    await setRotation(adb, SERIAL, { orientation: "portrait" });
+    await setRotation(adb, SERIAL, { orientation: "auto" });
+    expect(hasAdbCommand(env, "shell wm user-rotation lock 1")).toBe(true);
+    expect(hasAdbCommand(env, "shell wm user-rotation free")).toBe(true);
+
+    // Releases without `wm user-rotation` print "Unknown command" (exit 0): use the settings.
+    const legacy = proxyAdb(adb, {
+      shell: (_serial, args) =>
+        args[0] === "wm" && args[1] === "user-rotation"
+          ? Promise.resolve(cmdResult("Unknown command: user-rotation\n"))
+          : undefined,
+    });
+    await expect(setRotation(legacy, SERIAL, { orientation: "landscape" })).resolves.toEqual({
+      rotation: 1,
+    });
+    expect(hasAdbCommand(env, "shell settings put system accelerometer_rotation 0")).toBe(true);
+    expect(hasAdbCommand(env, "shell settings put system user_rotation 1")).toBe(true);
+
+    const log = adbLog(env);
+    expect(log.some((line) => /\bwm rotation\b/.test(line))).toBe(false);
+    expect(log.some((line) => /fixed-to-user-rotation|fix-to-user-rotation/.test(line))).toBe(false);
+  });
+
   it("captures PNG screenshots and strips warning noise", async () => {
     const { env, adb } = await setupEnv();
     makeDevice(env);
@@ -524,6 +652,57 @@ describe("adb input actions", () => {
     await expect(captureScreenshotPng(adb, SERIAL)).rejects.toMatchObject({
       code: "COMMAND_FAILED",
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// client.ts error mapping
+// ---------------------------------------------------------------------------
+
+describe("AdbClient.assertSuccess", () => {
+  const codeOf = (adb: AdbClient, result: RunCommandResult): string => {
+    try {
+      adb.assertSuccess(result, "Run");
+    } catch (err) {
+      return String((err as { code?: unknown }).code);
+    }
+    return "ok";
+  };
+
+  it("never treats device output mentioning not found or offline as a transport error", () => {
+    const adb = new AdbClient("adb");
+    const failed = (stdout: string, stderr = "") => cmdResult(stdout, false, stderr);
+
+    // Device stdout.
+    expect(codeOf(adb, failed("cat: /sdcard/missing.txt: No such file or directory\nservice 'foo' not found\n"))).toBe(
+      "COMMAND_FAILED",
+    );
+    expect(codeOf(adb, failed("device 'SER123456' not found\n"))).toBe("COMMAND_FAILED");
+    expect(codeOf(adb, failed("Bluetooth adapter is offline\nerror: device offline\n"))).toBe(
+      "COMMAND_FAILED",
+    );
+    // Device stderr relayed through adb shell.
+    expect(codeOf(adb, failed("", "/system/bin/sh: wm: not found\n"))).toBe("COMMAND_FAILED");
+    expect(codeOf(adb, failed("", "cmd: Can't find service: offline_mode\n"))).toBe("COMMAND_FAILED");
+
+    // adb's own lines are still classified.
+    expect(codeOf(adb, failed("", "adb: device 'SER123456' not found\n"))).toBe("DEVICE_NOT_FOUND");
+    expect(codeOf(adb, failed("", "adb: no devices/emulators found\n"))).toBe("DEVICE_NOT_FOUND");
+    expect(codeOf(adb, failed("", "error: device offline\n"))).toBe("DEVICE_OFFLINE");
+    expect(
+      codeOf(adb, failed("", "error: device unauthorized.\nThis adb server's $ADB_VENDOR_KEYS is not set\n")),
+    ).toBe("DEVICE_UNAUTHORIZED");
+    expect(codeOf(adb, { ...failed(""), aborted: true })).toBe("OPERATION_CANCELLED");
+    expect(codeOf(adb, { ...failed(""), timedOut: true })).toBe("OPERATION_TIMEOUT");
+    expect(adb.assertSuccess(cmdResult("fine\n"), "Run")).toBe("fine\n");
+  });
+
+  it("maps a missing device from the real adb binary to DEVICE_NOT_FOUND", async () => {
+    const { env, adb } = await setupEnv();
+    makeDevice(env);
+    const missing = await adb.shell("MISSING01", ["getprop", "ro.product.model"]);
+    expect(missing.ok).toBe(false);
+    expect(codeOf(adb, missing)).toBe("DEVICE_NOT_FOUND");
   });
 });
 
@@ -939,6 +1118,67 @@ describe("UI hierarchy dump and accessibility snapshots", () => {
     store.invalidateSession("s1");
     expect(store.get("s1", "d1", liveNow)).toBeNull();
   });
+
+  it("resolves text by match quality first, so an exact OK beats a smaller Look", () => {
+    const store = new SnapshotStore();
+    const mark = (
+      label: number,
+      text: string,
+      bounds: { x1: number; y1: number; x2: number; y2: number },
+      desc = "",
+    ): UiMark => ({
+      label,
+      role: "Button",
+      center: { x: Math.round((bounds.x1 + bounds.x2) / 2), y: Math.round((bounds.y1 + bounds.y2) / 2) },
+      node: {
+        index: label,
+        depth: 1,
+        className: "android.widget.Button",
+        shortClass: "Button",
+        text,
+        desc,
+        resourceId: "",
+        packageName: "com.example.app",
+        bounds,
+        clickable: true,
+        longClickable: false,
+        scrollable: false,
+        checkable: false,
+        checked: false,
+        editable: false,
+        enabled: true,
+        focused: false,
+        selected: false,
+        password: false,
+      },
+    });
+    store.save({
+      snapshotId: "snap_text",
+      deviceId: "d1",
+      sessionID: "s1",
+      capturedAt: Date.now(),
+      display: DEFAULT_DISPLAY,
+      rotation: 0,
+      marks: new Map<number, UiMark>([
+        [1, mark(1, "Look", { x1: 0, y1: 0, x2: 40, y2: 40 })],
+        [2, mark(2, "OK", { x1: 0, y1: 1000, x2: 1080, y2: 1200 })],
+        [3, mark(3, "OK Google", { x1: 0, y1: 500, x2: 300, y2: 600 })],
+        [4, mark(4, "", { x1: 1000, y1: 0, x2: 1080, y2: 80 }, "Close")],
+      ]),
+      text: "snapshot",
+      rawBytes: 100,
+    });
+
+    // Exact beats prefix ("OK Google") and substring ("Look"), whatever their size.
+    expect(store.resolveText("s1", "d1", "OK").label).toBe(2);
+    expect(store.resolveText("s1", "d1", "  ok ").label).toBe(2);
+    // Among equal-quality matches the smaller element wins.
+    expect(store.resolveText("s1", "d1", "o").label).toBe(3);
+    // Substring matches still resolve when nothing better exists.
+    expect(store.resolveText("s1", "d1", "oo").label).toBe(1);
+    // Content descriptions count like text.
+    expect(store.resolveText("s1", "d1", "close").label).toBe(4);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1135,6 +1375,49 @@ describe("AvdManager", () => {
       expect(hasAdbCommand(env, "emu avd snapshot save snap1")).toBe(true);
       expect(hasAdbCommand(env, "emu avd snapshot load snap1")).toBe(true);
       expect(hasAdbCommand(env, "emu avd snapshot del snap1")).toBe(true);
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it("parses the emulator console's ID TAG VM SIZE DATE VM CLOCK snapshot table", async () => {
+    let stdout = "";
+    const calls: Array<{ args: string[]; serial?: string }> = [];
+    const consoleAdb = {
+      exec: async (args: string[], opts?: { serial?: string }) => {
+        calls.push({ args, serial: opts?.serial });
+        return cmdResult(stdout);
+      },
+      assertSuccess: (result: RunCommandResult, context: string) =>
+        new AdbClient("adb").assertSuccess(result, context),
+    } as unknown as AdbClient;
+    const manager = new AvdManager();
+    try {
+      stdout = [
+        "List of snapshots present on all disks:",
+        "ID        TAG                 VM SIZE                DATE       VM CLOCK",
+        "--        default_boot           269M 2024-01-01 12:00:00   00:01:23.456",
+        "--        before-login           301M 2024-02-03 09:15:42   00:12:01.002",
+        "2         clean_state            188M 2024-02-04 10:00:00   00:00:30.000",
+        "OK",
+        "",
+      ].join("\r\n");
+      expect(await manager.listSnapshots(consoleAdb, "emulator-5554")).toEqual([
+        "default_boot",
+        "before-login",
+        "clean_state",
+      ]);
+      expect(calls[0]).toEqual({ args: ["emu", "avd", "snapshot", "list"], serial: "emulator-5554" });
+
+      // A table with only its header has no snapshots (not "ID", "TAG" or "OK").
+      stdout = "List of snapshots present on all disks:\nID        TAG                 VM SIZE                DATE       VM CLOCK\nOK\n";
+      expect(await manager.listSnapshots(consoleAdb, "emulator-5554")).toEqual([]);
+
+      // The console refusing the command means the emulator is not running it.
+      stdout = "KO: snapshot list unavailable\n";
+      await expect(manager.listSnapshots(consoleAdb, "emulator-5554")).rejects.toMatchObject({
+        code: "AVD_NOT_RUNNING",
+      });
     } finally {
       manager.dispose();
     }

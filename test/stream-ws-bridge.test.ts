@@ -17,6 +17,12 @@ import {
 import { FrameHub } from "../src/stream/frame-hub.ts";
 import { LocalWsServer } from "../src/stream/local-ws.ts";
 import {
+  ScreencapPngSource,
+  parsePngScreencap,
+  transcodePngToJpeg,
+} from "../src/stream/screencap-source.ts";
+import type { SourceFrame } from "../src/stream/screenrecord-source.ts";
+import {
   BRIDGE_BLOB_CHUNK_MAX_BYTES,
   BRIDGE_BLOB_TTL_MS,
   BRIDGE_MAX_BLOB_BYTES,
@@ -59,6 +65,29 @@ function makeJpeg(
   parts.push(opts.entropy ?? Buffer.from([0x12, 0x34, 0x56]));
   parts.push(Buffer.from([0xff, 0xd9]));
   return Buffer.concat(parts);
+}
+
+/** A structurally complete PNG (CRCs are not checked by the parsers under test). */
+function makePng(width: number, height: number, idatBytes = 16): Buffer {
+  const chunk = (type: string, data: Buffer): Buffer => {
+    const out = Buffer.alloc(12 + data.length);
+    out.writeUInt32BE(data.length, 0);
+    out.write(type, 4, "ascii");
+    data.copy(out, 8);
+    if (type === "IEND") Buffer.from([0xae, 0x42, 0x60, 0x82]).copy(out, 8);
+    return out;
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  return Buffer.concat([
+    PNG_SIGNATURE,
+    chunk("IHDR", ihdr),
+    chunk("IDAT", Buffer.alloc(idatBytes, 0x11)),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
 }
 
 function deferred<T>() {
@@ -483,6 +512,138 @@ describe("FrameHub", () => {
     expect(hub.getState().active).toBe(false);
     expect(hub.getState().starting).toBe(false);
   });
+
+  it("parses one complete PNG screencap, skipping device noise and rejecting truncation", () => {
+    const png = makePng(64, 142);
+    const noisy = Buffer.concat([Buffer.from("WARNING: linker noise\n"), png, Buffer.from("tail")]);
+    const parsed = parsePngScreencap(noisy);
+    expect(parsed).toMatchObject({ width: 64, height: 142 });
+    expect(parsed!.bytes.equals(png)).toBe(true);
+    expect(parsePngScreencap(png.subarray(0, png.length - 12))).toBeNull();
+    expect(parsePngScreencap(png.subarray(0, png.length - 20))).toBeNull();
+    expect(parsePngScreencap(Buffer.from("screencap: failed"))).toBeNull();
+  });
+
+  it("transcodes one PNG to a scaled JPEG through ffmpeg stdin and stdout", async () => {
+    const env = await createFakeAndroidEnv();
+    envs.push(env);
+    env.setState({
+      display: { physicalWidth: 1080, physicalHeight: 2400, physicalDensity: 420, rotation: 0 },
+    });
+    const png = makePng(1080, 2400);
+    const jpeg = await transcodePngToJpeg({ ffmpegPath: env.ffmpegPath, png, outWidth: 540, quality: 5 });
+    expect([jpeg.bytes[0], jpeg.bytes[1]]).toEqual([0xff, 0xd8]);
+    expect(jpeg).toMatchObject({ width: 540, height: 1200 });
+    expect(readJpegDimensions(jpeg.bytes)).toEqual({ width: 540, height: 1200 });
+    const runs = env.getLog().filter((entry) => entry.tool === "ffmpeg");
+    expect(runs).toHaveLength(1);
+    const argv = runs[0]!.args.join(" ");
+    expect(argv).toContain("-f image2pipe -c:v png -i pipe:0");
+    expect(argv).toContain("scale=540:-2");
+    expect(argv).toContain("-c:v mjpeg -q:v 5");
+
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(
+      transcodePngToJpeg({ ffmpegPath: env.ffmpegPath, png, outWidth: 540, quality: 5, signal: aborted.signal }),
+    ).rejects.toThrow(/aborted/);
+  });
+
+  it("ScreencapPngSource transcodes captures to JPEG and reuses the JPEG while the screen is unchanged", async () => {
+    const env = await createFakeAndroidEnv();
+    envs.push(env);
+    env.setState({
+      devices: [{ serial: "SER123456", kind: "physical", state: "device", model: "Pixel 8" }],
+      display: { physicalWidth: 1080, physicalHeight: 2400, physicalDensity: 420, rotation: 0 },
+      pngWidth: 64,
+      pngHeight: 142,
+    });
+    const source = new ScreencapPngSource({
+      adbPath: env.adbPath,
+      serial: "SER123456",
+      activeIntervalMs: 20,
+      transcode: { ffmpegPath: env.ffmpegPath, outWidth: 540, quality: 5 },
+    });
+    expect(source.backend).toBe("screencap-ffmpeg");
+    const frames: SourceFrame[] = [];
+    const errors: Error[] = [];
+    try {
+      await source.start(
+        (frame) => frames.push(frame),
+        (err) => errors.push(err),
+      );
+      await waitFor(() => frames.length >= 3, 15_000);
+    } finally {
+      await source.stop();
+    }
+    expect(errors).toEqual([]);
+    for (const frame of frames) {
+      expect(frame.mime).toBe("image/jpeg");
+      expect([frame.bytes[0], frame.bytes[1]]).toEqual([0xff, 0xd8]);
+    }
+    // Scaled to at most the captured PNG's width (never upscaled to the mirror width).
+    expect(frames[0]!.width).toBe(64);
+    expect(readJpegDimensions(frames[0]!.bytes)).toEqual({
+      width: frames[0]!.width,
+      height: frames[0]!.height,
+    });
+    // The PNG never changed, so ffmpeg ran once and later frames reuse that JPEG.
+    expect(env.getLog().filter((entry) => entry.tool === "ffmpeg")).toHaveLength(1);
+    expect(frames[2]!.bytes.equals(frames[0]!.bytes)).toBe(true);
+  });
+
+  it("starts a network device on the PNG->JPEG tier when ffmpeg cannot decode H.264", async () => {
+    const env = await createFakeAndroidEnv();
+    envs.push(env);
+    const serial = "192.0.2.10:5555";
+    env.setState({
+      devices: [{ serial, kind: "physical", state: "device", model: "Pixel 8" }],
+      display: { physicalWidth: 1080, physicalHeight: 2400, physicalDensity: 420, rotation: 0 },
+      pngWidth: 64,
+      pngHeight: 142,
+    });
+    const options = resolvePluginOptions({
+      stream: { mode: "auto", width: 540, jpegQuality: 5, localMaxFps: 20, idleFps: 1 },
+    });
+    const hub = new FrameHub({
+      deviceId: `server:host:${serial}`,
+      serial,
+      adbPath: env.adbPath,
+      ffmpegPath: env.ffmpegPath,
+      ffmpegCaps: { h264Decode: false, mjpegEncode: true, rawvideoDemux: true },
+      connection: "network",
+      getDisplay: () => ({ width: 1080, height: 2400, rotation: 0 }),
+      options,
+    });
+    hubs.push(hub);
+
+    const first = await hub.pollFrame({ viewerId: "viewer-1", waitMs: 10_000 });
+    expect(first.frame).toMatchObject({
+      mime: "image/jpeg",
+      backend: "screencap-ffmpeg",
+      width: 64,
+      deviceWidth: 1080,
+      deviceHeight: 2400,
+    });
+    const bytes = Buffer.from(first.frame!.dataBase64, "base64");
+    expect([bytes[0], bytes[1]]).toEqual([0xff, 0xd8]);
+    expect(first.stream.backend).toBe("screencap-ffmpeg");
+
+    const adbRuns = env
+      .getLog()
+      .filter((entry) => entry.tool === "adb")
+      .map((entry) => entry.args);
+    expect(adbRuns.some((args) => args.includes("screenrecord"))).toBe(false);
+    // Raw screencap (~10 MB per frame) is never pulled over Wi-Fi: only PNG captures.
+    const screencaps = adbRuns.filter((args) => args.includes("screencap"));
+    expect(screencaps.length).toBeGreaterThan(0);
+    expect(screencaps.every((args) => args.includes("-p"))).toBe(true);
+    expect(
+      env.getLog().some((entry) => entry.tool === "ffmpeg" && entry.args.join(" ").includes("-c:v png")),
+    ).toBe(true);
+
+    await hub.stop();
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -858,6 +1019,53 @@ describe("LocalWsServer", () => {
     expect(binary.data[2]).toBe(0x77);
   });
 
+  it("treats tickets as single-use so a replayed URL or header token cannot open a second viewer", async () => {
+    const server = new LocalWsServer();
+    servers.push(server);
+    const hub = new StubFrameHub(makeFrame());
+    const ticket = await server.issueTicket({
+      sessionID: "session-1",
+      viewerId: "viewer-1",
+      hub: hub as unknown as FrameHub,
+    });
+    const port = new URL(ticket.url).port;
+
+    const first = new WsHarness(ticket.url);
+    harnesses.push(first);
+    await first.opened;
+    expect(JSON.parse((await first.next()).data.toString("utf8")).type).toBe("init");
+
+    // Replays while the first viewer is still connected.
+    const replay = new WsHarness(ticket.url);
+    harnesses.push(replay);
+    await expect(replay.opened).rejects.toThrow(/401/);
+    const replayHeader = new WsHarness(`ws://127.0.0.1:${port}/`, {
+      headers: { "x-android-panel-token": ticket.token },
+    });
+    harnesses.push(replayHeader);
+    await expect(replayHeader.opened).rejects.toThrow(/401/);
+    expect(hub.addedViewers).toEqual(["viewer-1"]);
+
+    // And after it disconnects.
+    first.close();
+    await first.waitClose();
+    const afterClose = new WsHarness(ticket.url);
+    harnesses.push(afterClose);
+    await expect(afterClose.opened).rejects.toThrow(/401/);
+
+    // A freshly issued ticket for the same viewer connects.
+    const fresh = await server.issueTicket({
+      sessionID: "session-1",
+      viewerId: "viewer-1",
+      hub: hub as unknown as FrameHub,
+    });
+    expect(fresh.token).not.toBe(ticket.token);
+    const again = new WsHarness(fresh.url);
+    harnesses.push(again);
+    await again.opened;
+    expect(JSON.parse((await again.next()).data.toString("utf8")).type).toBe("init");
+  });
+
   it("rejects new tickets after close", async () => {
     const server = new LocalWsServer();
     const hub = new StubFrameHub();
@@ -978,7 +1186,12 @@ describe("BridgeRegistry", () => {
       args: {},
       deadlineMs: 5000,
     });
-    const second = registry.register({ bridgeId: "bridge-1", platform: "linux" });
+    // Only the current holder (who presents its token) may re-register a live bridgeId.
+    const second = registry.register({
+      bridgeId: "bridge-1",
+      platform: "linux",
+      bridgeToken: first.bridgeToken,
+    });
     expect(second.bridgeToken).not.toBe(first.bridgeToken);
     await expect(pending).rejects.toMatchObject({
       code: "BRIDGE_OFFLINE",
@@ -991,6 +1204,65 @@ describe("BridgeRegistry", () => {
       ok: true,
       expiresInMs: 5000,
     });
+  });
+
+  it("refuses an unauthenticated takeover of a live bridgeId and leaves the owner untouched", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const registry = new BridgeRegistry({ bridgeTtlMs: 5000, sweepIntervalMs: 10_000 });
+      registries.push(registry);
+      const owner = registry.register({ bridgeId: "bridge-1", platform: "linux" });
+      const pending = registry.dispatchCommand<{ ok: boolean }>("bridge-1", {
+        sessionID: "session-1",
+        op: "tap",
+        args: { x: 1, y: 2 },
+        deadlineMs: 5000,
+      });
+
+      for (const bridgeToken of [undefined, "", "f".repeat(64), owner.bridgeToken.toUpperCase()]) {
+        let caught: unknown;
+        try {
+          registry.register({
+            bridgeId: "bridge-1",
+            platform: "linux",
+            ...(bridgeToken !== undefined ? { bridgeToken } : {}),
+          });
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toMatchObject({
+          code: "BRIDGE_UNAUTHORIZED",
+          details: { bridgeId: "bridge-1" },
+        });
+        const retryAfterMs = (caught as { details: { retryAfterMs: number } }).details.retryAfterMs;
+        expect(retryAfterMs).toBeGreaterThan(0);
+        expect(retryAfterMs).toBeLessThanOrEqual(5001);
+      }
+
+      // The owner keeps its token and its queued command still completes.
+      expect(registry.heartbeat({ bridgeId: "bridge-1", bridgeToken: owner.bridgeToken })).toEqual({
+        ok: true,
+        expiresInMs: 5000,
+      });
+      const polled = await registry.pollCommand("bridge-1", owner.bridgeToken, 100);
+      expect(polled.command).toMatchObject({ op: "tap", args: { x: 1, y: 2 } });
+      registry.submitResult("bridge-1", owner.bridgeToken, {
+        commandId: polled.command!.commandId,
+        ok: true,
+        result: { ok: true },
+      });
+      await expect(pending).resolves.toEqual({ ok: true });
+
+      // Nothing rejected in the background along the way.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 
   it("rejects invalid tokens with BRIDGE_UNAUTHORIZED across all authenticated operations", async () => {

@@ -17,9 +17,12 @@ import {
   fetchDeviceMetadata,
   parseBattery,
   parseDarkMode,
+  parseActiveDisplayId,
   parseForeground,
   parseGetpropOutput,
+  parseKeyguard,
   parseRotation,
+  parseScreenState,
   parseWmDensity,
   parseWmSize,
 } from "../src/core/adb/metadata.ts";
@@ -40,6 +43,32 @@ function makePng(width: number, height: number): Buffer {
   ihdr[17] = 6;
   const iend = Buffer.from([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
   return Buffer.concat([PNG_SIGNATURE, ihdr, iend]);
+}
+
+/** A PNG with one IDAT chunk between IHDR and IEND (CRCs are not checked). */
+function makePngWithIdat(width: number, height: number, idatBytes: number): Buffer {
+  const png = makePng(width, height);
+  const idat = Buffer.alloc(12 + idatBytes);
+  idat.writeUInt32BE(idatBytes, 0);
+  idat.write("IDAT", 4, "ascii");
+  for (let i = 0; i < idatBytes; i += 1) idat[8 + i] = (i * 31) & 0xff;
+  const iendAt = png.length - 12;
+  return Buffer.concat([png.subarray(0, iendAt), idat, png.subarray(iendAt)]);
+}
+
+function rawScreencap(
+  width: number,
+  height: number,
+  format: number,
+  pixels: number[],
+  header: 12 | 16 = 16,
+): Buffer {
+  const buf = Buffer.alloc(header + pixels.length);
+  buf.writeUInt32LE(width, 0);
+  buf.writeUInt32LE(height, 4);
+  buf.writeUInt32LE(format, 8);
+  Buffer.from(pixels).copy(buf, header);
+  return buf;
 }
 
 function makeJpeg(
@@ -306,6 +335,37 @@ describe("extractPng", () => {
     expect(extractPng(makePng(10, 8193))).toBeNull();
     expect(extractPng(makePng(8192, 8192))).not.toBeNull();
   });
+
+  it("walks every chunk to IEND, rejecting truncated PNGs and dropping trailing bytes", () => {
+    const full = makePngWithIdat(4, 4, 64);
+    const parsed = extractPng(full);
+    expect(parsed).not.toBeNull();
+    expect(parsed!.png.equals(full)).toBe(true);
+    expect(parsed).toMatchObject({ width: 4, height: 4 });
+
+    // A complete IHDR but no IEND (the stream was cut after the image data).
+    expect(extractPng(full.subarray(0, full.length - 12))).toBeNull();
+    // Cut inside the IDAT chunk: the chunk length runs past the buffer.
+    expect(extractPng(full.subarray(0, 8 + 25 + 8 + 30))).toBeNull();
+    // Cut inside the IEND chunk's CRC.
+    expect(extractPng(full.subarray(0, full.length - 2))).toBeNull();
+
+    // A chunk type that is not four ASCII letters is malformed.
+    const badChunkType = Buffer.from(full);
+    badChunkType[8 + 25 + 4 + 2] = 0x00;
+    expect(extractPng(badChunkType)).toBeNull();
+
+    // Bytes after IEND (adb noise, a second partial capture) are not part of the image.
+    const trailing = Buffer.concat([
+      Buffer.from("WARNING: noise\n"),
+      full,
+      Buffer.from("trailing garbage after IEND"),
+    ]);
+    const trimmed = extractPng(trailing);
+    expect(trimmed).not.toBeNull();
+    expect(trimmed!.png.length).toBe(full.length);
+    expect(trimmed!.png.equals(full)).toBe(true);
+  });
 });
 
 describe("parseRawScreencap", () => {
@@ -348,13 +408,73 @@ describe("parseRawScreencap", () => {
       buf.writeUInt32LE(format, 8);
       return buf;
     };
-    expect(parseRawScreencap(make(1, 1, 2, 4))).toBeNull();
+    // 7 (RGBA_4444) is not a format screencap output is decoded from.
+    expect(parseRawScreencap(make(1, 1, 7, 4))).toBeNull();
+    expect(parseRawScreencap(make(1, 1, 7, 2))).toBeNull();
+    expect(parseRawScreencap(make(1, 1, 0, 4))).toBeNull();
     expect(parseRawScreencap(make(0, 1, 1, 4))).toBeNull();
     expect(parseRawScreencap(make(1, 0, 1, 4))).toBeNull();
     expect(parseRawScreencap(make(9000, 1, 1, 4))).toBeNull();
     expect(parseRawScreencap(make(2, 2, 1, 4))).toBeNull();
     expect(parseRawScreencap(make(2, 2, 1, 4, 16))).toBeNull();
     expect(parseRawScreencap(Buffer.alloc(8))).toBeNull();
+  });
+
+  it("converts RGBX_8888 to opaque RGBA and keeps the original format", () => {
+    const parsed = parseRawScreencap(rawScreencap(2, 1, 2, [10, 20, 30, 0, 40, 50, 60, 7]));
+    expect(parsed).not.toBeNull();
+    expect(parsed!.format).toBe(2);
+    expect([...parsed!.rgba]).toEqual([10, 20, 30, 255, 40, 50, 60, 255]);
+  });
+
+  it("swaps BGRA_8888 to RGBA and keeps alpha", () => {
+    const parsed = parseRawScreencap(rawScreencap(2, 1, 5, [1, 2, 3, 4, 200, 100, 50, 128]));
+    expect(parsed).not.toBeNull();
+    expect(parsed!.format).toBe(5);
+    expect([...parsed!.rgba]).toEqual([3, 2, 1, 4, 50, 100, 200, 128]);
+  });
+
+  it("expands little-endian RGB_565 (and RGB_888) to RGBA_8888", () => {
+    // Red 0xF800, green 0x07E0, blue 0x001F and mid grey 0x8410, little-endian.
+    const rgb565 = parseRawScreencap(
+      rawScreencap(2, 2, 4, [0x00, 0xf8, 0xe0, 0x07, 0x1f, 0x00, 0x10, 0x84]),
+    );
+    expect(rgb565).not.toBeNull();
+    expect(rgb565).toMatchObject({ width: 2, height: 2, format: 4 });
+    expect([...rgb565!.rgba]).toEqual([
+      255, 0, 0, 255,
+      0, 255, 0, 255,
+      0, 0, 255, 255,
+      132, 130, 132, 255,
+    ]);
+
+    const rgb888 = parseRawScreencap(rawScreencap(2, 1, 3, [1, 2, 3, 4, 5, 6], 12));
+    expect(rgb888).not.toBeNull();
+    expect(rgb888!.format).toBe(3);
+    expect([...rgb888!.rgba]).toEqual([1, 2, 3, 255, 4, 5, 6, 255]);
+  });
+
+  it("skips the multi-display [Warning] text adb exec-out merges before the header", () => {
+    const warning =
+      "[Warning] Multiple displays were found, but no display id was specified! " +
+      "Defaulting to the first display found, however this default is not guaranteed to be " +
+      "consistent across captures. A display id should be specified.\n" +
+      "A display id can be specified with the [-d display-id] option.\n" +
+      'See "dumpsys SurfaceFlinger --display-id" for valid display IDs.\n';
+    const raw = rawScreencap(2, 1, 1, [1, 2, 3, 4, 5, 6, 7, 8]);
+    const parsed = parseRawScreencap(Buffer.concat([Buffer.from(warning, "utf8"), raw]));
+    expect(parsed).not.toBeNull();
+    expect(parsed).toMatchObject({ width: 2, height: 1, format: 1 });
+    expect([...parsed!.rgba]).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+
+    const legacy = rawScreencap(1, 1, 5, [9, 8, 7, 6], 12);
+    const parsedLegacy = parseRawScreencap(Buffer.concat([Buffer.from(warning, "utf8"), legacy]));
+    expect(parsedLegacy).toMatchObject({ width: 1, height: 1, format: 5 });
+    expect([...parsedLegacy!.rgba]).toEqual([7, 8, 9, 6]);
+
+    // Leading text is only searched within the first 1024 bytes.
+    const tooLong = Buffer.concat([Buffer.from(`${"x".repeat(1100)}\n`, "utf8"), raw]);
+    expect(parseRawScreencap(tooLong)).toBeNull();
   });
 });
 
@@ -768,6 +888,152 @@ describe("metadata parsers", () => {
     expect(parseDarkMode("null")).toBeUndefined();
     expect(parseDarkMode("unknown")).toBeUndefined();
     expect(parseDarkMode("   ")).toBeUndefined();
+  });
+
+  it("parses the screen state from dumpsys power wakefulness and display power", () => {
+    const power = (wakefulness: string | null, display: string | null, extra = "") =>
+      [
+        "POWER MANAGER (dumpsys power)",
+        "Power Manager State:",
+        "  mDirty=0x0",
+        wakefulness ? `  mWakefulness=${wakefulness}` : "",
+        "  mWakefulnessChanging=false",
+        extra,
+        "Display Power: " + (display ? `state=${display}` : ""),
+      ].join("\n");
+
+    expect(parseScreenState(power("Asleep", "OFF"))).toBe("off");
+    expect(parseScreenState(power("Dozing", "DOZE"))).toBe("doze");
+    expect(parseScreenState(power("Dreaming", "ON"))).toBe("dreaming");
+    // An ambient-display doze dream runs with the panel dozing.
+    expect(parseScreenState(power("Dreaming", "DOZE"))).toBe("doze");
+    expect(parseScreenState(power("Awake", "ON"))).toBe("on");
+    // Awake with the panel off: the proximity sensor during a call.
+    expect(parseScreenState(power("Awake", "OFF"))).toBe("off");
+
+    // Without wakefulness the display power state decides.
+    expect(parseScreenState(power(null, "DOZE_SUSPEND"))).toBe("doze");
+    expect(parseScreenState(power(null, "VR"))).toBe("on");
+    expect(parseScreenState(power(null, "ON_SUSPEND"))).toBe("on");
+    expect(parseScreenState(power(null, "OFF"))).toBe("off");
+
+    // Legacy dumps only have mScreenOn.
+    expect(parseScreenState("  mScreenOn=true\n")).toBe("on");
+    expect(parseScreenState("  mScreenOn=false\n")).toBe("off");
+    expect(parseScreenState(power(null, null))).toBeUndefined();
+    expect(parseScreenState("")).toBeUndefined();
+  });
+
+  it("parses keyguard showing, occluded and secure from activities and window policy dumps", () => {
+    const activities = (showing: boolean, occluded: boolean) =>
+      [
+        "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)",
+        "  KeyguardController:",
+        `    mKeyguardShowing=${showing}`,
+        "    mAodShowing=false",
+        "    mKeyguardGoingAway=false",
+        `    Occluded=${occluded} DismissingKeyguardActivity=null TurnScreenOnActivity=null at display=0`,
+        "    mDismissalRequested=false",
+      ].join("\n");
+    const policy = (showing: boolean, occluded: boolean, secure: boolean) =>
+      [
+        "WINDOW MANAGER POLICY STATE (dumpsys window policy)",
+        "    mSafeMode=false mSystemReady=true mSystemBooted=true",
+        "    KeyguardServiceDelegate",
+        `      showing=${showing}`,
+        "      inputRestricted=true",
+        `      occluded=${occluded}`,
+        `      secure=${secure}`,
+        "      dreaming=false",
+        "      KeyguardStateMonitor",
+        "        mIsShowing=true",
+        "        mSimSecure=false",
+        "    mHomePressed=false",
+      ].join("\n");
+
+    // Lock screen showing over a PIN.
+    expect(parseKeyguard(activities(true, false), policy(true, false, true))).toEqual({
+      showing: true,
+      occluded: false,
+      secure: true,
+      locked: true,
+    });
+    // The camera shown over the lock screen occludes it, so it is not "locked" for the user.
+    expect(parseKeyguard(activities(true, true), policy(true, true, true))).toEqual({
+      showing: true,
+      occluded: true,
+      secure: true,
+      locked: false,
+    });
+    // Unlocked.
+    expect(parseKeyguard(activities(false, false), policy(false, false, false))).toEqual({
+      showing: false,
+      occluded: false,
+      secure: false,
+      locked: false,
+    });
+    // Per-display form (Android 14+) without a policy dump.
+    expect(
+      parseKeyguard(
+        "  KeyguardController:\n    Display:0 KeyguardShowing=true AodShowing=false KeyguardGoingAway=false Occluded=false\n",
+      ),
+    ).toEqual({ showing: true, occluded: false, locked: true });
+    // Only the policy dump: showing, occluded and secure all come from the delegate section.
+    expect(parseKeyguard("", policy(true, false, false))).toEqual({
+      showing: true,
+      occluded: false,
+      secure: false,
+      locked: true,
+    });
+    // Keys after the delegate section ends do not belong to it.
+    expect(
+      parseKeyguard(
+        "",
+        "    KeyguardServiceDelegate\n      showing=false\n      occluded=false\n    OtherDelegate\n      secure=true\n",
+      ),
+    ).toEqual({ showing: false, occluded: false, locked: false });
+    expect(parseKeyguard("", "")).toEqual({});
+  });
+
+  it("parses the physical display id backing logical display 0 from dumpsys display", () => {
+    const displayInfo = (displayId: number, uniqueId: string, state: string) =>
+      `    mBaseDisplayInfo=DisplayInfo{"Built-in Screen", displayId ${displayId}, displayGroupId 0, ` +
+      `FLAG_SECURE, FLAG_SUPPORTS_PROTECTED_BUFFERS, FLAG_TRUSTED, real 1080 x 2400, rotation 0, ` +
+      `state ${state}, committedState ${state}, type INTERNAL, uniqueId "${uniqueId}", app 1080 x 2400, ` +
+      `density 420 (420.0 x 420.0) dpi, layerStack 0}`;
+    const deviceInfo = (uniqueId: string, state: string) =>
+      `  DisplayDeviceInfo{"Built-in Screen": uniqueId="${uniqueId}", 1080 x 2400, modeId 1, ` +
+      `defaultModeId 1, density 420, 420.0 x 420.0 dpi, appVsyncOff 7500000, state ${state}, ` +
+      `committedState ${state}, type INTERNAL}`;
+
+    // Foldable: logical display 0 is backed by the panel that is ON. IDs exceed 2^53.
+    const foldable = [
+      "DISPLAY MANAGER (dumpsys display)",
+      displayInfo(0, "local:4619827259835644672", "OFF"),
+      displayInfo(0, "local:4619827551948147201", "ON"),
+      displayInfo(2, "local:4619827551948147299", "ON"),
+    ].join("\n");
+    expect(parseActiveDisplayId(foldable)).toBe("4619827551948147201");
+
+    // A single logical display 0 that is OFF is still the default display.
+    expect(parseActiveDisplayId(displayInfo(0, "local:4619827259835644672", "OFF"))).toBe(
+      "4619827259835644672",
+    );
+    // Virtual displays are not physical panels.
+    expect(parseActiveDisplayId(displayInfo(0, "virtual:com.example:1", "ON"))).toBeUndefined();
+
+    // Without a DisplayInfo for display 0, exactly one ON display device decides.
+    expect(
+      parseActiveDisplayId(
+        [deviceInfo("local:111", "OFF"), deviceInfo("local:222", "ON")].join("\n"),
+      ),
+    ).toBe("222");
+    expect(
+      parseActiveDisplayId(
+        [deviceInfo("local:111", "ON"), deviceInfo("local:222", "ON")].join("\n"),
+      ),
+    ).toBeUndefined();
+    expect(parseActiveDisplayId("")).toBeUndefined();
   });
 
   it("computes device display with rotation swap, overrides and scale", () => {

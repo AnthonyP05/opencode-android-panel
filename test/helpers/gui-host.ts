@@ -61,7 +61,13 @@ export function createUiMock(): any {
     badge: (props?: any) => node("badge", props),
     tabs: (props?: any) => node("tabs", props),
     segmented: (props?: any) => node("segmented", props),
-    field: (props?: any) => node("field", props),
+    field: (props?: any) => {
+      // Like the real host: the "filter" variant only accepts a numeric size.
+      if (props?.variant === "filter" && props.size !== undefined && typeof props.size !== "number") {
+        throw new Error(`size must be a number, got ${typeof props.size}`);
+      }
+      return node("field", props);
+    },
     switch: (props?: any) => node("switch", props),
     select: (props?: any) => node("select", props),
     slider: (props?: any) => node("slider", props),
@@ -283,6 +289,11 @@ export interface GuiHost {
   dialogs: { opened: any[]; alerts: any[] };
   editors: Record<string, any>;
   signals: Record<string, any>;
+  /**
+   * The `@opencode/ui` mock the GUI modules load (one per host). Tests may
+   * patch a member to simulate a host failure; restore it afterwards.
+   */
+  ui: any;
   loadPlugin(): { setup: (ctx: any) => void; half: any };
   restore(): void;
 }
@@ -771,6 +782,7 @@ export function createGuiHost(opts: GuiHostOptions): GuiHost {
   };
 
   const restore = () => {};
+  const uiMock = createUiMock();
 
   return {
     ctx,
@@ -784,13 +796,13 @@ export function createGuiHost(opts: GuiHostOptions): GuiHost {
     dialogs: { opened: openedDialogs, alerts },
     editors,
     signals: { disposing, focusChanged, visibilityChanged, serverConnected },
+    ui: uiMock,
     loadPlugin() {
       const req = createRequire(import.meta.url);
       const initPath = path.join(guiDir, "init.js");
       for (const key of Object.keys(req.cache)) {
         if (key.startsWith(guiDir + path.sep)) delete req.cache[key];
       }
-      const uiMock = createUiMock();
       const originalLoad = ModuleCtor._load;
       let capturedSetup: ((ctx: any) => void) | null = null;
       ModuleCtor._load = function (request: string, parent: any, isMain: boolean) {

@@ -7,6 +7,7 @@ import { captureScreenshotPng, tap } from "../src/core/adb/input.ts";
 import { dumpUiHierarchyXml } from "../src/core/adb/ui-dump.ts";
 import { installApk } from "../src/core/adb/apk.ts";
 import type { ResolvedTools } from "../src/types.ts";
+import { POST_ATTACH_CRASH_LOGCAT, trackCrashWatchdogs } from "./helpers/crash-watchdog.ts";
 import { createFakeAndroidEnv, type FakeAndroidEnv } from "./helpers/fake-adb.ts";
 import {
   createPluginHost,
@@ -18,6 +19,7 @@ import {
 const SERIAL = "SER123456";
 const envs: FakeAndroidEnv[] = [];
 const hosts: PluginHost[] = [];
+const restores: Array<() => void> = [];
 
 const SECRET_UI_XML = `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
 <hierarchy rotation="0">
@@ -107,6 +109,7 @@ function hasAdbCommand(env: FakeAndroidEnv, fragment: string): boolean {
 }
 
 afterEach(async () => {
+  while (restores.length > 0) restores.pop()?.();
   while (hosts.length > 0) {
     const host = hosts.pop();
     if (host) await host.dispose().catch(() => {});
@@ -208,6 +211,8 @@ describe("agent tool loop end-to-end", () => {
   it("runs devices → attach → apk → snapshot → tap(label) → screenshot → form_factor → filmstrip → logcat", async () => {
     const { env, host } = await setupPlugin();
     const sessionID = "session-1";
+    const watchdogs = trackCrashWatchdogs();
+    restores.push(() => watchdogs.restore());
 
     const devicesRes = await host.callTool("devices", { refresh: true }, sessionID);
     expect(devicesRes.content[0].text).toContain("Active device: none");
@@ -355,23 +360,44 @@ describe("agent tool loop end-to-end", () => {
     expect(filmstripGet.content[1].uri).toMatch(/^data:image\/(png|jpeg);base64,/);
     expect(filmstripGet.metadata.entry.id).toBe(entryId);
 
+    // The crash already in the buffer at attach time is the watchdog's baseline: no alert.
+    const watchdog = watchdogs.latest();
+    expect(watchdog.sessionID).toBe(sessionID);
+    await watchdog.checkNow();
+    await watchdog.checkNow();
+    expect(host.rpcEvents.some((event) => event.name === "crash")).toBe(false);
+    expect((await host.callRpc("state", { sessionID })).latestCrash).toBeNull();
+
+    // A crash after attach is reported, once.
+    env.setState({ crashLogcat: POST_ATTACH_CRASH_LOGCAT });
+    await watchdog.checkNow();
     await waitFor(
       () => host.rpcEvents.some((event) => event.name === "crash"),
       5000,
       "watchdog crash event",
     );
+    await watchdog.checkNow();
+    const crashEvents = host.rpcEvents.filter((event) => event.name === "crash");
+    expect(crashEvents).toHaveLength(1);
+    expect(crashEvents[0]!.data).toMatchObject({
+      sessionID,
+      crash: { packageName: "com.example.app", pid: 5678 },
+    });
+    expect(crashEvents[0]!.data.crash.exception).toContain("NullPointerException");
+
     const crashRes = await host.callTool("logcat", { action: "crash" }, sessionID);
     expect(crashRes.metadata.action).toBe("crash");
     expect(crashRes.metadata.crash).toMatchObject({
       packageName: "com.example.app",
-      pid: 4321,
+      pid: 5678,
     });
-    expect(crashRes.metadata.crash.exception).toContain("IllegalStateException");
-    expect(crashRes.metadata.crash.stackTrace).toContain("MainActivity.onCreate");
-    expect(crashRes.content[0].text).toContain("IllegalStateException");
-    expect((await host.callRpc("state", { sessionID })).latestCrash.packageName).toBe(
-      "com.example.app",
-    );
+    expect(crashRes.metadata.crash.exception).toContain("NullPointerException");
+    expect(crashRes.metadata.crash.stackTrace).toContain("DetailActivity.onResume");
+    expect(crashRes.content[0].text).toContain("NullPointerException");
+    expect((await host.callRpc("state", { sessionID })).latestCrash).toMatchObject({
+      packageName: "com.example.app",
+      pid: 5678,
+    });
 
     const readRes = await host.callTool("logcat", { action: "read", tail: 10 }, sessionID);
     expect(readRes.metadata.entries.length).toBe(3);
@@ -516,6 +542,202 @@ describe("safety and session isolation", () => {
     const secondAttach = await host.callTool("attach", { serial: SERIAL }, second);
     expect(secondAttach.metadata.attached).toBe(true);
     expect(hasAdbCommand(env, "shell input tap")).toBe(false);
+  });
+
+  it("matches protectedSerials against ro.serialno and the serial inside an mDNS name", async () => {
+    const { env, host } = await setupPlugin({ protectedSerials: ["HWSERIAL01", "HWSERIAL02"] });
+    const sessionID = "protected-serials-1";
+    const base = {
+      kind: "physical" as const,
+      state: "device",
+      model: "Pixel 8",
+      manufacturer: "Google",
+      androidRelease: "15",
+      sdkInt: 35,
+      abi: "arm64-v8a",
+    };
+    // One protected phone over USB and over Wi-Fi (same ro.serialno), another over mDNS.
+    const usb = "USBSERIAL01";
+    const wifi = "192.0.2.10:5555";
+    const mdns = "adb-HWSERIAL02-a1B2c3._adb-tls-connect._tcp";
+    const unknownWifi = "192.0.2.11:5555";
+    const free = "FREESERIAL01";
+    env.setState({
+      devices: [
+        { ...base, serial: usb, props: { "ro.serialno": "HWSERIAL01" } },
+        { ...base, serial: wifi, props: { "ro.serialno": "HWSERIAL01" } },
+        { ...base, serial: mdns },
+        { ...base, serial: unknownWifi },
+        { ...base, serial: free, props: { "ro.serialno": "FREESERIAL01" } },
+      ],
+    });
+
+    const listed = await host.callTool("devices", { refresh: true }, sessionID);
+    const policyOf = (serial: string) => {
+      const device = listed.metadata.devices.find((entry: any) => entry.serial === serial);
+      return device ? { protected: device.protected, agentPolicy: device.agentPolicy } : null;
+    };
+    expect(policyOf(usb)).toEqual({ protected: true, agentPolicy: "blocked" });
+    expect(policyOf(wifi)).toEqual({ protected: true, agentPolicy: "blocked" });
+    expect(policyOf(mdns)).toEqual({ protected: true, agentPolicy: "blocked" });
+    // Wireless with no known hardware serial stays protected while protectedSerials is set.
+    expect(policyOf(unknownWifi)).toEqual({ protected: true, agentPolicy: "protected" });
+    expect(policyOf(free)).toEqual({ protected: false, agentPolicy: "allowed" });
+
+    // Reconnecting the protected phone over Wi-Fi does not hand the agent control of it.
+    const attached = await host.callTool("attach", { serial: wifi }, sessionID);
+    expect(attached.metadata.state.device).toMatchObject({
+      serial: wifi,
+      protected: true,
+      agentPolicy: "blocked",
+    });
+    const shot = await host.callTool("screenshot", {}, sessionID);
+    expect(shot.content[1].type).toBe("file");
+    let tapErr: unknown;
+    try {
+      await host.callTool("tap", { x: 10, y: 20 }, sessionID);
+    } catch (err) {
+      tapErr = err;
+    }
+    expect(extractToolError(tapErr).metadata.code).toBe("DEVICE_BLOCKED");
+    expect(hasAdbCommand(env, "shell input tap")).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Agent tool guards
+// ---------------------------------------------------------------------------
+
+describe("agent tool guards", () => {
+  it("asks for android_lifecycle before android_attach boots an AVD named by its device id", async () => {
+    const { env, host } = await setupPlugin();
+    const sessionID = "avd-attach-1";
+    const listed = await host.callTool("devices", { refresh: true }, sessionID);
+    const avd = listed.metadata.avds.find((entry: any) => entry.name === "Pixel_8_API_35");
+    expect(avd).toMatchObject({ id: "server:host:avd:Pixel_8_API_35", state: "stopped" });
+
+    host.setPermission(async (input) => {
+      if (input.action === "android_lifecycle") throw new Error("User denied booting the AVD");
+    });
+    let denied: unknown;
+    try {
+      await host.callTool("attach", { deviceId: avd.id }, sessionID);
+    } catch (err) {
+      denied = err;
+    }
+    expect(denied).toBeInstanceOf(Error);
+    expect((denied as Error).message).toBe("User denied booting the AVD");
+
+    const lifecycle = host.permissionCalls.filter((call) => call.action === "android_lifecycle");
+    expect(lifecycle).toHaveLength(1);
+    expect(lifecycle[0]).toMatchObject({
+      sessionID,
+      resources: ["Pixel_8_API_35"],
+      metadata: {
+        tool: "android_attach",
+        avdName: "Pixel_8_API_35",
+        boot: true,
+        deviceId: "server:host:avd:Pixel_8_API_35",
+      },
+    });
+    // Denied before anything started.
+    expect(
+      env.getLog().some((entry) => entry.tool === "emulator" && entry.args.includes("-avd")),
+    ).toBe(false);
+    expect((await host.callRpc("state", { sessionID })).attached).toBe(false);
+  });
+
+  it("rejects android_apk directories outside the workspace before any permission prompt", async () => {
+    const { env, workspace, host } = await setupPlugin();
+    const sessionID = "apk-directory-1";
+    await host.callTool("attach", { serial: SERIAL }, sessionID);
+    await fs.symlink(env.rootDir, path.join(workspace, "escape-link"));
+    const permissionsBefore = host.permissionCalls.length;
+
+    for (const directory of ["/outside/workspace", "../outside", "app/../../outside", "escape-link"]) {
+      for (const input of [
+        { action: "list", directory },
+        { action: "install", latest: true, directory },
+      ]) {
+        let caught: unknown;
+        try {
+          await host.callTool("apk", input, sessionID);
+        } catch (err) {
+          caught = err;
+        }
+        const error = extractToolError(caught);
+        expect(error.message).toBe("[INVALID_ARGUMENT] APK directory must be inside the workspace");
+        expect(error.metadata).toMatchObject({ code: "INVALID_ARGUMENT", directory });
+      }
+    }
+    expect(host.permissionCalls.length).toBe(permissionsBefore);
+    expect(env.getState().installedPackages).not.toContain("com.example.demo");
+
+    // A directory inside the workspace still works.
+    const inside = await host.callTool("apk", { action: "list", directory: "app" }, sessionID);
+    expect(inside.metadata.apks.map((apk: any) => apk.packageName)).toContain("com.example.demo");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Panel RPC contracts
+// ---------------------------------------------------------------------------
+
+describe("panel RPC contracts", () => {
+  it("accepts setAgentAccess before attach and keeps it across attach and re-attach", async () => {
+    const { env, host } = await setupPlugin();
+    const sessionID = "agent-access-early";
+
+    const off = await host.invokeRpc("setAgentAccess", { sessionID, enabled: false });
+    expect(off.ok).toBe(true);
+    expect(off.json.output).toMatchObject({ sessionID, attached: false, agentAccess: false });
+    expect((await host.callRpc("state", { sessionID })).agentAccess).toBe(false);
+
+    const attached = await host.callRpc("attach", { sessionID, serial: SERIAL });
+    expect(attached).toMatchObject({ attached: true, agentAccess: false });
+    let tapErr: unknown;
+    try {
+      await host.callTool("tap", { x: 10, y: 20 }, sessionID);
+    } catch (err) {
+      tapErr = err;
+    }
+    expect(extractToolError(tapErr).metadata.code).toBe("AGENT_ACCESS_REVOKED");
+    expect(hasAdbCommand(env, "shell input tap")).toBe(false);
+
+    await host.callRpc("detach", { sessionID });
+    expect((await host.callRpc("attach", { sessionID, serial: SERIAL })).agentAccess).toBe(false);
+
+    expect((await host.callRpc("setAgentAccess", { sessionID, enabled: true })).agentAccess).toBe(true);
+    await host.callTool("tap", { x: 10, y: 20 }, sessionID);
+    expect(hasAdbCommand(env, "shell input tap 10 20")).toBe(true);
+  });
+
+  it("returns the screenshot RPC image once, as frame.dataBase64", async () => {
+    const { host } = await setupPlugin();
+    const sessionID = "rpc-screenshot-1";
+    await host.callRpc("attach", { sessionID, serial: SERIAL });
+
+    const response = await host.invokeRpc("screenshot", { sessionID });
+    expect(response.ok).toBe(true);
+    const shot = response.json.output;
+    expect(shot.frame).toMatchObject({
+      mime: "image/png",
+      width: 108,
+      height: 240,
+      deviceWidth: 1080,
+      deviceHeight: 2400,
+      backend: "screencap-png",
+    });
+    const b64 = shot.frame.dataBase64 as string;
+    expect(Buffer.from(b64, "base64").subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
+    // Screenshots run to megabytes: exactly one copy in the serialized response.
+    expect(response.text.split(b64).length - 1).toBe(1);
+    expect(shot).not.toHaveProperty("dataBase64");
+    expect(shot).toMatchObject({ width: 108, height: 240, serial: SERIAL });
+    const largeTopLevel = Object.entries(shot).filter(
+      ([, value]) => typeof value === "string" && value.length > 256,
+    );
+    expect(largeTopLevel).toEqual([]);
   });
 });
 
