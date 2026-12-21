@@ -1,355 +1,336 @@
-# opencode-android-panel
-
-A native **Android emulator and physical device side panel** for **OpenCode Desktop (V2, GUI contract `1.22`)** and **OpenCode TUI** — shared seamlessly between you and your coding agent across **local and remote** OpenCode servers.
-
 <p align="center">
-  <img src="docs/panel-preview.png" alt="opencode-android-panel layout inside OpenCode Desktop" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/banner-dark.svg">
+    <img src="docs/banner-light.svg" width="720" alt="opencode-android-panel">
+  </picture>
 </p>
 
-> *Layout preview generated directly from the `gui/panel.js` component structure and OpenCode Desktop's semantic token system. To view live in OpenCode Desktop, launch with `opencode-desktop --plugin-dir ./gui` or add the plugin to `opencode.jsonc` (see [Installation](#installation)).*
-
----
-
-## Why `opencode-android-panel`?
-
-Most OpenCode Android plugins either target the deprecated Electron `.cjs` GUI format (ignored by OpenCode Desktop 2.6+), require macOS/iOS toolchains, or assume Desktop and server share `127.0.0.1` loopback. `opencode-android-panel` is built from the ground up for **OpenCode V2 (`@opencode/plugin` `2.6+` and GUI contract `1.22`)**:
-
-- **Emulators + Physical Devices** — Boot, stop, restart, wipe, and snapshot Android Virtual Devices (AVDs) headlessly, *and* mirror/control physical Android phones over USB or Wireless ADB (`adb pair` / `adb connect` / mDNS discovery).
-- **Local, Remote & Desktop-Local Topologies** — Works identically when Desktop and server are on the same machine, when Desktop connects to a remote Linux/SSH/VPN server (streaming frames over OpenCode's authenticated `Server.RpcAsync` channel with zero extra open ports), *and* in **Desktop-Local ADB Bridge** mode when your phone or emulator is plugged into your workstation while connected to a remote server.
-- **Zero-Config Build-to-Device Loop + Crash-to-Chat** — Auto-discovers recently built Gradle, Flutter, and React Native/Expo APKs inside the workspace, reads package/version/launcher metadata via `aapt2`, installs & launches in one click, and runs a live `CrashWatchdog` (`logcat -b crash` / `FATAL EXCEPTION`) with one-click **"Send crash + screenshot to chat"**.
-- **Form-Factor & Responsive Presets** — Switch any emulator or device between **Compact Phone**, **Standard Phone**, **Large Phone**, **Foldable Cover**, **Foldable Unfolded**, **Tablet**, or custom `W×H@DPI` (`wm size` + `wm density`) with instant **Reset to Native** — available in the sidebar, TUI, and `android_form_factor` agent tool.
-- **Action Filmstrip & Live Touch Trails** — Keeps a per-session ring buffer of tagged before/after action frames (`Install APK`, `Tap`, `Swipe`, `Form Factor`, `Crash`) scrubbable in the sidebar and attachable to chat, plus a subtle `ui.canvas` vector overlay showing live tap ripples and swipe vectors as you or the agent interact with the device.
-- **Compact Set-of-Marks Agent Toolkit + Bundled Skill** — Converts 30 KB raw `uiautomator` XML into a ~2 KB numbered interactive tree (`[4] Button "Continue" (180,1920)-(900,2040) id=btn_continue`) with password masking (`••••`), returns real PNG `FileContent` vision screenshots, enforces per-session device leases, protects personal phones via `protectedSerials`/`protectedModels`, and ships an auto-registered `android-panel` skill.
-- **TUI Companion (`./tui`)** — Terminal users get `/android` interactive dialogs (device attach, screenshot, APK install, form-factor switch, crash report, logcat, AVD & wireless controls) plus a non-intrusive `home.footer.status` indicator when a device is attached.
-- **Zero Mandatory Native Builds** — Pure TypeScript server + zero-build CommonJS ES2021 GUI folder (`plugin.toml`, contract `1.22`). Uses system `adb` (required) and upgrades smoothly when `ffmpeg`, `emulator`, `avdmanager`, or `aapt2` are present.
-
----
-
-## Architecture
+<h3 align="center">A live Android device in OpenCode, driven by you and your coding agent.</h3>
 
 <p align="center">
-  <img src="docs/architecture.png" alt="opencode-android-panel dual-topology architecture" width="100%" />
+  <a href="https://opencode.ai"><img src="https://img.shields.io/badge/OpenCode-v2.6.6%2B-0B7F45?style=flat-square&labelColor=30363D" alt="OpenCode v2.6.6+"></a>
+  <a href="#how-it-works"><img src="https://img.shields.io/badge/GUI%20contract-1.22-0B7F45?style=flat-square&labelColor=30363D" alt="GUI contract 1.22"></a>
+  <a href="#agent-tools"><img src="https://img.shields.io/badge/agent%20tools-15-0B7F45?style=flat-square&labelColor=30363D" alt="15 agent tools"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0B7F45?style=flat-square&labelColor=30363D" alt="MIT license"></a>
 </p>
 
-### Three-Tier Adaptive Frame Pipeline
+<p align="center">
+  <strong>
+  <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
+  <a href="#features">Features</a> &nbsp;·&nbsp;
+  <a href="#agent-tools">Agent tools</a> &nbsp;·&nbsp;
+  <a href="#how-it-works">How it works</a> &nbsp;·&nbsp;
+  <a href="#configuration">Configuration</a> &nbsp;·&nbsp;
+  <a href="#reference">Reference</a>
+  </strong>
+</p>
 
-| Tier | Pipeline | When used | Notes |
-|---|---|---|---|
-| **1 (Primary)** | `adb exec-out screenrecord --output-format=h264` → `ffmpeg` → MJPEG | `adb` + `ffmpeg` available (`stream.mode: "auto"` or `"mjpeg"`) | Smooth 15–20 fps, small ~20–60 KB frames, auto-recycles cleanly before Android's 180 s limit, retries once without `--size` if a device encoder rejects custom dimensions |
-| **2 (Fallback)** | `adb exec-out screencap` (raw 12/16-byte RGBA) → `ffmpeg` → MJPEG | `screenrecord` blocked/unsupported while `ffmpeg` available | Adaptive active/idle polling, SHA-256 frame deduplication |
-| **3 (Universal)** | `adb exec-out screencap -p` (PNG) | Zero extra dependencies (`ffmpeg` missing or `stream.mode: "screencap"`) | Strips prepended device warnings, locates PNG signature/IHDR, adaptive polling |
+<p align="center">
+  <img src="docs/panel-preview.png" width="100%" alt="OpenCode Desktop with the Android panel open. The chat shows the agent installing an APK, reading a UI snapshot, tapping Continue and switching to a foldable layout; the panel mirrors the device with a crash banner, an action filmstrip and a navigation dock.">
+</p>
+<p align="center"><sub>Layout preview drawn from the panel's component structure. Illustrative, not a live capture.</sub></p>
 
-### Transport Selection
+**opencode-android-panel** mirrors an emulator or a physical phone in an OpenCode Desktop side panel and gives your agent 15 tools to drive the same screen: install the build, tap through the flow, read the UI tree, catch the crash. It works the same on a local or a remote OpenCode server. Remote frames travel over OpenCode's authenticated RPC, so there are no extra ports to open.
 
-- **Local Desktop + Local Server (`Server.IsLocal() === true`)**: Upgrades to a token-gated `127.0.0.1` WebSocket (`timingSafeEqual` 32-byte hex token, 60 s ticket TTL) pushing binary JPEG/PNG frames directly into `Images.CreateSurface` + `Images.UpdateEncodedAsync`, automatically falling back to RPC long-poll on any socket error.
-- **Remote Desktop → Remote Server (`Server.IsLocal() === false`)**: Uses OpenCode's authenticated `Server.RpcAsync("android-panel", "getFrame", { cursor, waitMs })` long-poll with `seq`/`etag` deduplication. No extra ports, reverse proxy rules, or loopback assumptions required.
-- **Desktop-Local ADB Bridge**: When connected to a remote server, OpenCode Desktop can simultaneously drive a phone or emulator plugged into your workstation via `Process.Spawn`/`RunAsync`, render directly to your local GPU surface, and relay agent tool calls (including chunked workspace APK transfers up to 48 MiB) over `bridgeCommandPoll` / `bridgeCommandResult` / `bridgeBlobGet`.
-
----
-
-## Requirements
-
-- **OpenCode V2** (`2.6.3+`) with **OpenCode Desktop** supporting GUI plugin contract **`1.22`** (or OpenCode CLI/TUI for server + `./tui`).
-- **Node.js `22+`** (for development/tests).
-- **Android SDK Platform-Tools (`adb`)** on `PATH`, via `ANDROID_HOME` / `ANDROID_SDK_ROOT` / `ADB_PATH`, in standard SDK locations (`~/Android/Sdk`, `~/Library/Android/sdk`, `%LOCALAPPDATA%\Android\Sdk`, `~/.bubblewrap/android_sdk`), or set via plugin options.
-- **Optional (gracefully degraded if absent):**
-  - `ffmpeg` (for continuous H.264→MJPEG streaming; falls back to PNG `screencap -p` if missing)
-  - Android `emulator` + `avdmanager` (for AVD boot/stop/wipe/snapshots; physical USB & wireless devices still work without them)
-  - `aapt2` / `aapt` (for rich workspace APK package/version/activity badging; install still works without them)
-
----
-
-## Installation
-
-### 1. From GitHub (recommended)
+## Quick start
 
 ```sh
-opencode plugin add github:AnthonyP05/opencode-android-panel
+opencode plugin add github:AnthonyP05/opencode-android-panel#main
 ```
 
-Or add directly to `~/.config/opencode/opencode.jsonc`:
+Open the panel with `mod+alt+a` or `/android`, pick a device, then ask your agent:
+
+> *Install the debug APK, tap "Continue", and check how the dashboard looks on a foldable.*
+
+**Needs** OpenCode v2.6.6+ and Android platform-tools (`adb`). `ffmpeg`, `emulator` + `avdmanager` and `aapt2` are optional; each one unlocks more (smooth streaming, AVD control, APK metadata).
+
+<details>
+<summary><b>More ways to install</b>: config file, local checkout, remote server, TUI</summary>
+
+**Config file.** Add the plugin to `~/.config/opencode/opencode.jsonc` or a project's `opencode.jsonc`:
 
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugins": [
-    "github:AnthonyP05/opencode-android-panel"
-  ]
+  "plugins": ["github:AnthonyP05/opencode-android-panel#main"]
 }
 ```
 
-### 2. From a local checkout
+**Local checkout.** Clone, install, then list the folder in `plugins` as `"/path/to/opencode-android-panel"`:
 
 ```sh
 git clone https://github.com/AnthonyP05/opencode-android-panel.git
-cd opencode-android-panel
-npm install
+cd opencode-android-panel && npm install
 ```
 
-Add the checkout directory to `~/.config/opencode/opencode.jsonc` (or a project's `opencode.jsonc`):
-
-```jsonc
-{
-  "$schema": "https://opencode.ai/config.json",
-  "plugins": [
-    "/path/to/opencode-android-panel"
-  ]
-}
-```
-
-To preview the Desktop GUI plugin for a single launch without editing config:
+To try the Desktop panel for a single launch without editing config:
 
 ```sh
 opencode-desktop --plugin-dir /path/to/opencode-android-panel/gui
 ```
 
-### 3. Remote Server + Desktop Setup
+**Remote server.** With OpenCode v2.6.6+, install the plugin on the server only. OpenCode Desktop fetches the `gui/` bundle from `GET /api/plugin/gui?include=files`, asks you to approve its capabilities (`process`, `network`, `server-write`), and turns on both the remote panel and the Desktop-local ADB bridge. Servers on 2.6.3–2.6.5 don't return `files`: upgrade them (`opencode upgrade && opencode service restart`) or install the plugin on the Desktop machine too.
 
-OpenCode Desktop loads GUI plugins (`./gui-experimental`) from the **Desktop machine's** local configuration, while agent tools and RPC run on the **server**. For a remote server setup:
-
-1. Add `opencode-android-panel` to `~/.config/opencode/opencode.jsonc` on your **remote server** (enables agent tools, RPC, streaming, and bridge endpoint).
-2. Add `opencode-android-panel` to `~/.config/opencode/opencode.jsonc` on your **Desktop machine** (loads the contract `1.22` side panel and optional Desktop-local ADB bridge).
-3. Approve the plugin's declared capabilities (`process`, `network`, `server-write`) when Desktop prompts on first load.
-
-### 4. TUI-only against a remote server
-
-OpenCode automatically loads `./tui` alongside the server plugin for local servers. When connecting the CLI/TUI to a remote server, also add it to `~/.config/opencode/cli.json`:
+**TUI against a remote server.** Local servers load `./tui` automatically. For a remote server, also add the plugin to `~/.config/opencode/cli.json`:
 
 ```json
-{
-  "plugins": ["github:AnthonyP05/opencode-android-panel"]
-}
+{ "plugins": ["github:AnthonyP05/opencode-android-panel#main"] }
 ```
 
----
+**Finding the SDK.** `adb` is found on `PATH`, through `ANDROID_HOME`, `ANDROID_SDK_ROOT` or `ADB_PATH`, in the standard SDK folders (`~/Android/Sdk`, `~/Library/Android/sdk`, `%LOCALAPPDATA%\Android\Sdk`, `~/.bubblewrap/android_sdk`), or from the [path options](#configuration).
 
-## Configuration
+</details>
 
-Pass options using the object plugin form in `opencode.jsonc`:
+## Features
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <b>Emulators and real phones</b><br>
+      Boot, stop, snapshot and wipe AVDs headlessly, or mirror phones over USB and wireless ADB, with pairing and mDNS discovery.
+    </td>
+    <td width="50%" valign="top">
+      <b>Local or remote, one panel</b><br>
+      The same panel whether OpenCode runs on your laptop or on a server over SSH or VPN. The Desktop-local bridge even drives a phone plugged into your own machine.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <b>Build → install → crash → chat</b><br>
+      Finds Gradle, Flutter and React Native/Expo APKs in the workspace and installs and launches them in one click. When the app crashes, one more click sends the stack trace and a screenshot to chat.
+    </td>
+    <td width="50%" valign="top">
+      <b>Made for agents</b><br>
+      15 tools and a bundled <code>android-panel</code> skill. Snapshots turn the screen into a compact, numbered tree the agent taps by label; screenshots come back as real images.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <b>Responsive presets</b><br>
+      Compact, standard and large phones, foldable cover and unfolded, tablet, or a custom <code>W×H@DPI</code>, with one-click reset to native.
+    </td>
+    <td width="50%" valign="top">
+      <b>Filmstrip and touch trails</b><br>
+      Before/after frames for installs, taps, swipes and crashes, ready to scrub or attach to chat. Live ripples show where you or the agent touched.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <b>Guard rails</b><br>
+      Per-session device leases, read-only protected phones, OpenCode permission checks on every mutating tool, and injection-safe process spawning.
+    </td>
+    <td width="50%" valign="top">
+      <b>Terminal companion</b><br>
+      <code>./tui</code> brings <code>/android</code> dialogs and a footer status to the OpenCode TUI: attach, screenshots, installs, form factors and crash reports.
+    </td>
+  </tr>
+</table>
+
+### Where to find it
+
+| Surface | How |
+|---|---|
+| **Desktop panel** | `mod+alt+a` or `/android`. Tabs: **Screen**, **Apps**, **Logs**, **Devices** |
+| **Command palette** | *Android: Send screenshot to chat* · *Android: Build & install latest APK* · *Android: Refresh devices* · *Android Panel Settings* |
+| **Composer `+` menu** | *Android: Send screenshot to chat* |
+| **TUI** (`./tui`) | `/android` menu, plus `/android-devices` · `/android-screenshot` · `/android-install` · `/android-form-factor` · `/android-crash` |
+
+<details>
+<summary><b>Panel tour</b></summary>
+
+- **Header**: device picker (server devices, this computer, stopped AVDs), refresh, play/pause, form-factor switcher, filmstrip toggle, an **Agent access** toggle that respects protected and blocked devices, and an overflow menu.
+- **Screen**: the mirrored display with exact tap and swipe mapping, live touch trails, screen-off and lock detection with **Wake screen**, the crash banner, the action filmstrip tray, and a nav dock (Back, Home, Recents, Rotate, Power, screenshot to chat) with a live FPS and codec readout.
+- **Apps**: workspace APKs with variant badges and package/version metadata, **Install & launch**, a package launcher and a deep-link runner.
+- **Logs**: the latest crash with **Send crash + screenshot to chat**, a severity filter, search, copy, clear and **Send logs to chat**.
+- **Devices**: form-factor presets and a custom size dialog, AVD manager (start, stop, restart, snapshots, wipe with confirmation), wireless ADB pair/connect/discover, and a local/remote transport summary.
+- **Pills**: the titlebar and composer pills, and the TUI's `home.footer.status` line, appear only while a device is attached.
+
+</details>
+
+## Agent tools
+
+The plugin registers an `android` tool namespace and an `android-panel` skill that teaches the inspect → act → verify → logcat loop. In Code Mode the agent calls `android.<name>`; as direct tools they are `android_<name>`.
+
+| Permission | Tools |
+|---|---|
+| *none (read-only)* | `devices` · `screenshot` · `snapshot` · `logcat` · `filmstrip` |
+| `android_control` | `tap` · `swipe` · `type` · `key` · `form_factor` · `apk` launch/open URL · `logcat` and `filmstrip` clear |
+| `android_install` | `apk` install/uninstall |
+| `android_lifecycle` | `attach` (when booting an AVD) · `avd` (all but listing) · `wireless` pair/connect/disconnect |
+| `android_shell` | `shell` (allowlisted, read-only commands) |
+
+<details>
+<summary><b>All 15 tools</b></summary>
+
+| Tool | What it does |
+|---|---|
+| `android_devices` | Lists USB and wireless devices, running emulators, stopped AVDs and Desktop-local bridged devices |
+| `android_attach` | Attaches the session to a device, boots and attaches a stopped AVD, or detaches |
+| `android_screenshot` | Returns a PNG screenshot as image content the model can see |
+| `android_snapshot` | Returns a numbered Set-of-Marks tree of interactive elements (passwords masked), optionally with a PNG |
+| `android_tap` | Taps or long-presses by snapshot label, visible text, pixel `x`/`y` or normalized `nx`/`ny` |
+| `android_swipe` | Swipes or scrolls by direction or explicit coordinates |
+| `android_type` | Types into the focused field: fast ASCII path, Unicode through the ADBKeyboard IME (restored afterwards), optional `clear` and `commit` |
+| `android_key` | Presses named keys (`back`, `home`, `recents`, `power`, `wakeup`, `enter`, …), rotates, or switches dark/light mode |
+| `android_form_factor` | Applies a preset (`native`, `compact-phone`, `standard-phone`, `large-phone`, `foldable-cover`, `foldable-unfolded`, `tablet`) or a custom size and density |
+| `android_apk` | Lists workspace APKs, installs (`latest: true` or a workspace path, optionally launching), uninstalls, launches a package or opens a deep link |
+| `android_logcat` | Reads filtered, structured logcat, extracts the latest crash, or clears the buffer |
+| `android_filmstrip` | Lists, inspects (as an image), captures or clears the session's before/after frames |
+| `android_avd` | Lists, starts, stops, restarts, wipes or deletes AVDs and manages snapshots; destructive actions need `confirm: true` |
+| `android_wireless` | Discovers (mDNS), lists, pairs, connects and disconnects wireless ADB devices |
+| `android_shell` | Runs allowlisted, read-only diagnostics (`getprop`, `dumpsys`, `wm`, `pm`, `settings`, `logcat`, …) |
+
+</details>
+
+<details>
+<summary><b>Require approval before the agent touches a device</b></summary>
+
+OpenCode allows actions that no permission rule matches. To get a prompt before the agent taps, installs, boots an AVD or runs `android_shell`, add `ask` rules to `opencode.jsonc`:
 
 ```jsonc
 {
-  "$schema": "https://opencode.ai/config.json",
+  "permissions": [
+    { "action": "android_control", "resource": "*", "effect": "ask" },
+    { "action": "android_install", "resource": "*", "effect": "ask" },
+    { "action": "android_lifecycle", "resource": "*", "effect": "ask" },
+    { "action": "android_shell", "resource": "*", "effect": "ask" }
+  ]
+}
+```
+
+</details>
+
+## How it works
+
+<p align="center">
+  <img src="docs/architecture.png" width="100%" alt="Architecture: OpenCode Desktop (side panel, stream controller, Desktop-local ADB bridge, TUI companion) exchanges RPC, events, loopback WebSocket frames and bridge polls with the OpenCode server plugin (session leases, frame hub and crash watchdog, 15 agent tools and skill, bridge registry), which drives emulators, physical phones and workspace builds over ADB.">
+</p>
+
+1. **The server plugin owns the devices.** It runs `adb` and the emulator, gives each session an exclusive device lease, captures frames, and registers the agent tools, the skill and the RPC endpoints.
+2. **Desktop renders the panel and streams frames.** With a local server, frames arrive over a token-gated `127.0.0.1` WebSocket. With a remote server, they come through OpenCode's authenticated RPC long-poll.
+3. **The bridge covers the third case.** Connected to a remote server with a phone plugged into your own machine? Desktop runs `adb` locally, and the server relays the agent's tool calls to it.
+
+<details>
+<summary><b>Frame pipeline and transports</b></summary>
+
+| Tier | Pipeline | Used when |
+|---|---|---|
+| **1** | `adb exec-out screenrecord --output-format=h264` → `ffmpeg` → MJPEG | `ffmpeg` is available (the default path). Restarts cleanly at Android's `screenrecord` time limit |
+| **2** | `adb exec-out screencap` (raw) → `ffmpeg` → MJPEG | `screenrecord` is blocked or unsupported on the device |
+| **3** | `adb exec-out screencap -p` (PNG) | No `ffmpeg`, or `stream.mode: "screencap"` |
+
+- **Local server**: a loopback WebSocket bound to `127.0.0.1`, gated by a 32-byte random token compared with `timingSafeEqual`, pushes binary frames straight into the panel's image surface. Any socket error falls back to RPC.
+- **Remote server**: the `getFrame` RPC (via `Server.RpcAsync`) long-polls by frame sequence number (`cursor`, `waitMs`), and identical frames are dropped by SHA-256 etag before they are sent.
+- **Desktop-local bridge**: Desktop spawns `adb` on your machine, renders to its own surface, and serves agent tool calls relayed through `bridgeCommandPoll` / `bridgeCommandResult`. Workspace APKs reach the bridge in chunks through `bridgeBlobGet`, up to 48 MiB.
+- **Idle**: capture stops when nobody is watching (tab hidden, panel closed, window unfocused) and resumes on focus.
+
+</details>
+
+## Configuration
+
+Everything works with no options. To set some, switch the plugin entry to its object form:
+
+```jsonc
+{
   "plugins": [
     {
-      "package": "github:AnthonyP05/opencode-android-panel",
+      "package": "github:AnthonyP05/opencode-android-panel#main",
       "options": {
         "sdkPath": "~/Android/Sdk",
-        "protectedModels": ["Pixel 9 Pro"],
-        "protectedSerials": [],
-        "allowedSerials": [],
-        "allowProtectedAgent": false,
-        "stream": {
-          "width": 540,
-          "jpegQuality": 5,
-          "localMaxFps": 20,
-          "remoteMaxFps": 12,
-          "idleFps": 1,
-          "localWs": true,
-          "mode": "auto"
-        },
-        "emulator": {
-          "headless": true,
-          "gpu": ["auto", "swiftshader_indirect", "host"],
-          "audio": false,
-          "noBootAnim": true,
-          "bootTimeoutMs": 180000
-        },
-        "filmstrip": {
-          "enabled": true,
-          "maxEntries": 12
-        },
-        "idleDetachMs": 600000
+        "protectedModels": ["Pixel 8"],
+        "stream": { "width": 540, "mode": "auto" },
+        "emulator": { "headless": true }
       }
     }
   ]
 }
 ```
 
+<details>
+<summary><b>All options</b></summary>
+
 | Option | Default | Description |
 |---|---|---|
-| `adbPath`, `sdkPath`, `emulatorPath`, `ffmpegPath`, `avdmanagerPath`, `aaptPath`, `aapt2Path` | auto-discovered | Explicit executable or SDK root overrides |
-| `protectedSerials`, `protectedModels`, `protectedAvds` | `[]` | Glob patterns (`*`, `?`, case-insensitive) marking personal devices read-only for agents |
-| `allowedSerials` | `[]` | Optional strict allowlist; when non-empty, unlisted devices are blocked from agent control |
-| `allowProtectedAgent` | `false` | Explicitly allow agent mutations on protected devices (cannot be overridden by agent arguments) |
-| `stream.width` | `540` | Mirror output width in pixels (`240..1080`, forced even) |
-| `stream.jpegQuality` | `5` | `ffmpeg` MJPEG quality (`2` best .. `20` smallest) |
-| `stream.maxFrameBytes` | `262144` | Encoded frame budget; auto-shrinks quality/width when exceeded |
-| `stream.localMaxFps` / `remoteMaxFps` / `idleFps` | `20` / `12` / `1` | Adaptive publish frame rates (ramps up on input, throttles when static) |
-| `stream.localWs` | `true` | Enable loopback `127.0.0.1` WebSocket fast path when `Server.IsLocal()` is true |
-| `stream.mode` | `"auto"` | `"auto"`, `"mjpeg"`, or `"screencap"` |
-| `emulator.headless` | `true` | Launch AVDs with `-no-window` so the sidebar *is* the emulator window |
-| `emulator.gpu` | `["auto", "swiftshader_indirect", "host"]` | Ordered GPU fallback chain when booting AVDs |
-| `filmstrip.enabled` / `maxEntries` | `true` / `12` | Per-session action filmstrip ring buffer (`2..30`) |
-| `idleDetachMs` | `600000` | Auto-release idle device leases after 10 minutes (`0` disables; never powers off devices) |
+| `adbPath`, `sdkPath`, `emulatorPath`, `ffmpegPath`, `avdmanagerPath`, `aaptPath`, `aapt2Path` | auto-discovered | Explicit tool or SDK root paths |
+| `protectedSerials`, `protectedModels`, `protectedAvds` | `[]` | Case-insensitive globs (`*`, `?`) for devices the agent may view but not control |
+| `allowedSerials` | `[]` | When non-empty, the agent can control only these devices |
+| `allowProtectedAgent` | `false` | Lets the agent control protected devices. Agent arguments can't override it |
+| `stream.width` | `540` | Mirror width in pixels (`240`–`1080`, made even) |
+| `stream.jpegQuality` | `5` | `ffmpeg` MJPEG quality (`2` best … `20` smallest) |
+| `stream.maxFrameBytes` | `262144` | Frame size budget. Larger frames make the encoder shrink |
+| `stream.localMaxFps` / `remoteMaxFps` / `idleFps` | `20` / `12` / `1` | Frame-rate ceilings: local, remote, and when idle |
+| `stream.captureIdleStopMs` | `15000` | Stops capture this long after the last viewer leaves |
+| `stream.localWs` | `true` | Use the loopback WebSocket when the server is local |
+| `stream.mode` | `"auto"` | `"auto"`, `"mjpeg"` or `"screencap"` |
+| `emulator.headless` | `true` | Boot AVDs with `-no-window`, so the panel is the emulator window |
+| `emulator.gpu` | `["auto", "swiftshader_indirect", "host"]` | GPU modes to try in order (`angle_indirect` also accepted) |
+| `emulator.audio` / `noBootAnim` / `coldBoot` | `false` / `true` / `false` | Emulator launch flags |
+| `emulator.bootTimeoutMs` | `180000` | How long to wait for an AVD to boot |
+| `filmstrip.enabled` / `maxEntries` | `true` / `12` | Per-session action filmstrip (`2`–`30` entries) |
+| `idleDetachMs` | `600000` | Releases idle device leases after 10 minutes (`0` disables). Never powers a device off |
 
----
+</details>
 
-## Agent Tools & Bundled Skill
+## Reference
 
-The plugin registers the **`android`** tool namespace (`codemode: true`) plus the **`android-panel`** skill (`skills/android-panel/SKILL.md`), teaching agents the inspect → act → verify → logcat loop automatically.
+<details>
+<summary><b>Verification</b>: live server checks and the test suite</summary>
 
-| Tool | Purpose | Permission Action |
-|---|---|---|
-| `android_devices` | List USB/wireless devices, running emulators, stopped AVDs, and Desktop-local bridged devices | *(read-only)* |
-| `android_attach` | Attach session to a device, boot & attach a stopped AVD, or detach (`detach: true`) | `android_lifecycle` (only when booting an AVD) |
-| `android_screenshot` | Capture PNG screenshot returned as real vision `FileContent` (`data:image/png;base64,...`) | *(read-only)* |
-| `android_snapshot` | Bounded `uiautomator` Set-of-Marks accessibility tree (~2 KB, password masked) + optional PNG | *(read-only)* |
-| `android_tap` | Tap or long-press by Set-of-Marks `label`, visible `text`, pixel `x`/`y`, or normalized `nx`/`ny` | `android_control` |
-| `android_swipe` | Swipe or multi-step scroll by direction (`up`/`down`/`left`/`right`) or explicit coordinates | `android_control` |
-| `android_type` | Type text (chunked ASCII fast-path + Unicode clipboard / ADB IME fallback, `clear`, `commit`) | `android_control` |
-| `android_key` | Press named hardware/nav keys (`back`, `home`, `recents`, `power`, `enter`, etc.), rotate, or toggle dark/light mode | `android_control` |
-| `android_form_factor` | Switch responsive presets (`native`, `compact-phone`, `standard-phone`, `large-phone`, `foldable-cover`, `foldable-unfolded`, `tablet`) or custom `W×H@DPI` | `android_control` |
-| `android_apk` | Auto-detect workspace APKs (`list`), install (`latest: true` or workspace-relative `path`, with `launch: true`), `uninstall`, `launch` package, or `open_url` deep link | `android_install` / `android_control` |
-| `android_logcat` | Read filtered structured logcat, extract latest `crash` (`FATAL EXCEPTION` stack trace), or `clear` | *(read-only)*; `android_control` on `clear` |
-| `android_filmstrip` | List, inspect (returns `FileContent` image), capture, or clear session action filmstrip | *(read-only)*; `android_control` on `clear` |
-| `android_avd` | Manage AVDs (`list`, `start`, `stop`, `restart`, `wipe`, `delete`, `snapshot_list`/`save`/`load`/`delete`) | `android_lifecycle` |
-| `android_wireless` | Manage Wireless ADB (`discover` mDNS, `pair`, `connect`, `disconnect`) | `android_lifecycle` |
-| `android_shell` | Run strict argv-only allowlisted read-only diagnostic commands (`getprop`, `dumpsys`, `wm`, `pm list`, etc.) | `android_shell` |
+Checked against a live **OpenCode v2.6.6** server with the plugin installed:
 
----
+| Request | Confirms |
+|---|---|
+| `GET /api/plugin` | The plugin is `active` with its `server`, `rpc`, `tui` and `gui` parts |
+| `GET /api/plugin/gui?include=files` | The server ships the `gui/` bundle, so Desktop can load the panel remotely |
+| `GET /api/skill` | The bundled `android-panel` skill is registered |
+| `POST /api/rpc/android-panel/state` | The RPC router answers with session state and the detected host tools (`adb`, `emulator`, `ffmpeg`, `aapt2`) |
 
-## Desktop Shortcuts, Panel Tabs & TUI Commands
+`npm run check` runs both typecheckers and the Vitest suite. CI runs the same steps on Ubuntu, macOS and Windows.
 
-### OpenCode Desktop Panel (`AddPanel`, width `390pt`, narrow/mobile drawer supported)
+| Step | Covers |
+|---|---|
+| `typecheck:server` | Server, RPC, tools, TUI and tests |
+| `typecheck:gui` | The GUI against the `@opencode/plugin` contract 1.22 types (`strict`, `checkJs`) |
+| `test/core-discovery-metadata.test.ts` | Options, SDK and tool discovery, PNG/raw/JPEG framing, serial validation, device metadata |
+| `test/core-safety-queue-filmstrip.test.ts` | Device policies and globs, the operation queue, filmstrip, touch trails, crash watchdog |
+| `test/adb-actions.test.ts` | Input, form factors, UI dumps and snapshots, AVDs, wireless ADB, APKs, logcat |
+| `test/stream-ws-bridge.test.ts` | `ffmpeg` arguments, MJPEG extraction, the frame hub, the loopback WebSocket, the bridge registry |
+| `test/server-plugin-e2e.test.ts` | Plugin registration, the full agent tool loop, session isolation, tool guards, RPC contracts, the bridge end to end |
+| `test/gui-tui-contract.test.ts` | Manifest schema and size limits, a static GUI contract audit, live GUI and TUI runs against the real server RPC, Desktop bridge commands, a repository privacy scan |
 
-- **Header Bar:** Grouped Device Picker popover (Server Devices / This Computer / Stopped AVDs), Refresh, Play/Pause Stream, Form-Factor quick switcher, Filmstrip toggle, **Agent On/Off** pill, Overflow menu (Rotate, Dark Mode, Snapshots, Wireless ADB, Compact view, Settings).
-- **Screen Tab:** Centered phone bezel + `ui.surface` (`fit: "contain"`, exact `nx`/`ny` coordinate mapping, `captureKeys: true`), live `ui.canvas` Touch Trails overlay, Crash-to-Chat alert banner, collapsible Action Filmstrip tray (click any card to preview Before/After or attach to chat), and Hardware Nav Dock (Back, Home, Recents, Rotate, Power, Screenshot to Chat, live FPS/codec/mode readout).
-- **Apps Tab:** Auto-detected workspace APKs with variant badge, package/version metadata, one-click **Install & Launch**, manual package launcher, and deep-link runner.
-- **Logs Tab:** Latest crash card with **"Send crash + screenshot to chat"**, severity segmented filter (`All / Error / Warn / Info`), `Crashes` pill, search filter, Copy, Clear, and **"Send logs to chat"**.
-- **Devices Tab:** Form-Factor presets + Custom dialog, AVD manager (Start/Stop/Restart/Snapshots/Wipe with destructive confirmation), Wireless ADB Pair/Connect/Discover, and Local/Remote transport summary.
-- **Commands & Menus:**
-  - `mod+alt+a` / `/android` — Toggle Android Panel
-  - `mod+alt+shift+s` / `/android-screenshot` — Capture Android Screenshot to Chat
-  - `/android-install` — Install Latest Workspace APK
-  - `/android-refresh` — Refresh Android Devices
-  - `/android-settings` — Open Android Panel Settings (`Settings › Android Panel`)
-  - Composer `+` menu (`composer.add`) — **Attach Android screenshot**
-  - Titlebar pill & Composer pill — Shown only while a device is attached (zero idle clutter)
+</details>
 
-### OpenCode TUI (`./tui`)
+<details>
+<summary><b>Known constraints</b></summary>
 
-- `/android` — Interactive menu dialog (attach/boot, detach, screenshot, install APK, form factors, crash report, logcat, AVD & wireless controls)
-- `/android-devices`, `/android-screenshot`, `/android-install`, `/android-form-factor`, `/android-crash`
-- `home.footer.status` — Shows `Android: <device>` (and `[CRASH]` alert if a crash is detected) only when attached
+- **Experimental GUI API.** OpenCode Desktop's `./gui-experimental` contract (`1.22`) may change between OpenCode releases.
+- **Remote GUI delivery needs a v2.6.6+ server.** Older 2.6.3–2.6.5 servers need the plugin installed on the Desktop machine as well.
+- **Bridge APK limit.** APKs sent to a Desktop-local device are capped at 48 MiB (Desktop's plugin temp store has a 64 MiB quota). Install larger APKs from the machine the device is plugged into.
+- **Secure screens.** Android blocks capture of `FLAG_SECURE` windows (banking, DRM, PIN prompts). The panel detects screen-off and lock states and offers **Wake screen** or unlock guidance; it never tries to bypass OS protections.
+- **Sparse accessibility trees.** Some WebViews and games expose few nodes. Fall back to `android_screenshot` plus coordinate taps.
 
----
+</details>
 
-## Verified Proof & Test Evidence
+<details>
+<summary><b>Security model</b></summary>
 
-Every layer of `opencode-android-panel` has been verified against both the real installed **`@opencode/plugin` (`2.6.6`, GUI contract `1.22`)** type definitions and a live **`opencode v2.6.3`** server.
+- **No shell injection.** Host tools (`adb`, `emulator`, `ffmpeg`, `aapt2`) run as argv arrays with `shell: false`. Windows `.bat` tools go through a wrapper that validates every argument against an allowlist. Arguments sent to `adb shell` are POSIX single-quoted.
+- **Scoped permissions.** Mutating tools call `ctx.permission.assert` (`android_control`, `android_install`, `android_lifecycle`, `android_shell`) and never swallow a rejection.
+- **Device protection.** `protectedSerials`, `protectedModels` and `protectedAvds` make devices read-only for the agent; `allowedSerials` limits it to an explicit list.
+- **Workspace confinement.** APK installs resolve the `realpath` and refuse anything outside the workspace.
+- **Secret handling.** Wireless pairing codes are redacted from logs and errors, password fields are masked as `••••` in snapshots, and the loopback and bridge tokens are 32 random bytes checked with `timingSafeEqual`.
 
-### 1. Live `opencode v2.6.3` Server Verification
-
-Loading the plugin in an isolated workspace against `opencode v2.6.3` (output paths sanitized):
-
-```json
-// GET /api/plugin
-{
-  "id": "opencode-android-panel",
-  "source": { "type": "local", "path": "/path/to/opencode-android-panel" },
-  "features": {
-    "server": true,
-    "tui": true,
-    "rpc": true,
-    "gui": true
-  },
-  "state": { "status": "active" }
-}
-```
-
-```json
-// GET /api/plugin/gui?id=opencode-android-panel
-{
-  "data": {
-    "directory": "/path/to/opencode-android-panel/gui",
-    "manifest": "/path/to/opencode-android-panel/gui/plugin.toml",
-    "revision": "d4efd7090aa0da5a5f01e75415278762c52710c81096ca04075e71efcb70e620",
-    "options": {}
-  }
-}
-```
-
-```json
-// GET /api/skill (filtered)
-[{ "id": "android-panel", "name": "android-panel" }]
-
-// POST /api/rpc/android-panel/state
-{
-  "output": {
-    "sessionID": "ses_final_verify",
-    "attached": false,
-    "device": null,
-    "activeFormFactor": "native",
-    "agentAccess": false,
-    "busy": null,
-    "stream": { "active": false, "starting": false, "targetFps": 20, "fps": 0, "consecutiveFailures": 0 },
-    "latestCrash": null,
-    "filmstripCount": 0,
-    "tools": { "adb": true, "emulator": false, "ffmpeg": true, "aapt2": true },
-    "streamSettings": { "width": 540, "jpegQuality": 5, "maxFps": 20, "mode": "auto" }
-  }
-}
-```
-
-### 2. Automated Typecheck, Contract & Integration Test Suite (`npm run check`)
-
-```text
-> npm run typecheck:server   → tsc --noEmit -p tsconfig.json        (0 errors)
-> npm run typecheck:gui      → tsc --noEmit -p gui/tsconfig.json    (0 errors, strict + checkJs)
-> npm test                   → vitest run
-
- ✓ test/core-safety-queue-filmstrip.test.ts (38 tests)
- ✓ test/core-discovery-metadata.test.ts     (39 tests)
- ✓ test/stream-ws-bridge.test.ts            (27 tests)
- ✓ test/adb-actions.test.ts                 (31 tests)
- ✓ test/server-plugin-e2e.test.ts           ( 7 tests)
- ✓ test/gui-tui-contract.test.ts            (11 tests)
-
- Test Files  6 passed (6)
-      Tests  153 passed (153)
-```
-
-What the 153 tests verify:
-- **GUI Contract `1.22` & UI Compliance (`test/gui-tui-contract.test.ts`)**: Strict `plugin.toml` JSON Schema validation, file/size caps (< 2 MiB/file, < 16 MiB total), 0 missing `I18n.T` keys across all 416 strings, 100% verified `BuiltinIconName` + custom `gui/icons/*.svg`, zero hardcoded hex colors, zero forbidden ES2022+/DOM/Node globals, and **in-process live `gui/init.js` ↔ real `src/index.ts` RPC integration** exercising all 4 tabs, `Images.UpdateEncodedAsync(surface, Uint8Array)` frame delivery, human tap/swipe/key input, form-factor preset & custom dialog, filmstrip, touch trails, crash banner, settings search row IDs, and leak-free `Disposing` cleanup.
-- **TUI Companion (`test/gui-tui-contract.test.ts`)**: Live `src/tui.tsx` wired to real server RPC handlers verifying `/android` commands, dialogs, RPC events, and `home.footer.status`.
-- **Full Server Plugin & Agent Tool Loop (`test/server-plugin-e2e.test.ts`)**: Full `devices → attach → apk install/launch → snapshot → tap(label) → screenshot (PNG FileContent) → form_factor → filmstrip → logcat crash` loop, `protectedModels` / `AGENT_ACCESS_REVOKED` / permission propagation / `DEVICE_IN_USE` / `session.deleted` cleanup, and Desktop-local bridge E2E including chunked `bridgeBlobGet` APK installation.
-- **Core, Streaming, WS, Bridge & ADB Actions (`test/core-*.test.ts`, `test/stream-ws-bridge.test.ts`, `test/adb-actions.test.ts`)**: Cross-platform SDK discovery, binary PNG/raw/MJPEG framing, `FrameHub` dedupe/long-poll/abort, token-gated `127.0.0.1` WebSocket, `BridgeRegistry` auth/TTL/48 MiB cap, all 7 form-factor presets, bounded `uiautomator` Set-of-Marks parser & password masking, AVD port allocation/boot/snapshots, wireless ADB pairing secret redaction, workspace-confined APK resolution, and structured logcat/crash extraction.
-- **Public Privacy Guard**: Automated scan confirming zero personal home paths, private IPs, or hardcoded credentials anywhere in the repository.
-
----
-
-## Known Constraints & Trade-offs
-
-- **Experimental GUI API (`1.22`)**: OpenCode Desktop's `./gui-experimental` API is marked experimental and may evolve across OpenCode releases.
-- **Desktop GUI discovery on remote servers**: OpenCode Desktop loads GUI plugins from the Desktop machine's local config rather than fetching GUI folders from a remote server, so remote setups install the plugin on both machines.
-- **Bridge APK size cap**: Desktop-local bridge transfers workspace APKs via chunked RPC into Desktop's confined plugin temp store (64 MiB shared quota), capped at **48 MiB**. Larger APKs should be installed via a server-attached device or directly from the Desktop machine.
-- **Secure windows (`FLAG_SECURE`)**: Android blocks `screenrecord` and `screencap` on protected screens (banking/DRM/password prompts). The plugin surfaces a clear status message rather than attempting to bypass OS protections.
-- **WebViews & games**: Some WebViews and canvas-rendered games expose sparse accessibility trees; use `android_screenshot` + coordinate `android_tap` as fallback.
-- **Zero-CPU idle policy**: Frame capture automatically stops when the panel tab is inactive, closed, or the Desktop window loses focus/visibility, and resumes seamlessly on focus.
-
----
-
-## Security Model
-
-- **No shell injection**: Every host tool (`adb`, `emulator`, `ffmpeg`, `aapt2`) runs via `spawn`/`execFile` with argv arrays and `shell: false` (Windows `.bat` tools run through an allowlist-validated wrapper). Dynamic arguments sent to `adb shell` are strictly POSIX single-quoted.
-- **Scoped OpenCode permissions**: Mutating agent tools enforce `ctx.permission.assert` (`android_control`, `android_install`, `android_lifecycle`, `android_shell`) and never swallow rejection errors.
-- **Device protection**: `protectedSerials` / `protectedModels` / `protectedAvds` make personal devices read-only for agents; `allowedSerials` restricts agent control to an explicit allowlist.
-- **Workspace confinement**: APK installation verifies `realpath` remains strictly inside the workspace directory.
-- **Secret redaction**: Wireless ADB pairing codes are never logged or returned in errors; `password="true"` fields in UI trees are masked as `••••`; loopback WS and bridge tokens use 32-byte random hex validated with `crypto.timingSafeEqual`.
-
----
+</details>
 
 ## Development
 
 ```sh
 npm install
-npm run typecheck:server   # Type-check server, RPC, tools, TUI, and tests
-npm run typecheck:gui      # Type-check GUI against @opencode/plugin contract 1.22 (strict + checkJs)
-npm test                   # Run full Vitest suite (153 tests)
-npm run check              # Run all typechecks + tests
+npm run check   # typecheck:server + typecheck:gui + vitest
 ```
+
+Node.js 22+ is needed for development and tests. The server is plain TypeScript and the GUI is a zero-build CommonJS folder (`gui/plugin.toml`, contract `1.22`), so there are no native builds.
 
 ## License
 
-[MIT](./LICENSE)
+[MIT](LICENSE)
