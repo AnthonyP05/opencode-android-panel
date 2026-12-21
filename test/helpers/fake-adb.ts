@@ -1126,24 +1126,59 @@ function syncAvdFilesInShim(state) {
 // APK badging / metadata helpers
 // ---------------------------------------------------------------------------
 
+function canonicalPathKey(p) {
+  let s = String(p || "");
+  if (s.indexOf("\\\\?\\") === 0) s = s.slice(4);
+  s = s.replace(/\\/g, "/").replace(/\/+/g, "/");
+  if (process.platform === "win32") s = s.toLowerCase();
+  return s;
+}
+
+function realPathVariants(p) {
+  const out = [];
+  try { out.push(fs.realpathSync(p)); } catch (err) {}
+  try { if (fs.realpathSync.native) out.push(fs.realpathSync.native(p)); } catch (err) {}
+  return out;
+}
+
 function lookupInMap(map, apkPath) {
   if (!map || typeof map !== "object" || Array.isArray(map)) return undefined;
   const raw = String(apkPath || "");
   const base = path.basename(raw);
-  const normalized = raw.replace(/\\/g, "/");
-  let real = raw;
-  try {
-    if (raw && fs.existsSync(raw)) real = fs.realpathSync(raw);
-  } catch (err) {}
-  const realNormalized = real.replace(/\\/g, "/");
-  const exactKeys = [raw, real, normalized, realNormalized];
-  for (const key of exactKeys) {
+  const variants = [raw];
+  if (raw) {
+    const norm = raw.replace(/\\/g, "/");
+    if (norm !== raw) variants.push(norm);
+    const rv = realPathVariants(raw);
+    for (const r of rv) {
+      variants.push(r);
+      const rn = r.replace(/\\/g, "/");
+      if (rn !== r) variants.push(rn);
+    }
+  }
+  const exact = [];
+  for (const v of variants) {
+    exact.push(v);
+    const c = canonicalPathKey(v);
+    if (c) exact.push(c);
+  }
+  for (const key of exact) {
     if (key && hasOwn(map, key)) return map[key];
+  }
+  const wanted = new Set();
+  for (const v of variants) {
+    const c = canonicalPathKey(v);
+    if (c) wanted.add(c);
+  }
+  for (const key of Object.keys(map)) {
+    if (key === base) continue;
+    const c = canonicalPathKey(key);
+    if (c && wanted.has(c)) return map[key];
   }
   for (const key of Object.keys(map)) {
     if (key === base) continue;
     const kn = key.replace(/\\/g, "/");
-    if (kn && normalized && (normalized === kn || normalized.endsWith("/" + kn))) return map[key];
+    if (kn && variants.some(function (v) { return v.replace(/\\/g, "/").endsWith("/" + kn); })) return map[key];
   }
   if (base && hasOwn(map, base)) return map[base];
   for (const key of Object.keys(map)) {
@@ -3505,6 +3540,15 @@ function writeShimFiles(tool: string, basePath: string, shimsDir: string, runtim
     "utf8",
   );
   fs.mkdirSync(path.dirname(basePath), { recursive: true });
+  // Always keep the extensionless script so tests that discover SDK tools with
+  // platform:"linux" find adb/emulator/avdmanager/aapt2 even on Windows hosts.
+  const posixScript = `#!/usr/bin/env node\n"use strict";\nrequire(${JSON.stringify(entryPath)});\n`;
+  fs.writeFileSync(basePath, posixScript, "utf8");
+  try {
+    fs.chmodSync(basePath, 0o755);
+  } catch {
+    // chmod is best-effort on filesystems without POSIX permissions.
+  }
   if (process.platform === "win32") {
     const launcher = ensureWindowsShimExe();
     const exePath = `${basePath}.exe`;
@@ -3514,13 +3558,6 @@ function writeShimFiles(tool: string, basePath: string, shimsDir: string, runtim
     fs.writeFileSync(`${basePath}.bat`, bat, "utf8");
     fs.writeFileSync(`${basePath}.cmd`, bat, "utf8");
     return;
-  }
-  const posixScript = `#!/usr/bin/env node\n"use strict";\nrequire(${JSON.stringify(entryPath)});\n`;
-  fs.writeFileSync(basePath, posixScript, "utf8");
-  try {
-    fs.chmodSync(basePath, 0o755);
-  } catch {
-    // chmod is best-effort on filesystems without POSIX permissions.
   }
   const bat = `@echo off\r\n"${process.execPath}" "${entryPath}" %*\r\n`;
   fs.writeFileSync(`${basePath}.bat`, bat, "utf8");
@@ -3690,19 +3727,38 @@ export async function createFakeAndroidEnv(): Promise<FakeAndroidEnv> {
     if (Object.keys(metaFields).length > 0) {
       const current = readState();
       const metadata: Record<string, FakeApkInfo> = { ...(current.apkMetadata ?? {}) };
+      const canonicalKey = (p: string): string => {
+        let s = String(p || "");
+        if (s.startsWith("\\\\?\\")) s = s.slice(4);
+        s = s.replace(/\\/g, "/").replace(/\/+/g, "/");
+        if (process.platform === "win32") s = s.toLowerCase();
+        return s;
+      };
       let realAbsPath = absPath;
       try {
         realAbsPath = fs.realpathSync(absPath);
       } catch {
         realAbsPath = absPath;
       }
+      let nativeReal = realAbsPath;
+      try {
+        if (typeof fs.realpathSync.native === "function") nativeReal = fs.realpathSync.native(absPath);
+      } catch {
+        nativeReal = realAbsPath;
+      }
       const fullKeys = [
         absPath,
         realAbsPath,
+        nativeReal,
         absPath.replace(/\\/g, "/"),
         realAbsPath.replace(/\\/g, "/"),
+        nativeReal.replace(/\\/g, "/"),
+        canonicalKey(absPath),
+        canonicalKey(realAbsPath),
+        canonicalKey(nativeReal),
       ];
-      for (const key of fullKeys) {
+      for (const key of new Set(fullKeys)) {
+        if (!key) continue;
         metadata[key] = { ...(metadata[key] ?? {}), ...metaFields };
       }
       // Keep a basename fallback only when unambiguous (two APKs named
