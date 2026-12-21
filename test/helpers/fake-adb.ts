@@ -2674,6 +2674,15 @@ function runEmulator(state, argv) {
   process.on("SIGINT", onSignal);
   process.on("SIGHUP", onSignal);
   process.on("exit", cleanup);
+  try {
+    fs.appendFileSync(path.join(ROOT, "emulator-pids"), String(process.pid) + "\n");
+  } catch (err) {}
+  setInterval(function () {
+    if (!fs.existsSync(ROOT)) {
+      cleanup();
+      process.exit(0);
+    }
+  }, 1500);
   setInterval(function () {}, 60000);
   process.stdout.write("INFO    | Android emulator version 35.2.10.0 (fake harness)\nINFO    | Started AVD " + avdName + " as " + serial + "\n");
 }
@@ -3550,6 +3559,25 @@ export async function createFakeAndroidEnv(): Promise<FakeAndroidEnv> {
   }
 
   function cleanup(): void {
+    try {
+      const pidFile = path.join(rootDir, "emulator-pids");
+      if (fs.existsSync(pidFile)) {
+        const pids = fs
+          .readFileSync(pidFile, "utf8")
+          .split(/\r?\n/)
+          .map((line) => Number(line.trim()))
+          .filter((n) => Number.isInteger(n) && n > 0);
+        for (const pid of pids) {
+          try {
+            process.kill(pid, "SIGTERM");
+          } catch {
+            // Already exited.
+          }
+        }
+      }
+    } catch {
+      // Ignore pid cleanup failures.
+    }
     try {
       fs.rmSync(rootDir, { recursive: true, force: true });
     } catch {
