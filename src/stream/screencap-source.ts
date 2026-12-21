@@ -764,3 +764,47 @@ export class ScreencapPngSource implements FrameSource {
     }
   }
 }
+
+export interface ScreencapPosterOptions {
+  adbPath: string;
+  serial: string;
+  displayId?: string;
+  env?: NodeJS.ProcessEnv;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  transcode?: { ffmpegPath: string; outWidth: number; quality: number };
+}
+
+/**
+ * One-shot `adb exec-out screencap -p` (transcoded to a scaled JPEG when ffmpeg
+ * is available) used to seed an immediate initial frame while `screenrecord` is
+ * waiting for a static display to repaint.
+ */
+export async function captureScreencapPosterFrame(opts: ScreencapPosterOptions): Promise<SourceFrame | null> {
+  const signal = opts.signal;
+  if (signal?.aborted) return null;
+  const displayId = normalizeDisplayId(opts.displayId);
+  const args = buildScreencapArgs(opts.serial, {
+    png: true,
+    ...(displayId ? { displayId } : {}),
+  });
+  const timeoutMs =
+    typeof opts.timeoutMs === "number" && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_FRAME_TIMEOUT_MS;
+  const result = await runExecOut(opts.adbPath, args, timeoutMs, signal, opts.env);
+  if (signal?.aborted || result.code !== 0) return null;
+  const parsed = parsePngScreencap(result.stdout);
+  if (!parsed) return null;
+  if (!opts.transcode) {
+    return { bytes: parsed.bytes, mime: "image/png", width: parsed.width, height: parsed.height };
+  }
+  const jpeg = await transcodePngToJpeg({
+    ffmpegPath: opts.transcode.ffmpegPath,
+    png: parsed.bytes,
+    outWidth: Math.min(opts.transcode.outWidth, Math.max(2, parsed.width)),
+    quality: opts.transcode.quality,
+    ...(opts.env ? { env: opts.env } : {}),
+    ...(signal ? { signal } : {}),
+  });
+  if (signal?.aborted) return null;
+  return { bytes: jpeg.bytes, mime: "image/jpeg", width: jpeg.width, height: jpeg.height };
+}

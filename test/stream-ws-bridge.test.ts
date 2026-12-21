@@ -105,33 +105,38 @@ function deferred<T>() {
 // ---------------------------------------------------------------------------
 
 describe("ffmpeg argument builders", () => {
-  it("builds H.264 -> MJPEG arguments with clamped fps/width/quality", () => {
+  it("builds H.264 -> MJPEG arguments with clamped width/quality and low-latency passthrough", () => {
     const args = buildH264ToMjpegArgs({ fps: 15, width: 540, quality: 5 });
     expect(args.slice(args.indexOf("-f"), args.indexOf("-f") + 2)).toEqual(["-f", "h264"]);
     expect(args[args.indexOf("-i") + 1]).toBe("pipe:0");
-    expect(args[args.indexOf("-vf") + 1]).toBe("fps=15,scale=540:-2:flags=fast_bilinear");
+    expect(args[args.indexOf("-vf") + 1]).toBe("scale=540:-2:flags=fast_bilinear");
     expect(args[args.indexOf("-c:v") + 1]).toBe("mjpeg");
     expect(args[args.indexOf("-q:v") + 1]).toBe("5");
+    expect(args[args.indexOf("-threads") + 1]).toBe("1");
+    expect(args[args.indexOf("-flush_packets") + 1]).toBe("1");
     expect(args.slice(-3)).toEqual(["-f", "image2pipe", "pipe:1"]);
     expect(args).toContain("-hide_banner");
     expect(args).toContain("-an");
-    expect(args).toContain("nobuffer");
+    // Must not use -fflags nobuffer (discards probed SPS/PPS/IDR on raw Annex-B h264)
+    // or -vf fps=... (buffers indefinitely on single-frame static screens).
+    expect(args).not.toContain("nobuffer");
+    expect(args[args.indexOf("-vf") + 1]).not.toContain("fps=");
 
     const clampedHigh = buildH264ToMjpegArgs({ fps: 999, width: 1, quality: 99 });
     expect(clampedHigh[clampedHigh.indexOf("-vf") + 1]).toBe(
-      "fps=60,scale=2:-2:flags=fast_bilinear",
+      "scale=2:-2:flags=fast_bilinear",
     );
     expect(clampedHigh[clampedHigh.indexOf("-q:v") + 1]).toBe("31");
 
     const clampedLow = buildH264ToMjpegArgs({ fps: 0, width: 541, quality: 0 });
     expect(clampedLow[clampedLow.indexOf("-vf") + 1]).toBe(
-      "fps=1,scale=542:-2:flags=fast_bilinear",
+      "scale=542:-2:flags=fast_bilinear",
     );
     expect(clampedLow[clampedLow.indexOf("-q:v") + 1]).toBe("2");
 
     const fallback = buildH264ToMjpegArgs({ fps: NaN, width: NaN, quality: NaN });
     expect(fallback[fallback.indexOf("-vf") + 1]).toBe(
-      "fps=15,scale=540:-2:flags=fast_bilinear",
+      "scale=540:-2:flags=fast_bilinear",
     );
     expect(fallback[fallback.indexOf("-q:v") + 1]).toBe("5");
   });
@@ -641,6 +646,79 @@ describe("FrameHub", () => {
     expect(
       env.getLog().some((entry) => entry.tool === "ffmpeg" && entry.args.join(" ").includes("-c:v png")),
     ).toBe(true);
+
+    await hub.stop();
+  });
+
+  it("passes --display-id to screenrecord on multi-display devices", async () => {
+    const env = await createFakeAndroidEnv();
+    envs.push(env);
+    const serial = "emulator-5554";
+    const displayId = "4630946379103915412";
+    env.setState({
+      devices: [{ serial, kind: "emulator", state: "device", model: "Fold Test" }],
+      display: { physicalWidth: 1080, physicalHeight: 2520, physicalDensity: 420, rotation: 0 },
+    });
+    const options = resolvePluginOptions({
+      stream: { mode: "auto", width: 540, jpegQuality: 5, localMaxFps: 20, idleFps: 1 },
+    });
+    const hub = new FrameHub({
+      deviceId: `server:host:${serial}`,
+      serial,
+      adbPath: env.adbPath,
+      ffmpegPath: env.ffmpegPath,
+      getDisplay: () => ({ width: 1080, height: 2520, rotation: 0 }),
+      getDisplayId: () => displayId,
+      options,
+    });
+    hubs.push(hub);
+
+    const first = await hub.pollFrame({ viewerId: "viewer-1", waitMs: 5000 });
+    expect(first.frame).toBeDefined();
+    const srCalls = env
+      .getLog()
+      .filter((entry) => entry.tool === "adb" && entry.args.includes("screenrecord"))
+      .map((entry) => entry.args);
+    expect(srCalls.length).toBeGreaterThan(0);
+    expect(srCalls.some((args) => args.includes("--display-id") && args.includes(displayId))).toBe(true);
+
+    await hub.stop();
+  });
+
+  it("seeds an immediate screencap poster frame when screenrecord emits nothing on a static screen", async () => {
+    const env = await createFakeAndroidEnv();
+    envs.push(env);
+    const serial = "emulator-5554";
+    env.setState({
+      devices: [{ serial, kind: "emulator", state: "device", model: "Static Screen" }],
+      display: { physicalWidth: 1080, physicalHeight: 2400, physicalDensity: 420, rotation: 0 },
+      screenrecordFrames: 0,
+      screenrecordDelayMs: 6000,
+      pngWidth: 64,
+      pngHeight: 142,
+    });
+    const options = resolvePluginOptions({
+      stream: { mode: "auto", width: 540, jpegQuality: 5, localMaxFps: 20, idleFps: 1 },
+    });
+    const hub = new FrameHub({
+      deviceId: `server:host:${serial}`,
+      serial,
+      adbPath: env.adbPath,
+      ffmpegPath: env.ffmpegPath,
+      connection: "network",
+      getDisplay: () => ({ width: 1080, height: 2400, rotation: 0 }),
+      checkScreenState: async () => ({ screenOn: true, screenLocked: false }),
+      options,
+    });
+    hubs.push(hub);
+
+    // Even while screenrecord sits idle with zero frames, the 400ms poster seed
+    // delivers a decoded JPEG well before the 5s first-frame timeout.
+    const first = await hub.pollFrame({ viewerId: "viewer-1", waitMs: 3500 });
+    expect(first.frame).toBeDefined();
+    expect(first.frame!.mime).toBe("image/jpeg");
+    const bytes = Buffer.from(first.frame!.dataBase64, "base64");
+    expect([bytes[0], bytes[1]]).toEqual([0xff, 0xd8]);
 
     await hub.stop();
   });

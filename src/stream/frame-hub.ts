@@ -17,7 +17,7 @@ import {
   type FrameSourceErrorMeta,
   type SourceFrame,
 } from "./screenrecord-source.ts";
-import { ScreencapFfmpegSource, ScreencapPngSource } from "./screencap-source.ts";
+import { captureScreencapPosterFrame, ScreencapFfmpegSource, ScreencapPngSource } from "./screencap-source.ts";
 
 export type StreamMode = "auto" | "mjpeg" | "screencap";
 
@@ -102,6 +102,7 @@ const FPS_WINDOW_MS = 2000;
 const SWEEP_INTERVAL_MS = 1000;
 const MAX_WAIT_MS = 10_000;
 const FIRST_FRAME_TIMEOUT_MS = 5000;
+const POSTER_SEED_DELAY_MS = 400;
 const BLOCKED_RECHECK_MS = 2500;
 
 export const STREAM_BLOCKED_CODE = "STREAM_BLOCKED_SECURE_OR_SCREEN_OFF";
@@ -162,6 +163,8 @@ export class FrameHub {
 
   private awaitingFirstFrame = false;
   private firstFrameTimer: NodeJS.Timeout | null = null;
+  private posterTimer: NodeJS.Timeout | null = null;
+  private posterAbort: AbortController | null = null;
   private blockedCheckInFlight = false;
   private lastBlockedCheckAt = 0;
 
@@ -463,6 +466,7 @@ export class FrameHub {
       this.displayRestartTimer = null;
     }
     this.clearFirstFrameTimer();
+    this.cancelPosterSeed();
     this.rpcSentAt.clear();
     await this.stopCaptureInternal(true, true);
   }
@@ -513,6 +517,7 @@ export class FrameHub {
         displayHeight: display.height,
         fps: this.settings.maxFps,
         quality: this.adaptiveQuality,
+        ...(displayId ? { displayId } : {}),
         ...env,
       });
     }
@@ -636,6 +641,9 @@ export class FrameHub {
     }
     this.active = true;
     this.starting = false;
+    if (tier === "screenrecord" && !this.latest) {
+      this.schedulePosterSeed(gen);
+    }
   }
 
   private async restartCapture(keepBackend: boolean): Promise<void> {
@@ -645,6 +653,7 @@ export class FrameHub {
     this.active = false;
     this.starting = false;
     this.clearPublishTimer();
+    this.cancelPosterSeed();
     this.pendingFrame = null;
     if (this.displayRestartTimer) {
       clearTimeout(this.displayRestartTimer);
@@ -681,6 +690,7 @@ export class FrameHub {
     this.starting = false;
     this.clearPublishTimer();
     this.clearFirstFrameTimer();
+    this.cancelPosterSeed();
     this.pendingFrame = null;
     if (clearViewers) {
       this.viewers.clear();
@@ -724,22 +734,122 @@ export class FrameHub {
     }
   }
 
+  private schedulePosterSeed(gen: number): void {
+    this.cancelPosterSeed();
+    if (this.disposed || this.latest) return;
+    this.posterTimer = setTimeout(() => {
+      this.posterTimer = null;
+      if (gen !== this.generation || this.disposed || this.gotFrameOnBackend || this.latest) return;
+      if (this.sourceTier !== "screenrecord") return;
+      void this.captureAndPublishPoster(gen);
+    }, POSTER_SEED_DELAY_MS);
+    this.posterTimer.unref?.();
+  }
+
+  private cancelPosterSeed(): void {
+    if (this.posterTimer) {
+      clearTimeout(this.posterTimer);
+      this.posterTimer = null;
+    }
+    if (this.posterAbort) {
+      try {
+        this.posterAbort.abort();
+      } catch {
+        // Ignore abort errors.
+      }
+      this.posterAbort = null;
+    }
+  }
+
+  private async captureAndPublishPoster(gen: number): Promise<void> {
+    if (gen !== this.generation || this.disposed || this.gotFrameOnBackend || this.latest) return;
+    const controller = new AbortController();
+    this.posterAbort = controller;
+    try {
+      const display = this.getDisplayFn();
+      const mirror = computeEvenMirrorSize(display.width, display.height, this.adaptiveWidth);
+      const displayId = this.currentDisplayId();
+      const canJpeg = this.ffmpegPath !== undefined && this.ffmpegCaps.mjpegEncode;
+      const frame = await captureScreencapPosterFrame({
+        adbPath: this.adbPath,
+        serial: this.serial,
+        ...(displayId ? { displayId } : {}),
+        ...(this.env ? { env: this.env } : {}),
+        timeoutMs: 4000,
+        signal: controller.signal,
+        ...(canJpeg && this.ffmpegPath
+          ? { transcode: { ffmpegPath: this.ffmpegPath, outWidth: mirror.width, quality: this.adaptiveQuality } }
+          : {}),
+      });
+      if (!frame || gen !== this.generation || this.disposed || this.gotFrameOnBackend || this.latest) return;
+      const now = Date.now();
+      const latestDisplay = this.getDisplayFn();
+      const etag = createHash("sha256").update(frame.bytes).digest("hex").slice(0, 16);
+      this.publishFrame({
+        bytes: frame.bytes,
+        mime: frame.mime,
+        width: frame.width,
+        height: frame.height,
+        etag,
+        capturedAt: now,
+        backend: frame.mime === "image/jpeg" ? "screencap-ffmpeg" : "screencap-png",
+        deviceWidth: latestDisplay.width,
+        deviceHeight: latestDisplay.height,
+        rotation: latestDisplay.rotation,
+      });
+    } catch {
+      // Poster capture is best-effort; screenrecord and fallback handle errors.
+    } finally {
+      if (this.posterAbort === controller) this.posterAbort = null;
+    }
+  }
+
   private async onFirstFrameTimeout(): Promise<void> {
     if (this.disposed || !this.awaitingFirstFrame) return;
     if (!this.active && !this.starting && !this.source) return;
+    const gen = this.generation;
     const probe = await this.probeScreenState();
-    if (this.disposed || !this.awaitingFirstFrame) return;
+    if (this.disposed || !this.awaitingFirstFrame || gen !== this.generation) return;
     if (!this.active && !this.starting && !this.source) return;
     const message = blockedMessage(probe);
     if (message) {
       this.setBlockedError(message);
-    } else if (
-      probe &&
-      this.lastErrorKind === "blocked" &&
-      (this.lastError === SCREEN_OFF_MESSAGE || this.lastError === SCREEN_LOCKED_MESSAGE)
-    ) {
-      // The screen is usable again; keep waiting for frames without a stale hint.
-      this.clearLastError();
+    } else {
+      if (
+        probe &&
+        this.lastErrorKind === "blocked" &&
+        (this.lastError === SCREEN_OFF_MESSAGE || this.lastError === SCREEN_LOCKED_MESSAGE)
+      ) {
+        // The screen is usable again; keep waiting for frames without a stale hint.
+        this.clearLastError();
+      }
+      // If screenrecord produced zero frames while the screen is on and unlocked
+      // (static screen or device encoder quirk), fall back to screencap instead
+      // of waiting indefinitely.
+      const tiers = this.getTiers();
+      const nextIndex = this.sourceTierIndex + 1;
+      if (this.sourceTier === "screenrecord" && !this.gotFrameOnBackend && nextIndex < tiers.length) {
+        this.cancelPosterSeed();
+        const newGen = ++this.generation;
+        this.consecutiveFailures = 0;
+        this.active = false;
+        this.starting = true;
+        this.clearPublishTimer();
+        this.pendingFrame = null;
+        const old = this.source;
+        this.source = null;
+        if (old) {
+          try {
+            await old.stop();
+          } catch {
+            // Ignore source stop errors.
+          }
+        }
+        if (newGen !== this.generation || this.disposed) return;
+        this.armFirstFrameTimer();
+        await this.launchTier(newGen, nextIndex);
+        return;
+      }
     }
     // Keep re-checking until the first frame arrives.
     if (!this.firstFrameTimer) {
@@ -807,6 +917,7 @@ export class FrameHub {
 
     this.gotFrameOnBackend = true;
     this.consecutiveFailures = 0;
+    this.cancelPosterSeed();
     if (this.awaitingFirstFrame) {
       this.awaitingFirstFrame = false;
       this.clearFirstFrameTimer();
@@ -849,7 +960,7 @@ export class FrameHub {
       rotation: display.rotation,
     };
 
-    const sig = `${display.width}x${display.height}@${display.rotation}`;
+    const sig = this.displaySignature();
     if (tier === "screenrecord" && this.startedDisplaySignature && sig !== this.startedDisplaySignature) {
       this.scheduleDisplayRestart();
     }
@@ -1039,7 +1150,8 @@ export class FrameHub {
   private displaySignature(): string {
     try {
       const d = this.getDisplayFn();
-      return `${d.width}x${d.height}@${d.rotation}`;
+      const id = this.currentDisplayId() ?? "";
+      return `${d.width}x${d.height}@${d.rotation}#${id}`;
     } catch {
       return "";
     }

@@ -37,9 +37,14 @@ function evenRound(value: number): number {
 /**
  * ffmpeg arguments for decoding an H.264 Annex-B stream on stdin and emitting
  * MJPEG frames to stdout.
+ *
+ * Intentionally avoids `-fflags nobuffer` (which discards probed SPS/PPS/IDR
+ * packets on raw Annex-B `-f h264` in FFmpeg 6+) and `-vf fps=...` (which
+ * buffers indefinitely waiting for a second frame timestamp on static screens;
+ * FrameHub handles FPS throttling). Uses `-threads 1` so frame-threaded H.264
+ * decoding never buffers 6-16 frames before emitting frame 0.
  */
 export function buildH264ToMjpegArgs(opts: H264ToMjpegOptions): string[] {
-  const fps = clampInt(opts.fps, 1, 60, 15);
   const width = Math.max(2, evenRound(Number.isFinite(opts.width) && opts.width > 0 ? opts.width : 540));
   const quality = clampInt(opts.quality, 2, 31, 5);
   const crop = opts.crop;
@@ -54,10 +59,10 @@ export function buildH264ToMjpegArgs(opts: H264ToMjpegOptions): string[] {
     "-hide_banner",
     "-loglevel",
     "error",
-    "-fflags",
-    "nobuffer",
     "-flags",
     "low_delay",
+    "-threads",
+    "1",
     "-probesize",
     "4096",
     "-analyzeduration",
@@ -68,11 +73,13 @@ export function buildH264ToMjpegArgs(opts: H264ToMjpegOptions): string[] {
     "pipe:0",
     "-an",
     "-vf",
-    `fps=${fps},${cropFilter}scale=${width}:-2:flags=fast_bilinear`,
+    `${cropFilter}scale=${width}:-2:flags=fast_bilinear`,
     "-c:v",
     "mjpeg",
     "-q:v",
     String(quality),
+    "-flush_packets",
+    "1",
     "-f",
     "image2pipe",
     "pipe:1",

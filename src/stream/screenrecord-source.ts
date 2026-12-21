@@ -44,6 +44,8 @@ export interface ScreenrecordSourceOptions {
   /** Display size in the current orientation; used to crop letterbox bars after 16-alignment. */
   displayWidth?: number;
   displayHeight?: number;
+  /** Physical display ID passed to `screenrecord --display-id` on multi-display devices (e.g. foldables). */
+  displayId?: string;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -160,6 +162,7 @@ export class ScreenrecordSource implements FrameSource {
   private readonly recordHeight: number;
   private readonly displayWidth: number | undefined;
   private readonly displayHeight: number | undefined;
+  private readonly displayId: string | undefined;
   private readonly fps: number;
   private readonly quality: number;
   private readonly bitrate: number;
@@ -183,6 +186,8 @@ export class ScreenrecordSource implements FrameSource {
 
   private useSize = true;
   private retriedWithoutSize = false;
+  private useDisplayId = true;
+  private retriedWithoutDisplayId = false;
   private receivedFirstFrame = false;
   private errorReported = false;
   private attemptStartedAt = 0;
@@ -204,6 +209,8 @@ export class ScreenrecordSource implements FrameSource {
       typeof opts.displayWidth === "number" && opts.displayWidth > 0 ? opts.displayWidth : undefined;
     this.displayHeight =
       typeof opts.displayHeight === "number" && opts.displayHeight > 0 ? opts.displayHeight : undefined;
+    const rawDisplayId = typeof opts.displayId === "string" ? opts.displayId.trim() : "";
+    this.displayId = /^\d{1,24}$/.test(rawDisplayId) ? rawDisplayId : undefined;
     this.fps = typeof opts.fps === "number" && opts.fps > 0 ? opts.fps : 20;
     this.quality = typeof opts.quality === "number" && opts.quality > 0 ? opts.quality : 5;
     this.bitrate = typeof opts.bitrate === "number" && opts.bitrate > 0 ? opts.bitrate : 4_000_000;
@@ -223,6 +230,8 @@ export class ScreenrecordSource implements FrameSource {
     this.stopped = false;
     this.useSize = true;
     this.retriedWithoutSize = false;
+    this.useDisplayId = this.displayId !== undefined;
+    this.retriedWithoutDisplayId = false;
     this.rapidCleanRestarts = 0;
     this.consecutiveErrors = 0;
     this.secureRetries = 0;
@@ -298,6 +307,7 @@ export class ScreenrecordSource implements FrameSource {
     this.ffmpeg = ff;
 
     const adbArgs = ["-s", this.serial, "exec-out", "screenrecord", "--output-format=h264"];
+    if (this.useDisplayId && this.displayId) adbArgs.push("--display-id", this.displayId);
     if (this.useSize) adbArgs.push("--size", `${this.recordWidth}x${this.recordHeight}`);
     adbArgs.push("--bit-rate", String(this.bitrate), "--time-limit", String(this.timeLimitSec), "-");
 
@@ -422,6 +432,15 @@ export class ScreenrecordSource implements FrameSource {
         this.scheduleRestart(elapsed < 1500 ? Math.max(this.restartDelayMs, 200) : this.restartDelayMs);
         return;
       }
+    }
+
+    // Failure path: before first frame with --display-id -> one-shot retry without --display-id
+    // (older Android builds lack --display-id).
+    if (beforeFirstFrame && this.useDisplayId && this.displayId && !this.retriedWithoutDisplayId) {
+      this.retriedWithoutDisplayId = true;
+      this.useDisplayId = false;
+      this.scheduleRestart(100);
+      return;
     }
 
     // Failure path: before first frame with --size -> one-shot retry without --size.
