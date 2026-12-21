@@ -25,7 +25,7 @@ type InstallChoice =
   | { kind: "latest"; relativePath: string }
   | { kind: "candidate"; relativePath: string; label?: string };
 
-type AvdChoice = { action: "start" | "stop" | "snapshot"; name: string };
+type AvdChoice = { action: "start" | "stop" | "snapshot"; name: string; avdId?: string };
 
 type WirelessChoice = { action: "pair" | "connect" };
 
@@ -183,10 +183,45 @@ function formatBytes(bytes: unknown): string {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function themeColor(context: TuiContext, token: ThemeToken): string | undefined {
-  const theme = context.theme as Record<string, any> | undefined;
-  const value = theme?.text?.[token] ?? theme?.[token];
-  return typeof value === "string" ? value : undefined;
+/**
+ * A usable color value: a non-empty string or a color object (RGBA). Token
+ * groups such as `{ base, hover }` resolve to their `base` color.
+ */
+function colorValue(value: unknown, depth = 0): unknown {
+  if (typeof value === "string") return value.length > 0 ? value : undefined;
+  if (!value || typeof value !== "object" || Array.isArray(value) || depth > 2) return undefined;
+  if ("base" in value) return colorValue((value as { base?: unknown }).base, depth + 1);
+  return value;
+}
+
+/**
+ * Resolves a footer color from the active theme: `text.muted`,
+ * `text.action.primary.base` and `text.feedback.<kind>.base`, falling back to
+ * flat `text.<token>` / `<token>` keys. Undefined uses the default color.
+ */
+function themeColor(context: TuiContext, token: ThemeToken): any {
+  try {
+    const theme = context.theme as Record<string, any> | undefined;
+    const text = theme?.text as Record<string, any> | undefined;
+    const structured =
+      token === "muted"
+        ? text?.muted
+        : token === "primary"
+          ? text?.action?.primary?.base
+          : text?.feedback?.[token]?.base;
+    return colorValue(structured) ?? colorValue(text?.[token]) ?? colorValue(theme?.[token]);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Conditional rendering that stays reactive under the TUI's Solid renderer
+ * (the returned accessor re-runs when `when` changes) without importing
+ * solid-js, which is only a peer dependency.
+ */
+function Show(props: { when: unknown; children?: unknown }): unknown {
+  return () => (props.when ? props.children : null);
 }
 
 function formatLogcatResponse(raw: unknown): string {
@@ -299,6 +334,8 @@ export default Plugin.define({
   id: "opencode-android-panel.tui",
   setup(context) {
     const rpc = context.client.rpc(AndroidPanelRpc);
+    /** Routes every call to the server instance serving this TUI's directory. */
+    const rpcOptions = () => (context.location ? { location: context.location } : undefined);
     const [state, setState] = context.storage.memory("android-panel-tui", {
       initial: {
         attachedName: "",
@@ -380,7 +417,7 @@ export default Plugin.define({
     async function refreshState(sessionID: string): Promise<void> {
       if (!sessionID) return;
       try {
-        const res = await rpc.state({ sessionID });
+        const res = await rpc.state({ sessionID }, rpcOptions());
         const panel = unwrapPanel(res);
         if (panel) applyPanel(sessionID, panel);
       } catch {
@@ -421,7 +458,7 @@ export default Plugin.define({
     async function pickAndAttach(): Promise<void> {
       const sessionID = requireSession();
       if (!sessionID) return;
-      const res = await rpc.devices({ sessionID, refresh: true });
+      const res = await rpc.devices({ sessionID, refresh: true }, rpcOptions());
       const devices = findCollection(res, ["devices"]) ?? [];
       const avds = findCollection(res, ["avds"]) ?? [];
       setState((draft) => {
@@ -511,12 +548,12 @@ export default Plugin.define({
             ? await rpc.attach({
                 sessionID,
                 ...(choice.deviceId ? { deviceId: choice.deviceId } : {}),
-              })
+              }, rpcOptions())
             : await rpc.attach({
                 sessionID,
                 avdName: choice.avdName,
                 boot: choice.boot,
-              });
+              }, rpcOptions());
         applySessionResponse(sessionID, res, choice.name);
         toastSuccess(
           choice.kind === "avd" ? "Booting AVD" : "Device attached",
@@ -536,7 +573,7 @@ export default Plugin.define({
       const sessionID = requireSession();
       if (!sessionID) return;
       try {
-        const res = await rpc.detach({ sessionID });
+        const res = await rpc.detach({ sessionID }, rpcOptions());
         setState((draft) => {
           draft.attachedName = "";
           draft.crashCount = 0;
@@ -563,7 +600,7 @@ export default Plugin.define({
           sessionID,
           recordFilmstrip: true,
           label: "TUI screenshot",
-        });
+        }, rpcOptions());
         const { width, height } = extractDimensions(res);
         const film = extractFilmstrip(res);
         const parts: string[] = [];
@@ -598,7 +635,7 @@ export default Plugin.define({
           action: "install",
           latest: true,
           launch: true,
-        });
+        }, rpcOptions());
         const info = extractInstallInfo(res);
         const launched = info.launched !== false;
         const label = info.packageName
@@ -618,7 +655,7 @@ export default Plugin.define({
       if (!sessionID) return;
       let res: unknown;
       try {
-        res = await rpc.apk({ sessionID, action: "list" });
+        res = await rpc.apk({ sessionID, action: "list" }, rpcOptions());
       } catch (err) {
         toastError("APK list failed", err);
         return;
@@ -697,7 +734,7 @@ export default Plugin.define({
           choice.kind === "latest"
             ? { sessionID, action: "install", latest: true, launch: true }
             : { sessionID, action: "install", path: choice.relativePath, launch: true };
-        const result = await rpc.apk(input);
+        const result = await rpc.apk(input, rpcOptions());
         const info = extractInstallInfo(result);
         const fallbackLabel = choice.kind === "candidate" ? choice.label : undefined;
         const target = info.packageName ?? fallbackLabel ?? choice.relativePath;
@@ -739,7 +776,7 @@ export default Plugin.define({
         draft.busy = true;
       });
       try {
-        const res = await rpc.formFactor({ sessionID, preset: choice });
+        const res = await rpc.formFactor({ sessionID, preset: choice }, rpcOptions());
         const panel = unwrapPanel(res);
         if (panel) applyPanel(sessionID, panel);
         else {
@@ -766,7 +803,7 @@ export default Plugin.define({
       const sessionID = requireSession();
       if (!sessionID) return;
       try {
-        const res = await rpc.logcat({ sessionID, action: "crash" });
+        const res = await rpc.logcat({ sessionID, action: "crash" }, rpcOptions());
         const crash = extractCrash(res);
         if (!crash) {
           context.ui.toast.show({
@@ -791,19 +828,7 @@ export default Plugin.define({
       const sessionID = requireSession();
       if (!sessionID) return;
       try {
-        let res: unknown;
-        let lastErr: unknown;
-        for (const action of ["recent", "tail", "dump"]) {
-          try {
-            res = await rpc.logcat({ sessionID, action, tail: 200 });
-            lastErr = undefined;
-            break;
-          } catch (err) {
-            lastErr = err;
-            if (!/action|unknown|invalid/i.test(errorMessage(err))) throw err;
-          }
-        }
-        if (lastErr !== undefined) throw lastErr;
+        const res: unknown = await rpc.logcat({ sessionID, action: "recent", tail: 200 }, rpcOptions());
         const text = formatLogcatResponse(res).trim();
         if (!text) {
           context.ui.toast.show({
@@ -828,7 +853,7 @@ export default Plugin.define({
     async function manageAvd(): Promise<void> {
       const sessionID = requireSession();
       if (!sessionID) return;
-      const res = await rpc.devices({ sessionID, refresh: true });
+      const res = await rpc.devices({ sessionID, refresh: true }, rpcOptions());
       const avds = findCollection(res, ["avds"]) ?? [];
       const options: Array<{
         title: string;
@@ -843,11 +868,13 @@ export default Plugin.define({
         if (!name) continue;
         const avdState = asString(avd.state) ?? "stopped";
         const serial = asString(avd.serial);
+        // The id pins the host when the server and a Desktop have same-named AVDs.
+        const avdId = asString(avd.id);
         const target = asString(avd.target) ?? (asNumber(avd.apiLevel) ? `API ${avd.apiLevel}` : "");
         if (avdState === "stopped") {
           options.push({
             title: `Start ${name}`,
-            value: { action: "start", name },
+            value: { action: "start", name, ...(avdId ? { avdId } : {}) },
             description: target || "Stopped AVD",
             category: "Start AVD",
           });
@@ -855,7 +882,7 @@ export default Plugin.define({
         if (avdState === "running" || avdState === "booting") {
           options.push({
             title: `Stop ${name}`,
-            value: { action: "stop", name },
+            value: { action: "stop", name, ...(avdId ? { avdId } : {}) },
             description: [avdState, serial ? `serial ${serial}` : "", target].filter(Boolean).join(" · "),
             category: "Stop AVD",
           });
@@ -863,7 +890,7 @@ export default Plugin.define({
         if (avdState === "running") {
           options.push({
             title: `Save snapshot of ${name}`,
-            value: { action: "snapshot", name },
+            value: { action: "snapshot", name, ...(avdId ? { avdId } : {}) },
             description: "Prompt for a snapshot name",
             category: "Snapshot",
           });
@@ -887,7 +914,15 @@ export default Plugin.define({
 
       try {
         if (choice.action === "start") {
-          const result = await rpc.avd({ sessionID, action: "start", name: choice.name });
+          const result = await rpc.avd(
+            {
+              sessionID,
+              action: "start",
+              name: choice.name,
+              ...(choice.avdId ? { avdId: choice.avdId } : {}),
+            },
+            rpcOptions(),
+          );
           applySessionResponse(sessionID, result);
           toastSuccess("AVD starting", choice.name, sessionID);
           return;
@@ -903,8 +938,9 @@ export default Plugin.define({
             sessionID,
             action: "stop",
             name: choice.name,
+            ...(choice.avdId ? { avdId: choice.avdId } : {}),
             confirm: true,
-          });
+          }, rpcOptions());
           applySessionResponse(sessionID, result);
           toastSuccess("AVD stopped", choice.name, sessionID);
           return;
@@ -916,23 +952,14 @@ export default Plugin.define({
           value: "quick-snapshot",
         });
         if (!snapshot || !snapshot.trim()) return;
-        let lastErr: unknown;
-        for (const action of ["snapshot", "saveSnapshot", "save-snapshot"]) {
-          try {
-            await rpc.avd({
-              sessionID,
-              action,
-              name: choice.name,
-              snapshot: snapshot.trim(),
-            });
-            lastErr = undefined;
-            break;
-          } catch (err) {
-            lastErr = err;
-            if (!/action|unknown|invalid/i.test(errorMessage(err))) throw err;
-          }
-        }
-        if (lastErr !== undefined) throw lastErr;
+        // One request only: retrying a mutation under another alias could save twice.
+        await rpc.avd({
+          sessionID,
+          action: "snapshot_save",
+          name: choice.name,
+          ...(choice.avdId ? { avdId: choice.avdId } : {}),
+          snapshot: snapshot.trim(),
+        }, rpcOptions());
         toastSuccess("Snapshot saved", `${choice.name} · ${snapshot.trim()}`, sessionID);
       } catch (err) {
         toastError("AVD action failed", err);
@@ -981,7 +1008,7 @@ export default Plugin.define({
             action: "pair",
             address: address.trim(),
             code: code.trim(),
-          });
+          }, rpcOptions());
           const rec = asRecord(result);
           const message = asString(rec?.message) ?? `Paired with ${address.trim()}`;
           toastSuccess("Wireless ADB paired", message, sessionID);
@@ -998,7 +1025,7 @@ export default Plugin.define({
           sessionID,
           action: "connect",
           address: address.trim(),
-        });
+        }, rpcOptions());
         const rec = asRecord(result);
         const message = asString(rec?.message) ?? `Connected to ${address.trim()}`;
         toastSuccess("Wireless ADB connected", message, sessionID);
@@ -1136,6 +1163,8 @@ export default Plugin.define({
     const disposeCrash = rpc.events.on("crash", (event) => {
       const data = eventData(event);
       const sessionID = asString(data.sessionID);
+      // Crashes on other sessions' devices are theirs to report.
+      if (!eventSessionRelevant(sessionID)) return;
       const crash = asRecord(data.crash);
       const summary =
         asString(crash?.summary) ??
@@ -1151,7 +1180,6 @@ export default Plugin.define({
         duration: 8000,
         ...(sessionID ? { sessionID } : {}),
       });
-      if (!eventSessionRelevant(sessionID)) return;
       setState((draft) => {
         draft.crashCount += 1;
         if (sessionID) draft.lastSessionID = sessionID;
@@ -1162,23 +1190,27 @@ export default Plugin.define({
     // Footer slot
     // ------------------------------------------------------------------
 
+    // The slot renders once; every state read sits inside JSX/<Show> so the
+    // footer follows attach/detach, busy and crash changes afterwards.
     const disposeSlot = context.ui.slot({
       append: "home.footer.status",
-      render: () => {
-        if (!state.attachedName) return null;
-        const crash = state.crashCount > 0;
-        return (
+      render: () => (
+        <Show when={state.attachedName}>
           <box flexDirection="row">
             <text fg={themeColor(context, "muted")}>Android: </text>
             <text fg={themeColor(context, "primary")}>{state.attachedName}</text>
-            {state.activeFormFactor !== "native" ? (
+            <Show when={state.activeFormFactor !== "native"}>
               <text fg={themeColor(context, "muted")}> · {state.activeFormFactor}</text>
-            ) : null}
-            {state.busy ? <text fg={themeColor(context, "warning")}> · busy</text> : null}
-            {crash ? <text fg={themeColor(context, "error")}> [CRASH]</text> : null}
+            </Show>
+            <Show when={state.busy}>
+              <text fg={themeColor(context, "warning")}> · busy</text>
+            </Show>
+            <Show when={state.crashCount > 0}>
+              <text fg={themeColor(context, "error")}> [CRASH]</text>
+            </Show>
           </box>
-        );
-      },
+        </Show>
+      ),
     });
 
     // ------------------------------------------------------------------

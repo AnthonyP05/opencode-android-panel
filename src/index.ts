@@ -78,7 +78,14 @@ export default Plugin.define({
     const skillPath = fileURLToPath(
       new URL("../skills/android-panel/SKILL.md", import.meta.url),
     );
-    const skillContent = await readFile(skillPath, "utf8");
+    let skillContent: string | null = null;
+    try {
+      skillContent = await readFile(skillPath, "utf8");
+    } catch {
+      // A missing or unreadable skill file must not keep the panel from loading;
+      // the tools and RPC still work without the skill.
+      skillContent = null;
+    }
     const options = resolvePluginOptions(ctx.options);
     const workspaceDir =
       typeof ctx.location?.directory === "string" && ctx.location.directory.length > 0
@@ -96,8 +103,36 @@ export default Plugin.define({
       },
     });
 
+    // Disposers of what setup registered so far; run in reverse order on teardown
+    // and when setup fails part-way.
+    const registrations: Array<() => Promise<void> | void> = [];
+    const disposeAll = async (): Promise<void> => {
+      emitRpcEvent = null;
+      try {
+        // Fail queued and running device operations fast instead of letting them
+        // run against a plugin that is going away.
+        service.operationQueue.cancelAll("Android panel is shutting down");
+      } catch {
+        // Ignore.
+      }
+      while (registrations.length > 0) {
+        const dispose = registrations.pop()!;
+        try {
+          await dispose();
+        } catch {
+          // Cleanup continues even if one registration fails to dispose.
+        }
+      }
+      try {
+        await service.dispose();
+      } catch {
+        // Ignore.
+      }
+    };
+
     try {
       const toolsReg = await registerAndroidTools(ctx, service);
+      registrations.push(() => toolsReg.dispose());
 
       const rpcReg = await ctx.rpc.register(AndroidPanelRpc, {
         state: async (input, context) => {
@@ -248,6 +283,7 @@ export default Plugin.define({
             const state = await service.getSessionState(sessionID);
             const display = state.device?.metadata?.display;
             const capturedAt = Date.now();
+            // A single base64 copy of the PNG, inside `frame` (screenshots run to MBs).
             const frame = {
               seq: 0,
               etag: shortHash(shot.base64),
@@ -263,9 +299,6 @@ export default Plugin.define({
             };
             return {
               frame,
-              screenshot: frame,
-              dataBase64: shot.base64,
-              mime: "image/png",
               width: shot.width,
               height: shot.height,
               deviceName: shot.deviceName,
@@ -309,10 +342,14 @@ export default Plugin.define({
             const action = optString(rec, "action");
             const entryId = optString(rec, "entryId");
             const includeData = optBool(rec, "includeData");
+            const label = optString(rec, "label");
             return await service.filmstripAction(sessionID, {
               ...(action ? { action: action as "list" | "get" | "clear" | "capture" } : {}),
               ...(entryId ? { entryId } : {}),
               ...(includeData !== undefined ? { includeData } : {}),
+              ...(label ? { label } : {}),
+              // Captures requested over RPC come from the panel user.
+              actor: "human",
             });
           } catch (err) {
             return rpcError(context, err);
@@ -409,9 +446,11 @@ export default Plugin.define({
               : undefined;
             const devices = optArray(rec, "devices");
             const avds = optArray(rec, "avds");
+            const bridgeToken = optString(rec, "bridgeToken");
             return service.bridgeRegister({
               bridgeId,
               platform,
+              ...(bridgeToken ? { bridgeToken } : {}),
               ...(sessionIDs ? { sessionIDs } : {}),
               ...(tools ? { tools } : {}),
               ...(devices ? { devices } : {}),
@@ -540,6 +579,7 @@ export default Plugin.define({
           }
         },
       });
+      registrations.push(() => rpcReg.dispose());
 
       emitRpcEvent = (name, data) => {
         try {
@@ -569,51 +609,36 @@ export default Plugin.define({
         }
       };
 
-      const skillReg = await ctx.skill.transform((editor) => {
-        editor.add(
-          Skill.Info.make({
-            id: Skill.ID.make("android-panel"),
-            name: Skill.Name.make("android-panel"),
-            description:
-              "Develop, run, verify, and debug Android apps with the opencode-android-panel live device and emulator tools. Use when building or testing an Android app, inspecting the UI hierarchy, tapping or typing, capturing screenshots or filmstrips, testing responsive form factors, or diagnosing crashes and logcat on a connected emulator or physical device.",
-            autoinvoke: true,
-            path: Skill.Info.fields.path.make(skillPath),
-            content: skillContent,
-          }),
-        );
-      });
+      if (skillContent !== null) {
+        const content = skillContent;
+        const skillReg = await ctx.skill.transform((editor) => {
+          editor.add(
+            Skill.Info.make({
+              id: Skill.ID.make("android-panel"),
+              name: Skill.Name.make("android-panel"),
+              description:
+                "Develop, run, verify, and debug Android apps with the opencode-android-panel live device and emulator tools. Use when building or testing an Android app, inspecting the UI hierarchy, tapping or typing, capturing screenshots or filmstrips, testing responsive form factors, or diagnosing crashes and logcat on a connected emulator or physical device.",
+              autoinvoke: true,
+              path: Skill.Info.fields.path.make(skillPath),
+              content,
+            }),
+          );
+        });
+        registrations.push(() => skillReg.dispose());
+      }
 
       const eventAbort = new AbortController();
-      const eventLoop = (async () => {
-        try {
-          for await (const event of ctx.event.subscribe({
-            types: ["session.deleted", "session.archived", "session.moved"],
-            signal: eventAbort.signal,
-          })) {
-            if (
-              event.type === "session.deleted" ||
-              event.type === "session.archived" ||
-              event.type === "session.moved"
-            ) {
-              const data = event.data as unknown as { sessionID?: unknown } | undefined;
-              const sessionID =
-                data && typeof data.sessionID === "string" ? data.sessionID : "";
-              if (sessionID) {
-                await service.handleSessionEvent(event.type, sessionID);
-              }
-            }
-          }
-        } catch {
-          if (!eventAbort.signal.aborted) {
-            // Ignore transient event stream failures; leases can still be detached manually.
-          }
-        }
-      })();
-
-      let cleaned = false;
-      return async () => {
-        if (cleaned) return;
-        cleaned = true;
+      const eventLoop = runSessionEventLoop(
+        (signal) =>
+          ctx.event.subscribe({
+            // A moved session keeps its device; only deletion/archival releases it.
+            types: ["session.deleted", "session.archived"],
+            signal,
+          }) as AsyncIterable<{ type: string; data?: unknown }>,
+        (type, sessionID) => service.handleSessionEvent(type, sessionID),
+        eventAbort.signal,
+      );
+      registrations.push(async () => {
         eventAbort.abort();
         await Promise.race([
           eventLoop.catch(() => {}),
@@ -622,27 +647,71 @@ export default Plugin.define({
             timer.unref?.();
           }),
         ]);
-        const disposers: Array<() => Promise<void> | void> = [
-          () => toolsReg.dispose(),
-          () => skillReg.dispose(),
-          () => rpcReg.dispose(),
-          () => service.dispose(),
-        ];
-        for (const dispose of disposers) {
-          try {
-            await dispose();
-          } catch {
-            // Cleanup continues even if one registration fails to dispose.
-          }
-        }
+      });
+
+      let cleaned = false;
+      return async () => {
+        if (cleaned) return;
+        cleaned = true;
+        await disposeAll();
       };
     } catch (err) {
-      try {
-        await service.dispose();
-      } catch {
-        // Ignore cleanup failures while rethrowing setup errors.
-      }
+      // Undo whatever setup registered before failing, newest first.
+      await disposeAll();
       throw err;
     }
   },
 });
+
+const EVENT_RETRY_MIN_MS = 500;
+const EVENT_RETRY_MAX_MS = 30_000;
+
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(done, ms);
+    timer.unref?.();
+    function done(): void {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    }
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
+/**
+ * Follows session lifecycle events, resubscribing with exponential backoff when
+ * the event stream fails or ends, until `signal` aborts.
+ */
+async function runSessionEventLoop(
+  subscribe: (signal: AbortSignal) => AsyncIterable<{ type: string; data?: unknown }>,
+  onSessionGone: (type: string, sessionID: string) => Promise<void>,
+  signal: AbortSignal,
+): Promise<void> {
+  let retryMs = EVENT_RETRY_MIN_MS;
+  while (!signal.aborted) {
+    try {
+      for await (const event of subscribe(signal)) {
+        retryMs = EVENT_RETRY_MIN_MS;
+        if (event.type !== "session.deleted" && event.type !== "session.archived") continue;
+        const data = event.data as { sessionID?: unknown } | undefined;
+        const sessionID = data && typeof data.sessionID === "string" ? data.sessionID : "";
+        if (!sessionID) continue;
+        try {
+          await onSessionGone(event.type, sessionID);
+        } catch {
+          // One failed cleanup must not stop the loop.
+        }
+      }
+    } catch {
+      // Transient stream failure: resubscribe below.
+    }
+    if (signal.aborted) return;
+    await abortableDelay(retryMs, signal);
+    retryMs = Math.min(EVENT_RETRY_MAX_MS, retryMs * 2);
+  }
+}

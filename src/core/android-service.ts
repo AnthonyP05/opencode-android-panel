@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import path from "node:path";
 import {
   BridgeRegistry,
@@ -30,6 +31,7 @@ import type {
   TouchTrailEvent,
   UiMark,
 } from "../types";
+import { parseDeviceId } from "../types";
 import { AndroidPanelError } from "../util/errors";
 import { extractPng } from "../util/binary";
 import {
@@ -62,7 +64,7 @@ import {
   validatePackageName,
   validateUrl,
 } from "./adb/input";
-import { clearLogcat, fetchLatestCrash, fetchLogcat } from "./adb/logcat";
+import { clearLogcat, fetchLatestCrash, fetchLogcat, parseLogcatThreadtime } from "./adb/logcat";
 import { computeDeviceDisplay } from "./adb/metadata";
 import { dumpUiHierarchyXml } from "./adb/ui-dump";
 import {
@@ -75,6 +77,8 @@ import {
 } from "./adb/wireless";
 import {
   AttachmentManager,
+  captureDisplayScreenshot,
+  filmstripEventEntry,
   type AttachTarget,
   type PanelEventName,
   type SessionLease,
@@ -174,6 +178,11 @@ export interface AvdActionInput {
   action: string;
   name?: string;
   avdName?: string;
+  /** Exact AVD id (`<source>:<hostId>:avd:<name>`); wins over name matching. */
+  avdId?: string;
+  /** Host owning the AVD (`host` for the server, the bridge id for a Desktop). */
+  hostId?: string;
+  source?: "server" | "desktop";
   snapshot?: string;
   snapshotName?: string;
   confirm?: boolean;
@@ -295,6 +304,11 @@ type WirelessActionName = "discover" | "list" | "pair" | "connect" | "disconnect
 type ApkActionName = "list" | "install" | "uninstall" | "launch" | "open_url";
 
 type LogcatActionName = "read" | "crash" | "clear";
+
+function isPathInside(root: string, target: string): boolean {
+  const rel = path.relative(root, target);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -475,6 +489,29 @@ function normalizeLogcatLevel(level: string | undefined): "V" | "D" | "I" | "W" 
   throw new AndroidPanelError("INVALID_ARGUMENT", "Log level must be one of V, D, I, W, E, F");
 }
 
+const LOGCAT_LEVEL_RANK: Record<string, number> = { V: 0, D: 1, I: 2, W: 3, E: 4, F: 5 };
+
+/**
+ * Validates `command args` with exactly the rules `runAllowlistedShell` applies
+ * to server devices (allowlisted subcommands, argument characters, blocked
+ * verbs) without running anything, so bridged devices are held to the same list.
+ */
+async function assertShellAllowed(command: string, args: string[]): Promise<void> {
+  const dryRun = {
+    shellRaw: async () => ({
+      ok: true,
+      code: 0,
+      exitCode: 0,
+      stdout: "",
+      stderr: "",
+      timedOut: false,
+      aborted: false,
+    }),
+    assertSuccess: (result: { stdout: string }) => result.stdout,
+  } as unknown as Parameters<typeof runAllowlistedShell>[0];
+  await runAllowlistedShell(dryRun, "validate-only", command, args);
+}
+
 function bridgeLogcatLevel(level: "V" | "D" | "I" | "W" | "E" | "F"): string | undefined {
   if (level === "E" || level === "F") return "error";
   if (level === "W") return "warn";
@@ -520,6 +557,8 @@ export class AndroidService {
   private readonly snapshotNumbers = new Map<string, number>();
   private readonly sessionDirs = new Map<string, string>();
   private readonly pendingFilmstripTimers = new Map<string, NodeJS.Timeout>();
+  /** Per-session agent-access preference; survives device switches, cleared on session delete. */
+  private readonly agentAccessPref = new Map<string, boolean>();
   private readonly unsubscribeBridgeExpiry: () => void;
   private disposed = false;
 
@@ -552,6 +591,7 @@ export class AndroidService {
       onChanged: (sessionID) => {
         void this.emitChanged(sessionID);
       },
+      getAgentAccessPreference: (sessionID) => this.agentAccessPref.get(sessionID),
     });
     this.unsubscribeBridgeExpiry = this.bridgeRegistry.onBridgeExpired((bridgeId) => {
       void this.attachments.onBridgeExpired(bridgeId);
@@ -614,7 +654,7 @@ export class AndroidService {
       attached: Boolean(lease),
       device: lease?.device ?? null,
       activeFormFactor: lease?.activeFormFactor ?? "native",
-      agentAccess: lease?.agentAccess ?? false,
+      agentAccess: lease?.agentAccess ?? this.agentAccessPref.get(sessionID) ?? true,
       busy,
       stream,
       latestCrash: lease?.latestCrash ?? null,
@@ -689,8 +729,19 @@ export class AndroidService {
     return this.getSessionState(sessionID);
   }
 
+  /**
+   * Works attached or not: the preference is kept per session, applied to the
+   * current lease and to every later attach (device switches included).
+   */
   async setAgentAccess(sessionID: string, enabled: boolean): Promise<SessionPanelState> {
-    this.attachments.setAgentAccess(sessionID, enabled === true);
+    if (typeof sessionID !== "string" || sessionID.trim().length === 0) {
+      throw new AndroidPanelError("INVALID_ARGUMENT", "sessionID is required");
+    }
+    const value = enabled === true;
+    this.agentAccessPref.set(sessionID, value);
+    if (this.attachments.getLease(sessionID)) {
+      this.attachments.setAgentAccess(sessionID, value);
+    }
     await this.emitChanged(sessionID);
     return this.getSessionState(sessionID);
   }
@@ -800,8 +851,7 @@ export class AndroidService {
       try {
         const metadata = await this.registry.refreshDeviceMetadata(lease.deviceId, signal);
         if (metadata) {
-          lease.device.metadata = metadata;
-          lease.device.metadataAt = Date.now();
+          lease.device = this.registry.applyMetadata(lease.device, metadata);
           return metadata.display;
         }
       } catch (err) {
@@ -811,16 +861,49 @@ export class AndroidService {
     return computeDeviceDisplay(null, null, 0);
   }
 
+  /**
+   * Desktop leases: adopt the latest metadata the owning bridge reported (its
+   * heartbeats carry re-probed metadata after rotation and form-factor changes).
+   * `display` overrides the display when the bridge returned one directly.
+   */
+  private refreshDesktopLeaseMetadata(
+    lease: SessionLease,
+    display?: DeviceDisplay,
+  ): DeviceMetadata | undefined {
+    if (lease.device.source !== "desktop") return lease.device.metadata;
+    try {
+      const hostId = lease.bridgeId ?? lease.device.key.hostId;
+      const fresh = this.bridgeRegistry
+        .listDevices()
+        .find(
+          (candidate) =>
+            candidate.key?.hostId === hostId && candidate.serial === lease.device.serial,
+        );
+      let metadata: DeviceMetadata | undefined =
+        fresh?.metadata && typeof fresh.metadata === "object" ? fresh.metadata : lease.device.metadata;
+      if (display && metadata) metadata = { ...metadata, display };
+      if (metadata) {
+        lease.device = this.registry.applyMetadata(lease.device, metadata);
+        if (metadata.display) lease.activeFormFactor = detectActiveFormFactor(metadata.display);
+      } else if (display && lease.device.metadata) {
+        lease.device.metadata = { ...lease.device.metadata, display };
+      }
+    } catch {
+      // Best effort: stale metadata is corrected by the next heartbeat.
+    }
+    return lease.device.metadata;
+  }
+
   private async refreshLeaseMetadata(
     lease: SessionLease,
     signal?: AbortSignal,
   ): Promise<DeviceMetadata | undefined> {
+    if (lease.device.source === "desktop") return this.refreshDesktopLeaseMetadata(lease);
     if (lease.device.source !== "server") return lease.device.metadata;
     try {
       const metadata = await this.registry.refreshDeviceMetadata(lease.deviceId, signal);
       if (metadata) {
-        lease.device.metadata = metadata;
-        lease.device.metadataAt = Date.now();
+        lease.device = this.registry.applyMetadata(lease.device, metadata);
         lease.activeFormFactor = detectActiveFormFactor(metadata.display);
       }
       return lease.device.metadata;
@@ -914,7 +997,7 @@ export class AndroidService {
       return this.parseBridgePng(result);
     }
     const adb = await this.registry.getAdbClient();
-    return captureScreenshotPng(adb, lease.device.serial, signal);
+    return captureDisplayScreenshot(adb, lease.device, signal);
   }
 
   private recordFilmstripEntry(
@@ -948,10 +1031,11 @@ export class AndroidService {
   }
 
   private emitFilmstrip(sessionID: string, entry: FilmstripEntry): void {
+    // Events carry metadata and the id only; viewers fetch image data on demand.
     this.safeEmit("filmstrip", {
       sessionID,
       count: this.filmstrip.count(sessionID),
-      latest: entry,
+      latest: filmstripEventEntry(entry),
     });
   }
 
@@ -973,7 +1057,51 @@ export class AndroidService {
     },
   ): void {
     if (!this.options.filmstrip.enabled || this.disposed) return;
-    const latest = lease.hub?.getLatestFrame();
+    const hub = lease.hub;
+    const hubState = hub?.getState();
+    if (hub && (hubState?.active || hubState?.starting)) {
+      // The live stream is running: record the first frame showing the result of
+      // the action instead of competing with the stream for another screencap.
+      // An unchanged screen publishes no new frame (dedup), so the timeout falls
+      // back to the latest frame, which then already shows the result.
+      const beforeSeq = hub.getLatestFrame()?.seq ?? 0;
+      let done = false;
+      let unsubscribe: () => void = () => {};
+      let timer: NodeJS.Timeout | undefined;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        unsubscribe();
+        if (timer) clearTimeout(timer);
+        if (this.disposed) return;
+        if (this.attachments.getLease(lease.sessionID)?.leaseId !== lease.leaseId) return;
+        const frame = hub.getLatestFrame();
+        if (!frame) {
+          void this.captureAndRecordFilmstrip(lease, input);
+          return;
+        }
+        const entry = this.recordFilmstripEntry(lease, {
+          action: input.action,
+          label: input.label,
+          actor: input.actor,
+          mime: frame.mime,
+          bytes: frame.bytes,
+          width: frame.width,
+          height: frame.height,
+          ...(input.foreground ? { foreground: input.foreground } : {}),
+        });
+        this.emitFilmstrip(lease.sessionID, entry);
+      };
+      unsubscribe = hub.subscribeFrames((frame) => {
+        if (frame.seq > beforeSeq) finish();
+      });
+      if (!done) {
+        timer = setTimeout(finish, 1200);
+        timer.unref?.();
+      }
+      return;
+    }
+    const latest = hub?.getLatestFrame();
     if (latest && Date.now() - latest.capturedAt <= 2500) {
       const entry = this.recordFilmstripEntry(lease, {
         action: input.action,
@@ -1691,6 +1819,11 @@ export class AndroidService {
         );
       }
       invalidateSnapshots();
+      const knownRotation = lease.device.metadata?.display?.rotation;
+      const currentRotation: Rotation | undefined =
+        knownRotation === 0 || knownRotation === 1 || knownRotation === 2 || knownRotation === 3
+          ? knownRotation
+          : undefined;
       let rotation: Rotation | "auto";
       if (lease.device.source === "desktop") {
         const bridgeDirection =
@@ -1712,9 +1845,9 @@ export class AndroidService {
               ? 1
               : orientation === "portrait"
                 ? 0
-                : bridgeDirection === "right"
-                  ? 1
-                  : 3;
+                : (((currentRotation ?? 0) + (bridgeDirection === "right" ? 1 : 3)) % 4) as Rotation;
+        // The bridge re-probes metadata after rotating; take what it reported.
+        this.refreshDesktopLeaseMetadata(lease);
       } else {
         const adb = await this.registry.getAdbClient();
         const res = await setRotation(
@@ -1723,6 +1856,7 @@ export class AndroidService {
           {
             ...(direction ? { direction } : {}),
             ...(orientation ? { orientation } : {}),
+            ...(currentRotation !== undefined ? { currentRotation } : {}),
           },
           signal,
         );
@@ -1927,13 +2061,27 @@ export class AndroidService {
         args.height = input.height;
         if (input.density !== undefined) args.density = input.density;
       }
-      await this.dispatchBridge(lease, "formfactor", args, signal, 30_000);
+      const bridgeResult = asRecord(
+        await this.dispatchBridge(lease, "formfactor", args, signal, 30_000),
+      );
       const preset = presetId !== undefined ? resolveFormFactorPreset(presetId) : undefined;
       applied = preset ? preset.id : "custom";
-      display = this.updateDesktopDisplayForFormFactor(lease, applied, input);
+      const reported = isBridgeRecord(bridgeResult.display) ? bridgeResult.display : undefined;
+      const reportedDisplay: DeviceDisplay | undefined =
+        reported &&
+        typeof reported.width === "number" &&
+        typeof reported.height === "number" &&
+        reported.width > 0 &&
+        reported.height > 0
+          ? (reported as unknown as DeviceDisplay)
+          : undefined;
+      display = reportedDisplay ?? this.updateDesktopDisplayForFormFactor(lease, applied, input);
       if (display && lease.device.metadata) {
         lease.device.metadata.display = display;
       }
+      // Adopt the bridge's re-probed metadata, keeping the display it just reported.
+      this.refreshDesktopLeaseMetadata(lease, display);
+      display = lease.device.metadata?.display ?? display;
     } else {
       const adb = await this.registry.getAdbClient();
       const res = await applyFormFactorAdb(adb, lease.device.serial, input, signal);
@@ -1946,8 +2094,7 @@ export class AndroidService {
         if (signal?.aborted) throw err;
       }
       if (metadata) {
-        lease.device.metadata = metadata;
-        lease.device.metadataAt = Date.now();
+        lease.device = this.registry.applyMetadata(lease.device, metadata);
         display = metadata.display;
       } else if (lease.device.metadata) {
         lease.device.metadata = { ...lease.device.metadata, display: res.display };
@@ -2106,16 +2253,85 @@ export class AndroidService {
   // AVD
   // -------------------------------------------------------------------------
 
-  private async detachLeasesForAvd(name: string, serial?: string): Promise<void> {
-    for (const lease of this.attachments.listLeases()) {
-      if (
-        lease.device.avdName === name ||
-        (serial !== undefined && lease.device.serial === serial)
-      ) {
-        await this.attachments.detach(lease.sessionID);
-        await this.emitChanged(lease.sessionID);
-      }
+  /** Leases on the emulator of `avd`: same host, and same AVD name or serial. */
+  private leasesForAvd(avd: AvdRecord): SessionLease[] {
+    return this.attachments.listLeases().filter((lease) => {
+      if (lease.device.source !== avd.source) return false;
+      if (lease.device.key.hostId !== avd.hostId) return false;
+      return (
+        lease.device.avdName === avd.name ||
+        (typeof avd.serial === "string" && avd.serial.length > 0 && lease.device.serial === avd.serial)
+      );
+    });
+  }
+
+  /** Refuses to disrupt an emulator another session is attached to. */
+  private assertAvdNotInUse(sessionID: string, avd: AvdRecord, action: string): void {
+    const other = this.leasesForAvd(avd).find((lease) => lease.sessionID !== sessionID);
+    if (other) {
+      throw new AndroidPanelError(
+        "DEVICE_IN_USE",
+        `AVD "${avd.name}" is attached to another session; detach it there before ${action}`,
+        { details: { avdId: avd.id, deviceId: other.deviceId } },
+      );
     }
+  }
+
+  /**
+   * Detaches every lease on the emulator after a stop/restart/wipe/delete. The
+   * DEVICE_IN_USE check runs before the action (`assertAvdNotInUse`), so only a
+   * session that attached while the action ran can still be on another session.
+   */
+  private async detachLeasesForAvd(avd: AvdRecord): Promise<void> {
+    for (const lease of this.leasesForAvd(avd)) {
+      await this.attachments.detach(lease.sessionID);
+      await this.emitChanged(lease.sessionID);
+    }
+  }
+
+  /**
+   * Picks the AVD an action targets. `avdId` is exact; otherwise the name is
+   * matched within `hostId`/`source` when given, preferring the host of the
+   * session's current emulator, then the server.
+   */
+  private resolveAvdTarget(
+    avds: AvdRecord[],
+    name: string,
+    input: AvdActionInput,
+    lease: SessionLease | undefined,
+  ): AvdRecord | undefined {
+    const avdId = optString(input, "avdId");
+    if (avdId) {
+      const exact = avds.find((candidate) => candidate.id === avdId);
+      if (exact) return exact;
+      const parsed = parseDeviceId(avdId);
+      if (parsed?.avdName) {
+        return avds.find(
+          (candidate) =>
+            candidate.source === parsed.source &&
+            candidate.hostId === parsed.hostId &&
+            candidate.name === parsed.avdName,
+        );
+      }
+      return undefined;
+    }
+    const hostId = optString(input, "hostId");
+    const source = input.source === "server" || input.source === "desktop" ? input.source : undefined;
+    const candidates = avds.filter(
+      (candidate) =>
+        candidate.name === name &&
+        (hostId === undefined || candidate.hostId === hostId) &&
+        (source === undefined || candidate.source === source),
+    );
+    if (candidates.length <= 1) return candidates[0];
+    if (lease) {
+      const sameHost = candidates.find(
+        (candidate) =>
+          candidate.source === lease.device.source && candidate.hostId === lease.device.key.hostId,
+      );
+      if (sameHost) return sameHost;
+    }
+    return candidates.find((candidate) => candidate.source === "server") ?? candidates[0];
   }
 
   async avdAction(
@@ -2165,7 +2381,7 @@ export class AndroidService {
       leases: this.attachments.getLeaseMap(),
       signal,
     });
-    const avd = listed.avds.find((candidate) => candidate.name === name);
+    const avd = this.resolveAvdTarget(listed.avds, name, input, lease);
 
     const isMutating = action !== "snapshot_list";
     if (actor === "agent") {
@@ -2188,6 +2404,7 @@ export class AndroidService {
     }
 
     const resolveServerSerial = (): string | undefined => {
+      if (avd && avd.source !== "server") return undefined;
       if (avd?.source === "server" && avd.serial) return avd.serial;
       return listed.devices.find(
         (device) =>
@@ -2222,9 +2439,16 @@ export class AndroidService {
     if (!avd) {
       throw new AndroidPanelError("AVD_NOT_FOUND", `AVD "${name}" was not found`);
     }
+    const disruptive =
+      action === "stop" || action === "restart" || action === "wipe" || action === "delete";
+    if (disruptive) {
+      const verb =
+        action === "stop" ? "stopping" : action === "restart" ? "restarting" : action === "wipe" ? "wiping" : "deleting";
+      this.assertAvdNotInUse(sessionID, avd, `${verb} it`);
+    }
 
     const queueDeviceId =
-      lease && (lease.device.avdName === name || (avd.serial && lease.device.serial === avd.serial))
+      lease && this.leasesForAvd(avd).some((candidate) => candidate.leaseId === lease.leaseId)
         ? lease.deviceId
         : avd.id;
     const timeoutMs =
@@ -2437,8 +2661,8 @@ export class AndroidService {
       },
     });
 
-    if (action === "stop" || action === "restart" || action === "wipe" || action === "delete") {
-      await this.detachLeasesForAvd(name, avd.serial);
+    if (disruptive) {
+      await this.detachLeasesForAvd(avd);
     }
     const state = await this.getSessionState(sessionID);
     await this.emitChanged(sessionID);
@@ -2675,11 +2899,27 @@ export class AndroidService {
   // APK
   // -------------------------------------------------------------------------
 
+  /**
+   * APK search root for a session. A `directory` override must stay inside the
+   * workspace (lexically and, when it exists, after resolving symlinks).
+   */
   private resolveSessionDir(sessionID: string, directory?: string): string {
     if (typeof directory === "string" && directory.trim().length > 0) {
-      const resolved = path.isAbsolute(directory)
-        ? directory
-        : path.resolve(this.workspaceDir, directory);
+      const workspace = path.resolve(this.workspaceDir);
+      const resolved = path.resolve(workspace, directory.trim());
+      let realInside = true;
+      try {
+        realInside = isPathInside(realpathSync.native(workspace), realpathSync.native(resolved));
+      } catch {
+        // Missing paths are checked lexically; discovery then finds nothing.
+      }
+      if (!isPathInside(workspace, resolved) || !realInside) {
+        throw new AndroidPanelError(
+          "INVALID_ARGUMENT",
+          "APK directory must be inside the workspace",
+          { details: { directory } },
+        );
+      }
       this.sessionDirs.set(sessionID, resolved);
       return resolved;
     }
@@ -2956,8 +3196,34 @@ export class AndroidService {
           25_000,
         );
         const rec = asRecord(raw);
-        const entries = Array.isArray(rec.entries) ? rec.entries : [];
-        const text = typeof raw === "string" ? raw : typeof rec.text === "string" ? rec.text : "";
+        // Older bridges return the unfiltered dump as `text`; the result is always
+        // rebuilt from the (re-)filtered entries so `text` never leaks other apps.
+        let entries: LogcatEntry[] = Array.isArray(rec.entries)
+          ? rec.entries.filter(
+              (entry): entry is LogcatEntry =>
+                isBridgeRecord(entry) && typeof (entry as { raw?: unknown }).raw === "string",
+            )
+          : parseLogcatThreadtime(
+              typeof raw === "string" ? raw : typeof rec.text === "string" ? rec.text : "",
+            );
+        if (!Array.isArray(rec.entries) && packageName) {
+          entries = entries.filter((entry) => entry.raw.includes(packageName));
+        }
+        const minRank = LOGCAT_LEVEL_RANK[level] ?? 0;
+        if (minRank > 0) {
+          // Entries with an unknown level were already level-filtered by the bridge.
+          entries = entries.filter(
+            (entry) => (LOGCAT_LEVEL_RANK[entry.level] ?? Number.POSITIVE_INFINITY) >= minRank,
+          );
+        }
+        const needle = filter?.trim().toLowerCase();
+        if (needle) {
+          entries = entries.filter((entry) =>
+            `${entry.tag ?? ""} ${entry.message ?? ""}`.toLowerCase().includes(needle),
+          );
+        }
+        if (tail !== undefined && entries.length > tail) entries = entries.slice(-tail);
+        const text = entries.map((entry) => entry.raw).join("\n");
         return { ok: true, action, entries, text };
       }
       const adb = await this.registry.getAdbClient();
@@ -3065,7 +3331,8 @@ export class AndroidService {
     signal?: AbortSignal,
   ): Promise<{ ok: true; command: string; args: string[]; output: string; stdout: string }> {
     const lease = this.attachments.requireLease(sessionID);
-    this.assertAgentRead(lease, actor);
+    // Shell access is gated like a mutation: protected/blocked devices refuse it.
+    this.assertAgentMutation(lease, actor);
     this.attachments.noteActivity(sessionID);
     lease.hub?.noteActivity();
     const command = typeof input.command === "string" ? input.command.trim() : "";
@@ -3073,9 +3340,10 @@ export class AndroidService {
     if (input.args !== undefined && !Array.isArray(input.args)) {
       throw new AndroidPanelError("INVALID_ARGUMENT", "Shell arguments must be an array");
     }
-    const args = Array.isArray(input.args)
-      ? input.args.filter((arg): arg is string => typeof arg === "string")
-      : [];
+    if (Array.isArray(input.args) && input.args.some((arg) => typeof arg !== "string")) {
+      throw new AndroidPanelError("INVALID_ARGUMENT", "Shell arguments must be strings");
+    }
+    const args = Array.isArray(input.args) ? (input.args as string[]) : [];
 
     let output: string;
     if (lease.device.source === "desktop") {
@@ -3085,6 +3353,8 @@ export class AndroidService {
           `Shell command is not allowlisted: ${command}`,
         );
       }
+      // Desktop devices get the same strict argument rules as server devices.
+      await assertShellAllowed(command, args);
       const raw = await this.dispatchBridge(lease, "shell", { command, args }, signal, 20_000);
       if (typeof raw === "string") output = raw;
       else {
@@ -3227,18 +3497,22 @@ export class AndroidService {
   }
 
   private handleBridgeEvent(input: BridgeEventInput): void {
+    // A bridge may only report on leases of devices it hosts.
+    const ownedByBridge = (candidate: SessionLease | undefined): candidate is SessionLease =>
+      !!candidate &&
+      candidate.device.source === "desktop" &&
+      (candidate.bridgeId ?? candidate.device.key.hostId) === input.bridgeId &&
+      (typeof input.deviceSerial !== "string" ||
+        input.deviceSerial.length === 0 ||
+        candidate.device.serial === input.deviceSerial);
     let lease: SessionLease | undefined;
     if (typeof input.sessionID === "string" && input.sessionID) {
-      lease = this.attachments.getLease(input.sessionID);
+      const sessionLease = this.attachments.getLease(input.sessionID);
+      if (sessionLease && !ownedByBridge(sessionLease)) return;
+      lease = sessionLease;
     }
     if (!lease && typeof input.deviceSerial === "string" && input.deviceSerial) {
-      lease = this.attachments
-        .listLeases()
-        .find(
-          (candidate) =>
-            candidate.device.source === "desktop" &&
-            candidate.device.serial === input.deviceSerial,
-        );
+      lease = this.attachments.listLeases().find(ownedByBridge);
     }
     const kind = typeof input.kind === "string" ? input.kind.toLowerCase() : "";
     if (lease) {
@@ -3263,8 +3537,9 @@ export class AndroidService {
           !Array.isArray(crashCandidate)
         ) {
           const crash = crashCandidate as CrashReport;
+          const isNew = !lease.latestCrash || lease.latestCrash.id !== crash.id;
           lease.latestCrash = crash;
-          this.safeEmit("crash", { sessionID: lease.sessionID, crash });
+          if (isNew) this.safeEmit("crash", { sessionID: lease.sessionID, crash });
           void this.emitChanged(lease.sessionID);
         }
       } else if (kind === "state" || kind === "changed" || kind === "foreground") {
@@ -3300,6 +3575,7 @@ export class AndroidService {
     this.streamSettings.delete(sessionID);
     this.snapshotNumbers.delete(sessionID);
     this.sessionDirs.delete(sessionID);
+    this.agentAccessPref.delete(sessionID);
   }
 
   async dispose(): Promise<void> {
@@ -3307,6 +3583,11 @@ export class AndroidService {
     this.disposed = true;
     for (const timer of this.pendingFilmstripTimers.values()) clearTimeout(timer);
     this.pendingFilmstripTimers.clear();
+    try {
+      this.operationQueue.cancelAll("Android panel is shutting down");
+    } catch {
+      // Ignore.
+    }
     try {
       this.unsubscribeBridgeExpiry();
     } catch {
@@ -3330,6 +3611,7 @@ export class AndroidService {
     this.streamSettings.clear();
     this.snapshotNumbers.clear();
     this.sessionDirs.clear();
+    this.agentAccessPref.clear();
   }
 }
 

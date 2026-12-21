@@ -1,22 +1,41 @@
 import { randomUUID } from "node:crypto";
-import type { FilmstripEntry, TouchTrailEvent } from "../types.ts";
+import type { FilmstripEntry, TouchTrailEvent } from "../types";
 
 export const FILMSTRIP_DEFAULT_MAX_ENTRIES = 12;
+/** Total image memory kept per session (base64 characters ~ bytes); oldest entries are evicted first. */
+export const FILMSTRIP_DEFAULT_MAX_SESSION_BYTES = 12 * 1024 * 1024;
 export const TOUCH_TRAIL_MAX_ENTRIES = 20;
 export const TOUCH_TRAIL_TTL_MS = 10_000;
 
 export type FilmstripListEntry = Omit<FilmstripEntry, "dataBase64"> & { dataBase64?: string };
 
+/** Fixed per-entry overhead (metadata strings, object headers) added to the image size. */
+const ENTRY_OVERHEAD_BYTES = 512;
+
+function entryBytes(entry: FilmstripEntry): number {
+  const data = typeof entry.dataBase64 === "string" ? entry.dataBase64.length : 0;
+  return data + ENTRY_OVERHEAD_BYTES;
+}
+
 /**
- * Per-session ring buffer of filmstrip frames. Newest entries are at the end of
+ * Per-session ring buffer of filmstrip frames, bounded by entry count and by a
+ * total memory budget (~12 MiB per session). Newest entries are at the end of
  * the buffer and `list()` returns entries in chronological (oldest -> newest) order.
+ * The newest entry is always kept, even when it alone exceeds the budget.
  */
 export class FilmstripStore {
   private readonly maxEntries: number;
+  private readonly maxSessionBytes: number;
   private readonly sessions = new Map<string, FilmstripEntry[]>();
+  private readonly sessionBytes = new Map<string, number>();
 
-  constructor(maxEntriesOrOptions?: number | { maxEntries?: number; filmstrip?: { maxEntries?: number } }) {
+  constructor(
+    maxEntriesOrOptions?:
+      | number
+      | { maxEntries?: number; maxSessionBytes?: number; filmstrip?: { maxEntries?: number } },
+  ) {
     let max = FILMSTRIP_DEFAULT_MAX_ENTRIES;
+    let maxBytes = FILMSTRIP_DEFAULT_MAX_SESSION_BYTES;
     if (typeof maxEntriesOrOptions === "number" && Number.isFinite(maxEntriesOrOptions)) {
       max = Math.floor(maxEntriesOrOptions);
     } else if (maxEntriesOrOptions && typeof maxEntriesOrOptions === "object") {
@@ -24,8 +43,11 @@ export class FilmstripStore {
       const direct = maxEntriesOrOptions.maxEntries;
       if (typeof nested === "number" && Number.isFinite(nested)) max = Math.floor(nested);
       else if (typeof direct === "number" && Number.isFinite(direct)) max = Math.floor(direct);
+      const bytes = maxEntriesOrOptions.maxSessionBytes;
+      if (typeof bytes === "number" && Number.isFinite(bytes) && bytes > 0) maxBytes = Math.floor(bytes);
     }
     this.maxEntries = Math.max(1, max);
+    this.maxSessionBytes = Math.max(1, maxBytes);
   }
 
   record(entry: Omit<FilmstripEntry, "id">): FilmstripEntry {
@@ -36,10 +58,19 @@ export class FilmstripStore {
       this.sessions.set(entry.sessionID, entries);
     }
     entries.push(stored);
-    if (entries.length > this.maxEntries) {
-      entries.splice(0, entries.length - this.maxEntries);
+    let bytes = (this.sessionBytes.get(entry.sessionID) ?? 0) + entryBytes(stored);
+    while (entries.length > this.maxEntries || (bytes > this.maxSessionBytes && entries.length > 1)) {
+      const evicted = entries.shift();
+      if (!evicted) break;
+      bytes -= entryBytes(evicted);
     }
+    this.sessionBytes.set(entry.sessionID, Math.max(0, bytes));
     return stored;
+  }
+
+  /** Approximate image memory currently held for a session. */
+  bytes(sessionID: string): number {
+    return this.sessionBytes.get(sessionID) ?? 0;
   }
 
   list(sessionID: string, opts?: { includeData?: boolean }): FilmstripListEntry[] {
@@ -65,6 +96,7 @@ export class FilmstripStore {
 
   clear(sessionID: string): void {
     this.sessions.delete(sessionID);
+    this.sessionBytes.delete(sessionID);
   }
 }
 

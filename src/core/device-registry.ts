@@ -48,6 +48,30 @@ function isAbortError(err: unknown): boolean {
   return err instanceof AndroidPanelError && err.code === "OPERATION_CANCELLED";
 }
 
+/** Emulator system images report models like `sdk_gphone64_x86_64`; those make poor names. */
+const GENERIC_EMULATOR_MODEL_RE =
+  /^(?:sdk[ _](?:gphone|gtablet|gpc|phone|google)|google[ _]sdk|android sdk built for|sdk(?:[ _]|$)|emulator|generic)/i;
+
+function isGenericEmulatorModel(model: string | undefined): boolean {
+  return typeof model === "string" && GENERIC_EMULATOR_MODEL_RE.test(model.trim());
+}
+
+/**
+ * Human-readable device name. Emulators prefer their AVD name ("Pixel 8 API 35")
+ * over generic system-image models ("sdk gphone64 x86 64").
+ */
+function deviceDisplayName(input: {
+  model?: string;
+  avdName?: string;
+  serial: string;
+  isEmulator: boolean;
+}): string {
+  const avdLabel = input.avdName ? input.avdName.replace(/_/g, " ").trim() : undefined;
+  const model = input.model?.trim() || undefined;
+  if (avdLabel && (input.isEmulator || !model || isGenericEmulatorModel(model))) return avdLabel;
+  return model ?? avdLabel ?? input.serial;
+}
+
 function adbSetupHint(): string {
   return (
     "Android Debug Bridge (adb) was not found. Install Android SDK Platform-Tools and add adb to PATH, " +
@@ -131,6 +155,49 @@ export class DeviceRegistry {
   invalidateMetadata(deviceId?: string): void {
     if (deviceId === undefined) this.metadataCache.clear();
     else this.metadataCache.delete(deviceId);
+  }
+
+  /**
+   * Returns `device` with freshly loaded metadata applied: the policy is
+   * re-evaluated (the hardware serial of a wireless device is only known once
+   * metadata loads) and a generic emulator name is replaced by the AVD name.
+   */
+  applyMetadata(device: DeviceRecord, metadata: DeviceMetadata, at: number = Date.now()): DeviceRecord {
+    const meta = metadata as DeviceMetadata & { hardwareSerial?: string };
+    const avdName = device.avdName ?? metadata.emulatorAvd;
+    const isEmulator = device.kind === "emulator" || device.connection === "emulator";
+    const policyInput: Parameters<typeof evaluateDevicePolicy>[0] & {
+      hardwareSerial?: string;
+      connection?: DeviceRecord["connection"];
+    } = {
+      serial: device.serial,
+      ...(metadata.model ? { model: metadata.model } : {}),
+      ...(metadata.manufacturer ? { manufacturer: metadata.manufacturer } : {}),
+      ...(avdName ? { avdName } : {}),
+      ...(meta.hardwareSerial ? { hardwareSerial: meta.hardwareSerial } : {}),
+      connection: device.connection,
+    };
+    const policy = evaluateDevicePolicy(policyInput, this.options);
+    if (device.source === "server") this.metadataCache.set(device.id, { metadata, at });
+    const genericName =
+      !device.name || device.name === device.serial || isGenericEmulatorModel(device.name.replace(/ /g, "_"));
+    const name = genericName
+      ? deviceDisplayName({
+          ...(metadata.model ? { model: metadata.model } : {}),
+          ...(avdName ? { avdName } : {}),
+          serial: device.serial,
+          isEmulator,
+        })
+      : device.name;
+    return {
+      ...device,
+      name,
+      ...(avdName ? { avdName } : {}),
+      metadata,
+      metadataAt: at,
+      protected: policy.protected,
+      agentPolicy: policy.agentPolicy,
+    };
   }
 
   async refreshDeviceMetadata(
@@ -222,23 +289,35 @@ export class DeviceRegistry {
         if (avdName) runningAvdSerials.set(avdName, row.serial);
 
         const modelHint = row.modelHint?.replace(/_/g, " ");
-        const policy = evaluateDevicePolicy(
-          {
-            serial: row.serial,
-            ...((metadata?.model ?? modelHint)
-              ? { model: metadata?.model ?? modelHint }
-              : {}),
-            ...(metadata?.manufacturer ? { manufacturer: metadata.manufacturer } : {}),
-            ...(avdName ? { avdName } : {}),
-          },
-          this.options,
-        );
-        const name = metadata?.model ?? modelHint ?? avdName ?? row.serial;
+        const isEmulator = row.isEmulator || row.connection === "emulator";
+        const hardwareSerial = (metadata as (DeviceMetadata & { hardwareSerial?: string }) | undefined)
+          ?.hardwareSerial;
+        const policyInput: Parameters<typeof evaluateDevicePolicy>[0] & {
+          hardwareSerial?: string;
+          connection?: DeviceRecord["connection"];
+        } = {
+          serial: row.serial,
+          ...((metadata?.model ?? modelHint)
+            ? { model: metadata?.model ?? modelHint }
+            : {}),
+          ...(metadata?.manufacturer ? { manufacturer: metadata.manufacturer } : {}),
+          ...(avdName ? { avdName } : {}),
+          ...(hardwareSerial ? { hardwareSerial } : {}),
+          connection: row.connection,
+        };
+        const policy = evaluateDevicePolicy(policyInput, this.options);
+        const model = metadata?.model ?? modelHint;
+        const name = deviceDisplayName({
+          ...(model ? { model } : {}),
+          ...(avdName ? { avdName } : {}),
+          serial: row.serial,
+          isEmulator,
+        });
         const record: DeviceRecord = {
           id: deviceId,
           key: { source: "server", hostId: SERVER_HOST_ID, serial: row.serial },
           source: "server",
-          kind: row.isEmulator || row.connection === "emulator" ? "emulator" : "physical",
+          kind: isEmulator ? "emulator" : "physical",
           serial: row.serial,
           name,
           ...(avdName ? { avdName } : {}),
@@ -328,22 +407,40 @@ export class DeviceRegistry {
               ? "network"
               : "usb");
       const avdName =
-        typeof raw.avdName === "string" && raw.avdName.length > 0 ? raw.avdName : undefined;
-      const policy = evaluateDevicePolicy(
-        {
-          serial,
-          ...(raw.metadata?.model ? { model: raw.metadata.model } : {}),
-          ...(raw.metadata?.manufacturer
-            ? { manufacturer: raw.metadata.manufacturer }
-            : {}),
-          ...(avdName ? { avdName } : {}),
-        },
-        this.options,
-      );
+        typeof raw.avdName === "string" && raw.avdName.length > 0
+          ? raw.avdName
+          : typeof raw.metadata?.emulatorAvd === "string" && raw.metadata.emulatorAvd.length > 0
+            ? raw.metadata.emulatorAvd
+            : undefined;
+      const rawMeta = raw.metadata as (DeviceMetadata & { hardwareSerial?: string }) | undefined;
+      const hardwareSerial =
+        typeof rawMeta?.hardwareSerial === "string" && rawMeta.hardwareSerial.length > 0
+          ? rawMeta.hardwareSerial
+          : undefined;
+      const policyInput: Parameters<typeof evaluateDevicePolicy>[0] & {
+        hardwareSerial?: string;
+        connection?: DeviceRecord["connection"];
+      } = {
+        serial,
+        ...(raw.metadata?.model ? { model: raw.metadata.model } : {}),
+        ...(raw.metadata?.manufacturer
+          ? { manufacturer: raw.metadata.manufacturer }
+          : {}),
+        ...(avdName ? { avdName } : {}),
+        ...(hardwareSerial ? { hardwareSerial } : {}),
+        connection,
+      };
+      const policy = evaluateDevicePolicy(policyInput, this.options);
+      const rawName = typeof raw.name === "string" && raw.name.length > 0 ? raw.name : undefined;
       const name =
-        typeof raw.name === "string" && raw.name.length > 0
-          ? raw.name
-          : raw.metadata?.model ?? avdName ?? (serial || id);
+        rawName && !(avdName && kind === "emulator" && isGenericEmulatorModel(rawName.replace(/ /g, "_")))
+          ? rawName
+          : deviceDisplayName({
+              ...(raw.metadata?.model ? { model: raw.metadata.model } : {}),
+              ...(avdName ? { avdName } : {}),
+              serial: serial || id,
+              isEmulator: kind === "emulator",
+            });
       return {
         ...raw,
         id,

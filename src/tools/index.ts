@@ -7,12 +7,15 @@ import type {
   FilmstripActionOptions,
   FormFactorInput,
 } from "../core/android-service";
-import type {
-  ApkCandidate,
-  AvdRecord,
-  CrashReport,
-  DeviceRecord,
-  FilmstripEntry,
+import path from "node:path";
+import { realpathSync } from "node:fs";
+import {
+  parseDeviceId,
+  type ApkCandidate,
+  type AvdRecord,
+  type CrashReport,
+  type DeviceRecord,
+  type FilmstripEntry,
 } from "../types";
 import { AndroidPanelError, isAndroidPanelError } from "../util/errors";
 
@@ -94,14 +97,47 @@ async function withAndroidErrors<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+/**
+ * Permission resources for a device-scoped tool: the attached device's id.
+ * Without an attachment there is nothing to authorize, so the call fails with
+ * DEVICE_NOT_ATTACHED instead of asking about (and saving a rule for) the session.
+ */
 async function deviceResources(service: AndroidService, sessionID: string): Promise<string[]> {
-  try {
+  return withAndroidErrors(async () => {
     const state = await service.getSessionState(sessionID);
     if (state.device) return [state.device.id];
+    throw new AndroidPanelError(
+      "DEVICE_NOT_ATTACHED",
+      "No Android device is attached to this session; call android_attach first",
+    );
+  });
+}
+
+/** `android_filmstrip list` with includeData attaches at most this many images. */
+const FILMSTRIP_LIST_MAX_IMAGES = 6;
+
+function isPathInside(root: string, target: string): boolean {
+  const rel = path.relative(root, target);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+/** Resolves an `apk.directory` override, refusing anything outside the workspace. */
+function resolveWorkspaceDirectory(workspaceDir: string, directory: string): string {
+  const workspace = path.resolve(workspaceDir);
+  const resolved = path.resolve(workspace, directory);
+  let realInside = true;
+  try {
+    realInside = isPathInside(realpathSync.native(workspace), realpathSync.native(resolved));
   } catch {
-    // Fall back to the session ID when state cannot be resolved.
+    // Missing paths are checked lexically.
   }
-  return [sessionID];
+  if (!isPathInside(workspace, resolved) || !realInside) {
+    throw new ToolError({
+      message: "[INVALID_ARGUMENT] APK directory must be inside the workspace",
+      metadata: { code: "INVALID_ARGUMENT", directory },
+    });
+  }
+  return resolved;
 }
 
 async function assertPermission(
@@ -347,11 +383,19 @@ export async function registerAndroidTools(
             });
           });
         }
-        if (avdName && boot !== false) {
+        // Attaching to a stopped AVD boots it, whether it is named directly or by
+        // its AVD device id (`<source>:<hostId>:avd:<name>`).
+        const bootTarget = avdName ?? (deviceId ? parseDeviceId(deviceId)?.avdName : undefined);
+        if (bootTarget && boot !== false) {
           await assertPermission(ctx, context, {
             action: "android_lifecycle",
-            resources: [avdName],
-            metadata: { tool: "android_attach", avdName, boot: true },
+            resources: [bootTarget],
+            metadata: {
+              tool: "android_attach",
+              avdName: bootTarget,
+              boot: true,
+              ...(deviceId ? { deviceId } : {}),
+            },
           });
         }
         return withAndroidErrors(async () => {
@@ -977,6 +1021,11 @@ export async function registerAndroidTools(
         const rec = asRecord(input);
         const actionRaw = optString(rec, "action") ?? "list";
         const action = normalizeApkToolAction(actionRaw);
+        const directoryInput = optString(rec, "directory");
+        // Confined before anything is authorized: APKs only come from the workspace.
+        const directory = directoryInput
+          ? resolveWorkspaceDirectory(service.workspaceDir, directoryInput)
+          : undefined;
         if (action === "install" || action === "uninstall") {
           await assertPermission(ctx, context, {
             action: "android_install",
@@ -984,6 +1033,7 @@ export async function registerAndroidTools(
             metadata: {
               tool: "android_apk",
               action,
+              ...(directory ? { directory } : {}),
               ...(optString(rec, "path") ? { path: optString(rec, "path") } : {}),
               ...(optBool(rec, "latest") ? { latest: true } : {}),
               ...(optString(rec, "packageName")
@@ -1011,7 +1061,7 @@ export async function registerAndroidTools(
             "agent",
             {
               action: actionRaw,
-              ...(optString(rec, "directory") ? { directory: optString(rec, "directory") } : {}),
+              ...(directory ? { directory } : {}),
               ...(optString(rec, "path") ? { path: optString(rec, "path") } : {}),
               ...(optBool(rec, "latest") !== undefined ? { latest: optBool(rec, "latest") } : {}),
               ...(optBool(rec, "launch") !== undefined ? { launch: optBool(rec, "launch") } : {}),
@@ -1187,7 +1237,7 @@ export async function registerAndroidTools(
           entryId: { type: "string", description: "Filmstrip entry ID to inspect" },
           includeData: {
             type: "boolean",
-            description: "Include base64 image data in list results",
+            description: "With list: also attach the images of the latest entries (up to 6)",
           },
           label: { type: "string", description: "Label when capturing a frame" },
         },
@@ -1203,10 +1253,13 @@ export async function registerAndroidTools(
             ? actionKey
             : "list"
         ) as NonNullable<FilmstripActionOptions["action"]>;
-        if (action === "clear" || action === "capture") {
+        // Capturing only reads the screen (like android_screenshot); clearing
+        // discards history and works without an attached device.
+        if (action === "clear") {
           await assertPermission(ctx, context, {
             action: "android_control",
-            resources: await deviceResources(service, context.sessionID),
+            resources: [`filmstrip:${context.sessionID}`],
+            save: ["filmstrip:*"],
             metadata: { tool: "android_filmstrip", action },
           });
         }
@@ -1261,7 +1314,27 @@ export async function registerAndroidTools(
             return textPayload("Filmstrip cleared.", { action: "clear", count: 0 });
           }
 
-          const entries = Array.isArray(result.entries) ? result.entries : [];
+          const rawEntries = Array.isArray(result.entries) ? result.entries : [];
+          // Image data never goes into metadata (it is persisted with the message);
+          // requested images are attached as file content instead.
+          const entries = rawEntries.map((raw) => {
+            const { dataBase64: _data, ...rest } = asRecord(raw);
+            return rest;
+          });
+          const images: FileContent[] = [];
+          for (const raw of rawEntries.slice(-FILMSTRIP_LIST_MAX_IMAGES)) {
+            const entry = asRecord(raw);
+            if (typeof entry.dataBase64 !== "string" || entry.dataBase64.length === 0) continue;
+            const mime = entry.mime === "image/jpeg" ? "image/jpeg" : "image/png";
+            const id = typeof entry.id === "string" ? entry.id : String(images.length);
+            images.push(
+              fileContent(
+                `data:${mime};base64,${entry.dataBase64}`,
+                mime,
+                `android-filmstrip-${id}.${mime === "image/png" ? "png" : "jpg"}`,
+              ),
+            );
+          }
           const count = typeof result.count === "number" ? result.count : entries.length;
           const lines = [`Filmstrip (${count} entries):`];
           if (entries.length === 0) lines.push("- (empty)");
@@ -1280,7 +1353,10 @@ export async function registerAndroidTools(
               `- ${id} ${actionName} "${label}" (${actor}${when ? `, ${when}` : ""}${dims ? `, ${dims}` : ""})`,
             );
           }
-          return textPayload(lines.join("\n"), {
+          if (images.length > 0 && images.length < rawEntries.length) {
+            lines.push(`(images attached for the latest ${images.length} entries)`);
+          }
+          return payload([textContent(lines.join("\n")), ...images], {
             action: "list",
             count,
             entries,
@@ -1292,7 +1368,7 @@ export async function registerAndroidTools(
     editor.add({
       name: "avd",
       description:
-        "Manage Android Virtual Devices: list, start, stop, restart, wipe, delete, or manage snapshots (snapshot_list, snapshot_save, snapshot_load, snapshot_delete). Mutating actions require android_lifecycle permission; wipe/delete require confirm: true.",
+        "Manage Android Virtual Devices: list, start, stop, restart, wipe, delete, or manage snapshots (snapshot_list, snapshot_save, snapshot_load, snapshot_delete). Mutating actions require android_lifecycle permission; wipe, delete and snapshot_delete require confirm: true. Stop/restart/wipe/delete fail with DEVICE_IN_USE while another session is attached to the emulator. Pass avdId (from android_devices) when AVDs with the same name exist on the server and a Desktop.",
       input: objectSchema(
         {
           action: {
@@ -1312,8 +1388,15 @@ export async function registerAndroidTools(
           },
           name: { type: "string", description: "AVD name" },
           avdName: { type: "string", description: "AVD name alias" },
+          avdId: {
+            type: "string",
+            description: "Exact AVD id from android_devices (picks the host when names collide)",
+          },
           snapshot: { type: "string", description: "Snapshot name" },
-          confirm: { type: "boolean", description: "Confirm destructive operations" },
+          confirm: {
+            type: "boolean",
+            description: "Required (true) for wipe, delete and snapshot_delete",
+          },
           headless: { type: "boolean", description: "Start the emulator without a window" },
         },
         ["action"],
@@ -1323,7 +1406,11 @@ export async function registerAndroidTools(
         const rec = asRecord(input);
         const actionRaw = optString(rec, "action") ?? "";
         const action = normalizeAvdToolAction(actionRaw);
-        const name = optString(rec, "name") ?? optString(rec, "avdName");
+        const avdId = optString(rec, "avdId");
+        const name =
+          optString(rec, "name") ??
+          optString(rec, "avdName") ??
+          (avdId ? parseDeviceId(avdId)?.avdName : undefined);
         const snapshot = optString(rec, "snapshot");
         const mutating =
           action === "start" ||
@@ -1342,6 +1429,7 @@ export async function registerAndroidTools(
               tool: "android_avd",
               action,
               ...(name ? { name } : {}),
+              ...(avdId ? { avdId } : {}),
               ...(snapshot ? { snapshot } : {}),
             },
           });
@@ -1354,6 +1442,7 @@ export async function registerAndroidTools(
               action: actionRaw,
               ...(name ? { name } : {}),
               ...(optString(rec, "avdName") ? { avdName: optString(rec, "avdName") } : {}),
+              ...(avdId ? { avdId } : {}),
               ...(snapshot ? { snapshot } : {}),
               ...(optBool(rec, "confirm") !== undefined
                 ? { confirm: optBool(rec, "confirm") }
@@ -1480,14 +1569,34 @@ export async function registerAndroidTools(
             });
           }
           if (action === "list") {
-            const devices = Array.isArray(result.devices)
-              ? (result.devices as DeviceRecord[])
-              : [];
+            // Server results are DeviceRecords; Desktop bridges return their own
+            // device shape (sometimes nested under `result`), so read defensively.
+            const nested = asRecord(result.result);
+            const devices = (
+              Array.isArray(result.devices)
+                ? result.devices
+                : Array.isArray(nested.devices)
+                  ? nested.devices
+                  : Array.isArray(result.result)
+                    ? result.result
+                    : []
+            ).filter((raw): raw is DeviceRecord => !!raw && typeof raw === "object" && !Array.isArray(raw));
             const lines = [`Wireless/connected devices (${devices.length}):`];
-            for (const device of devices) {
-              lines.push(
-                `- ${device.name} (${device.serial}) [${device.source}, ${device.connection}, ${device.state}]`,
-              );
+            if (devices.length === 0) lines.push("- (none)");
+            for (const raw of devices) {
+              const device = asRecord(raw);
+              const str = (key: string): string =>
+                typeof device[key] === "string" ? (device[key] as string) : "";
+              const serial = str("serial") || str("id");
+              const name = str("name") || str("model") || serial || "(device)";
+              const flags = [
+                str("source") || (str("id").startsWith("desktop:") ? "desktop" : ""),
+                str("connection") || str("transport"),
+                str("state"),
+              ]
+                .filter(Boolean)
+                .join(", ");
+              lines.push(`- ${name}${serial && serial !== name ? ` (${serial})` : ""}${flags ? ` [${flags}]` : ""}`);
             }
             return textPayload(lines.join("\n"), {
               action: "list",
@@ -1529,13 +1638,30 @@ export async function registerAndroidTools(
         const rec = asRecord(input);
         const command = optString(rec, "command") ?? "";
         const args = optStringArray(rec, "args") ?? [];
+        if (!command) {
+          throw new ToolError({
+            message: "[INVALID_ARGUMENT] Shell command is required",
+            metadata: { code: "INVALID_ARGUMENT" },
+          });
+        }
+        if (Array.isArray(rec.args) && args.length !== rec.args.length) {
+          throw new ToolError({
+            message: "[INVALID_ARGUMENT] Shell arguments must be strings",
+            metadata: { code: "INVALID_ARGUMENT" },
+          });
+        }
+        const [deviceId] = await deviceResources(service, context.sessionID);
+        // The exact command line is what gets approved, and never saved as a
+        // durable rule: approving `getprop` must not approve `getprop <x>` later.
         await assertPermission(ctx, context, {
           action: "android_shell",
-          resources: [command || "shell"],
+          resources: [[command, ...args].join(" ")],
+          save: [],
           metadata: {
             tool: "android_shell",
             command,
             args,
+            ...(deviceId ? { deviceId } : {}),
           },
         });
         return withAndroidErrors(async () => {

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { AndroidPanelError } from "../util/errors.ts";
+import { AndroidPanelError } from "../util/errors";
 
 export type OperationActor = "agent" | "human" | "system";
 
@@ -12,6 +12,16 @@ export interface BusyState {
 
 export interface OperationQueueCallbacks {
   onBusyChange?: (deviceId: string, sessionID: string, busy: BusyState | null) => void;
+}
+
+export interface OperationQueueOptions extends OperationQueueCallbacks {
+  /**
+   * How long a cancelled or timed-out operation may keep the device slot while
+   * its `run()` winds down (ADB children being killed). The next operation on
+   * that device starts when the run settles or this grace period ends,
+   * whichever comes first, so commands never overlap on one serial.
+   */
+  abortGraceMs?: number;
 }
 
 export interface EnqueueOptions<T> {
@@ -46,22 +56,36 @@ interface QueueEntry {
 
 interface DeviceQueue {
   running: QueueEntry | null;
+  /** Cancelled/timed-out entry whose run() has not settled yet; blocks the slot. */
+  draining: QueueEntry | null;
+  drainTimer: NodeJS.Timeout | null;
   waiting: QueueEntry[];
 }
 
 type FailureKind = "timeout" | "cancel";
 
+const DEFAULT_ABORT_GRACE_MS = 2000;
+
 /**
  * Per-device FIFO actor queue. Ensures only one device operation executes at a time
  * while giving humans priority over queued/active agent work (humans are rejected
  * with DEVICE_BUSY rather than racing the agent).
+ *
+ * Cancelling or timing out a running operation rejects its caller immediately
+ * (with `mayHaveExecuted` reflecting `markDispatched`), but the device slot is
+ * only freed once the aborted run settles (bounded by `abortGraceMs`).
  */
 export class OperationQueue {
   private readonly callbacks: OperationQueueCallbacks;
+  private readonly abortGraceMs: number;
   private readonly devices = new Map<string, DeviceQueue>();
 
-  constructor(callbacks: OperationQueueCallbacks = {}) {
-    this.callbacks = callbacks;
+  constructor(options: OperationQueueOptions = {}) {
+    this.callbacks = options;
+    this.abortGraceMs =
+      typeof options.abortGraceMs === "number" && Number.isFinite(options.abortGraceMs) && options.abortGraceMs >= 0
+        ? options.abortGraceMs
+        : DEFAULT_ABORT_GRACE_MS;
   }
 
   enqueue<T>(opts: EnqueueOptions<T>): Promise<T> {
@@ -87,7 +111,7 @@ export class OperationQueue {
     }
 
     if (!device) {
-      device = { running: null, waiting: [] };
+      device = { running: null, draining: null, drainTimer: null, waiting: [] };
       this.devices.set(deviceId, device);
     }
     const queue = device;
@@ -118,6 +142,7 @@ export class OperationQueue {
         entry.timer = setTimeout(() => {
           this.failEntry(deviceId, entry, "timeout");
         }, opts.timeoutMs);
+        entry.timer.unref?.();
       }
 
       if (opts.signal) {
@@ -163,9 +188,7 @@ export class OperationQueue {
       this.abortRunning(deviceId, device, running, "cancel", reason);
     }
 
-    if (!device.running && device.waiting.length === 0) {
-      this.devices.delete(deviceId);
-    }
+    this.deleteIfIdle(deviceId, device);
   }
 
   cancelSession(sessionID: string, reason?: string): void {
@@ -185,9 +208,20 @@ export class OperationQueue {
         this.abortRunning(deviceId, device, device.running, "cancel", reason);
       }
 
-      if (!device.running && device.waiting.length === 0) {
-        this.devices.delete(deviceId);
-      }
+      this.deleteIfIdle(deviceId, device);
+    }
+  }
+
+  /** Cancels every queued and running operation on every device (plugin dispose). */
+  cancelAll(reason?: string): void {
+    for (const deviceId of Array.from(this.devices.keys())) {
+      this.cancelDevice(deviceId, reason);
+    }
+  }
+
+  private deleteIfIdle(deviceId: string, device: DeviceQueue): void {
+    if (!device.running && !device.draining && device.waiting.length === 0 && this.devices.get(deviceId) === device) {
+      this.devices.delete(deviceId);
     }
   }
 
@@ -232,11 +266,17 @@ export class OperationQueue {
 
   private abortRunning(deviceId: string, device: DeviceQueue, entry: QueueEntry, kind: FailureKind, reason?: string): void {
     if (entry.settled) return;
+    // The caller is released now, but the slot stays blocked until run() settles.
     device.running = null;
-    entry.released = true;
+    device.draining = entry;
     entry.settled = true;
     this.cleanupEntry(entry);
     const err = this.makeError(entry, kind, reason);
+    if (device.drainTimer) clearTimeout(device.drainTimer);
+    device.drainTimer = setTimeout(() => {
+      this.finishDrain(deviceId, device, entry);
+    }, this.abortGraceMs);
+    device.drainTimer.unref?.();
     try {
       entry.controller.abort(err);
     } catch {
@@ -244,7 +284,19 @@ export class OperationQueue {
     }
     this.emitBusy(deviceId, entry.sessionID, null);
     entry.reject(err);
+  }
+
+  private finishDrain(deviceId: string, device: DeviceQueue, entry: QueueEntry): void {
+    if (device.draining !== entry) return;
+    device.draining = null;
+    if (device.drainTimer) {
+      clearTimeout(device.drainTimer);
+      device.drainTimer = null;
+    }
+    entry.released = true;
+    if (this.devices.get(deviceId) !== device) return;
     this.pump(deviceId);
+    this.deleteIfIdle(deviceId, device);
   }
 
   private failEntry(deviceId: string, entry: QueueEntry, kind: FailureKind, reason?: string): void {
@@ -254,23 +306,19 @@ export class OperationQueue {
 
     if (device.running === entry) {
       this.abortRunning(deviceId, device, entry, kind, reason);
-      if (!device.running && device.waiting.length === 0) {
-        this.devices.delete(deviceId);
-      }
+      this.deleteIfIdle(deviceId, device);
       return;
     }
 
     const idx = device.waiting.indexOf(entry);
     if (idx >= 0) device.waiting.splice(idx, 1);
     this.rejectQueued(entry, kind, reason);
-    if (!device.running && device.waiting.length === 0) {
-      this.devices.delete(deviceId);
-    }
+    this.deleteIfIdle(deviceId, device);
   }
 
   private pump(deviceId: string): void {
     const device = this.devices.get(deviceId);
-    if (!device || device.running) return;
+    if (!device || device.running || device.draining) return;
     const next = device.waiting.shift();
     if (!next) {
       this.devices.delete(deviceId);
@@ -303,8 +351,13 @@ export class OperationQueue {
   }
 
   private completeRun(deviceId: string, entry: QueueEntry, ok: boolean, value: unknown): void {
-    if (entry.released) return;
     const device = this.devices.get(deviceId);
+    if (device && device.draining === entry) {
+      // An aborted run finally settled: free the slot for the next operation.
+      this.finishDrain(deviceId, device, entry);
+      return;
+    }
+    if (entry.released) return;
     if (!device || device.running !== entry) {
       if (!entry.settled) {
         entry.settled = true;
@@ -326,8 +379,6 @@ export class OperationQueue {
       else entry.reject(value);
     }
     this.pump(deviceId);
-    if (!device.running && device.waiting.length === 0 && this.devices.get(deviceId) === device) {
-      this.devices.delete(deviceId);
-    }
+    this.deleteIfIdle(deviceId, device);
   }
 }

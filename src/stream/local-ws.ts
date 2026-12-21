@@ -16,6 +16,8 @@ export interface LocalWsServerOptions {
   ticketTtlMs?: number;
   heartbeatIntervalMs?: number;
   maxBufferedBytes?: number;
+  /** WebSocket ping interval; a client that misses one pong is terminated. */
+  pingIntervalMs?: number;
 }
 
 interface TicketRecord {
@@ -33,6 +35,9 @@ interface ConnectionRecord {
   closed: boolean;
   unsubscribe: () => void;
   heartbeatTimer: NodeJS.Timeout | null;
+  pingTimer: NodeJS.Timeout | null;
+  /** Set by every pong; cleared when a ping is sent. */
+  alive: boolean;
   cleanup: () => void;
   closeSocket: (code: number, reason: string) => void;
 }
@@ -40,7 +45,10 @@ interface ConnectionRecord {
 const DEFAULT_TICKET_TTL_MS = 60_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000;
 const DEFAULT_MAX_BUFFERED_BYTES = 1_048_576;
+const DEFAULT_PING_INTERVAL_MS = 15_000;
 const TICKET_SWEEP_INTERVAL_MS = 10_000;
+/** Clients only send control frames; cap inbound messages. */
+const MAX_INBOUND_PAYLOAD_BYTES = 64 * 1024;
 
 function safeEqualToken(expected: string, candidate: string): boolean {
   const a = Buffer.from(expected, "utf8");
@@ -65,8 +73,9 @@ function extractToken(req: IncomingMessage): string | null {
 
 /**
  * Loopback WebSocket frame server bound strictly to 127.0.0.1 on an ephemeral
- * port. Clients authenticate with a short-lived random ticket token supplied as
- * `?token=` or the `x-android-panel-token` header.
+ * port. Clients authenticate with a short-lived, single-use random ticket token
+ * supplied as `?token=` or the `x-android-panel-token` header. Connections are
+ * pinged every 15 s and terminated when a pong is missed.
  */
 export class LocalWsServer {
   private readonly httpServer: Server;
@@ -77,6 +86,7 @@ export class LocalWsServer {
   private readonly ticketTtlMs: number;
   private readonly heartbeatIntervalMs: number;
   private readonly maxBufferedBytes: number;
+  private readonly pingIntervalMs: number;
   private readonly readyPromise: Promise<number>;
   private readonly cleanupTimer: NodeJS.Timeout;
   private port: number | null = null;
@@ -93,8 +103,16 @@ export class LocalWsServer {
       typeof options.maxBufferedBytes === "number" && options.maxBufferedBytes > 0
         ? options.maxBufferedBytes
         : DEFAULT_MAX_BUFFERED_BYTES;
+    this.pingIntervalMs =
+      typeof options.pingIntervalMs === "number" && options.pingIntervalMs > 0
+        ? options.pingIntervalMs
+        : DEFAULT_PING_INTERVAL_MS;
 
-    this.wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
+    this.wss = new WebSocketServer({
+      noServer: true,
+      perMessageDeflate: false,
+      maxPayload: MAX_INBOUND_PAYLOAD_BYTES,
+    });
     this.httpServer = createServer((_req, res) => {
       res.statusCode = 404;
       res.end("Not found");
@@ -239,6 +257,8 @@ export class LocalWsServer {
       rejectUpgrade(socket, 401, "Unauthorized");
       return;
     }
+    // Tickets are single-use: a leaked URL cannot open a second viewer.
+    this.tickets.delete(ticket.token);
     try {
       this.wss.handleUpgrade(req, socket, head, (ws) => {
         this.attachConnection(ws, ticket);
@@ -284,6 +304,8 @@ export class LocalWsServer {
       closed: false,
       unsubscribe: () => {},
       heartbeatTimer: null,
+      pingTimer: null,
+      alive: true,
       cleanup: () => {},
       closeSocket: () => {},
     };
@@ -299,6 +321,10 @@ export class LocalWsServer {
       if (record.heartbeatTimer) {
         clearInterval(record.heartbeatTimer);
         record.heartbeatTimer = null;
+      }
+      if (record.pingTimer) {
+        clearInterval(record.pingTimer);
+        record.pingTimer = null;
       }
       this.connections.delete(record);
       this.releaseViewer(ticket.hub, ticket.viewerId);
@@ -352,6 +378,31 @@ export class LocalWsServer {
       ticket.hub.heartbeatViewer(ticket.viewerId);
     }, this.heartbeatIntervalMs);
     record.heartbeatTimer.unref?.();
+
+    // Liveness: a half-open socket (sleeping laptop, killed client) never sends
+    // a close frame, so ping and terminate when the previous ping went unanswered.
+    ws.on("pong", () => {
+      record.alive = true;
+    });
+    record.pingTimer = setInterval(() => {
+      if (record.closed) return;
+      if (!record.alive) {
+        cleanup();
+        try {
+          ws.terminate();
+        } catch {
+          // Ignore terminate errors.
+        }
+        return;
+      }
+      record.alive = false;
+      try {
+        ws.ping();
+      } catch {
+        // Ignore ping errors; the close handler cleans up.
+      }
+    }, this.pingIntervalMs);
+    record.pingTimer.unref?.();
 
     ws.on("close", cleanup);
     ws.on("error", () => {

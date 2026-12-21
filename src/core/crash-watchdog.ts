@@ -1,4 +1,4 @@
-import type { CrashReport } from "../types.ts";
+import type { CrashReport } from "../types";
 
 export interface CrashWatchdogConfig {
   sessionID: string;
@@ -8,13 +8,17 @@ export interface CrashWatchdogConfig {
   onCrash: (crash: CrashReport) => void | Promise<void>;
 }
 
-const DEFAULT_POLL_INTERVAL_MS = 5000;
+const DEFAULT_POLL_INTERVAL_MS = 15_000;
 const MAX_SEEN_KEYS = 256;
 
 /**
  * Periodically polls for a crash report on a device. Polls never overlap,
  * identical crashes fire `onCrash` once, and fetch/listener failures are
  * swallowed so the watchdog keeps running.
+ *
+ * The first successful poll after `start()` is a baseline: whatever crash is
+ * already in the device's crash buffer (from before the attach) is remembered
+ * as seen without alerting, screenshotting or becoming `latest`.
  */
 export class CrashWatchdog {
   readonly sessionID: string;
@@ -24,8 +28,12 @@ export class CrashWatchdog {
   private readonly onCrash: (crash: CrashReport) => void | Promise<void>;
 
   private running = false;
+  private baselinePending = false;
   private timer: NodeJS.Timeout | null = null;
+  /** Aborted on stop(); signals polls made while running. */
   private controller: AbortController | null = null;
+  /** Signals manual checkNow() polls made while not running; also aborted on stop(). */
+  private adhocController: AbortController | null = null;
   private inFlight: Promise<CrashReport | null> | null = null;
   private inFlightToken: symbol | null = null;
   private latest: CrashReport | null = null;
@@ -61,6 +69,7 @@ export class CrashWatchdog {
   start(): void {
     if (this.running) return;
     this.running = true;
+    this.baselinePending = true;
     this.controller = new AbortController();
     void this.checkNow();
     this.timer = setInterval(() => {
@@ -72,41 +81,62 @@ export class CrashWatchdog {
   }
 
   stop(): void {
-    if (!this.running) return;
     this.running = false;
+    this.baselinePending = false;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
     }
     const controller = this.controller;
+    const adhoc = this.adhocController;
     this.controller = null;
+    this.adhocController = null;
     try {
       controller?.abort();
     } catch {
       // Ignore abort errors.
     }
+    try {
+      adhoc?.abort();
+    } catch {
+      // Ignore abort errors.
+    }
+    // A poll still settling after stop() must not be shared with later callers.
+    this.inFlight = null;
+    this.inFlightToken = null;
   }
 
   checkNow(): Promise<CrashReport | null> {
     if (this.inFlight) return this.inFlight;
 
-    const signal = this.running && this.controller ? this.controller.signal : new AbortController().signal;
+    let signal: AbortSignal;
+    if (this.running && this.controller) {
+      signal = this.controller.signal;
+    } else {
+      if (!this.adhocController || this.adhocController.signal.aborted) {
+        this.adhocController = new AbortController();
+      }
+      signal = this.adhocController.signal;
+    }
+    const baseline = this.running && this.baselinePending;
     const token = Symbol("crash-watchdog-poll");
     this.inFlightToken = token;
 
     const run = (async (): Promise<CrashReport | null> => {
       try {
         const crash = await Promise.resolve().then(() => this.fetchCrash(signal));
+        if (signal.aborted) return null;
+        if (baseline) this.baselinePending = false;
         if (!crash) return null;
-        this.latest = crash;
         const key = CrashWatchdog.crashKey(crash);
+        if (baseline) {
+          // Pre-attach crash: remember it so it never alerts later.
+          this.remember(key);
+          return crash;
+        }
+        this.latest = crash;
         if (!this.seen.has(key)) {
-          this.seen.add(key);
-          this.seenOrder.push(key);
-          if (this.seenOrder.length > MAX_SEEN_KEYS) {
-            const oldest = this.seenOrder.shift();
-            if (oldest !== undefined) this.seen.delete(oldest);
-          }
+          this.remember(key);
           try {
             await this.onCrash(crash);
           } catch {
@@ -126,5 +156,15 @@ export class CrashWatchdog {
 
     this.inFlight = run;
     return run;
+  }
+
+  private remember(key: string): void {
+    if (this.seen.has(key)) return;
+    this.seen.add(key);
+    this.seenOrder.push(key);
+    if (this.seenOrder.length > MAX_SEEN_KEYS) {
+      const oldest = this.seenOrder.shift();
+      if (oldest !== undefined) this.seen.delete(oldest);
+    }
   }
 }

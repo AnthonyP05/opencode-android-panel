@@ -1,7 +1,15 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { open, stat } from "node:fs/promises";
 import { basename } from "node:path";
-import type { AvdRecord, BridgeCommand, BridgeCommandResult, DeviceRecord } from "../types.ts";
+import {
+  formatAvdId,
+  formatDeviceId,
+  parseDeviceId,
+  type AvdRecord,
+  type BridgeCommand,
+  type BridgeCommandResult,
+  type DeviceRecord,
+} from "../types.ts";
 import { AndroidPanelError, type AndroidErrorCode } from "../util/errors.ts";
 
 export const BRIDGE_TTL_MS = 20_000;
@@ -14,6 +22,8 @@ const DEFAULT_SWEEP_INTERVAL_MS = 1000;
 export interface BridgeRegisterInput {
   bridgeId: string;
   platform: string;
+  /** Current token of a live registration; required to take over a live bridgeId. */
+  bridgeToken?: string;
   sessionIDs?: string[];
   tools?: Record<string, unknown>;
   devices?: unknown[];
@@ -89,6 +99,42 @@ function normalizeRecords<T>(list: unknown[] | undefined): T[] {
 }
 
 /**
+ * Bridge devices always belong to the bridge that reported them: the server
+ * stamps `source: "desktop"` and `hostId = bridgeId` (and rebuilds the id) so a
+ * bridge can never impersonate another host's devices.
+ */
+function stampDevices(list: unknown[] | undefined, bridgeId: string): DeviceRecord[] {
+  return normalizeRecords<DeviceRecord>(list).map((device) => {
+    const raw = device as Partial<DeviceRecord>;
+    const parsed = typeof raw.id === "string" ? parseDeviceId(raw.id) : null;
+    const serial =
+      typeof raw.serial === "string" && raw.serial.length > 0
+        ? raw.serial
+        : typeof raw.key?.serial === "string" && raw.key.serial.length > 0
+          ? raw.key.serial
+          : parsed?.serial;
+    if (!serial) {
+      return { ...device, source: "desktop" } as DeviceRecord;
+    }
+    const key = { source: "desktop" as const, hostId: bridgeId, serial };
+    return { ...device, id: formatDeviceId(key), key, source: "desktop", serial } as DeviceRecord;
+  });
+}
+
+function stampAvds(list: unknown[] | undefined, bridgeId: string): AvdRecord[] {
+  return normalizeRecords<AvdRecord>(list).map((avd) => {
+    const raw = avd as Partial<AvdRecord>;
+    const name = typeof raw.name === "string" && raw.name.length > 0 ? raw.name : undefined;
+    return {
+      ...avd,
+      source: "desktop",
+      hostId: bridgeId,
+      ...(name ? { id: formatAvdId("desktop", bridgeId, name) } : {}),
+    } as AvdRecord;
+  });
+}
+
+/**
  * Registry for Desktop-local bridges used when OpenCode Desktop is connected to
  * a remote server. Bridges register with a random token, heartbeat to stay alive
  * (expiring after 20s without heartbeat), poll commands, submit results, and
@@ -131,6 +177,18 @@ export class BridgeRegistry {
     this.pruneExpired();
     const existing = this.bridges.get(input.bridgeId);
     if (existing) {
+      // A live bridgeId may only be taken over by its current holder; anyone
+      // else has to wait for the registration to expire.
+      const presented = typeof input.bridgeToken === "string" ? input.bridgeToken : "";
+      if (!presented || !safeEqualToken(existing.bridgeToken, presented)) {
+        const retryAfterMs = Math.max(0, existing.expiresAt - Date.now()) + 1;
+        throw new AndroidPanelError(
+          "BRIDGE_UNAUTHORIZED",
+          `Bridge ${input.bridgeId} is already registered; retry after it expires`,
+          { details: { bridgeId: input.bridgeId, retryAfterMs } },
+        );
+      }
+      this.bridges.delete(input.bridgeId);
       this.failBridge(existing, `Bridge ${input.bridgeId} re-registered`);
     }
     const now = Date.now();
@@ -141,8 +199,8 @@ export class BridgeRegistry {
       platform: input.platform ?? "unknown",
       sessionIDs: Array.isArray(input.sessionIDs) ? [...input.sessionIDs] : [],
       tools: input.tools,
-      devices: normalizeRecords<DeviceRecord>(input.devices),
-      avds: normalizeRecords<AvdRecord>(input.avds),
+      devices: stampDevices(input.devices, input.bridgeId),
+      avds: stampAvds(input.avds, input.bridgeId),
       registeredAt: now,
       lastHeartbeatAt: now,
       expiresAt: now + this.bridgeTtlMs,
@@ -163,10 +221,10 @@ export class BridgeRegistry {
       record.sessionIDs = Array.isArray(input.sessionIDs) ? [...input.sessionIDs] : [];
     }
     if (input.devices !== undefined) {
-      record.devices = normalizeRecords<DeviceRecord>(input.devices);
+      record.devices = stampDevices(input.devices, record.bridgeId);
     }
     if (input.avds !== undefined) {
-      record.avds = normalizeRecords<AvdRecord>(input.avds);
+      record.avds = stampAvds(input.avds, record.bridgeId);
     }
     return { ok: true, expiresInMs: this.bridgeTtlMs };
   }
@@ -280,6 +338,7 @@ export class BridgeRegistry {
         );
         finish(false, err);
       }, timeoutMs);
+      timer.unref?.();
 
       if (signal) signal.addEventListener("abort", onAbort, { once: true });
 
@@ -338,6 +397,7 @@ export class BridgeRegistry {
       timer = setTimeout(() => {
         waiter.finish(() => resolve({ command: null }));
       }, ms);
+      timer.unref?.();
 
       if (signal) {
         onAbort = () => {

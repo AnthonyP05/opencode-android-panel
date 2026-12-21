@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
 import type { BridgeRegistry } from "../bridge/bridge-registry";
 import type { ResolvedPluginOptions } from "../options";
-import { FrameHub } from "../stream/frame-hub";
+import { FrameHub, type ScreenStateProbe } from "../stream/frame-hub";
 import { LocalWsServer } from "../stream/local-ws";
 import {
   parseDeviceId,
   type AvdRecord,
   type CrashReport,
   type DeviceKey,
+  type DeviceMetadata,
   type DeviceRecord,
   type FilmstripEntry,
   type FormFactorPresetId,
@@ -26,6 +27,52 @@ import { CrashWatchdog } from "./crash-watchdog";
 import type { DeviceRegistry } from "./device-registry";
 import type { FilmstripStore } from "./filmstrip";
 import type { OperationQueue } from "./operation-queue";
+import { buildSdkEnv } from "./tool-discovery";
+
+/** Optional 4th `displayId` parameter of `captureScreenshotPng` (multi-display devices). */
+type CaptureScreenshotFn = (
+  adb: AdbClient,
+  serial: string,
+  signal?: AbortSignal,
+  displayId?: string,
+) => ReturnType<typeof captureScreenshotPng>;
+
+/** Screenshot of the active display, passing `-d <displayId>` when the display is known. */
+export function captureDisplayScreenshot(
+  adb: AdbClient,
+  device: DeviceRecord,
+  signal?: AbortSignal,
+): ReturnType<typeof captureScreenshotPng> {
+  const displayId = (device.metadata as (DeviceMetadata & { activeDisplayId?: string }) | undefined)
+    ?.activeDisplayId;
+  return (captureScreenshotPng as CaptureScreenshotFn)(adb, device.serial, signal, displayId);
+}
+
+/** Maps device metadata to the FrameHub screen-state probe. */
+export function screenStateFromMetadata(metadata: DeviceMetadata | undefined): ScreenStateProbe | null {
+  if (!metadata) return null;
+  const meta = metadata as DeviceMetadata & {
+    screenState?: "on" | "off" | "doze" | "dreaming";
+    screenLocked?: boolean;
+    lockSecure?: boolean;
+  };
+  const screenOn =
+    meta.screenState !== undefined ? meta.screenState === "on" || meta.screenState === "dreaming" : meta.screenOn;
+  return {
+    ...(screenOn !== undefined ? { screenOn } : {}),
+    ...(typeof meta.screenLocked === "boolean" ? { screenLocked: meta.screenLocked } : {}),
+    ...(typeof meta.lockSecure === "boolean" ? { lockSecure: meta.lockSecure } : {}),
+  };
+}
+
+/** Filmstrip entry as broadcast in events: metadata and id only, never image data. */
+export function filmstripEventEntry(entry: FilmstripEntry): Omit<FilmstripEntry, "dataBase64"> {
+  const { dataBase64: _data, ...rest } = entry;
+  return rest;
+}
+
+/** Hub frames younger than this are reused instead of taking a fresh screenshot. */
+const FRESH_FRAME_MS = 2000;
 
 export type PanelEventName = "changed" | "activity" | "touch" | "crash" | "filmstrip";
 export type PanelEventEmitter = (name: PanelEventName, data: Record<string, unknown>) => void;
@@ -65,6 +112,8 @@ export interface AttachmentManagerConfig {
   onChanged?: (sessionID: string) => void;
   localWs?: LocalWsServer | null;
   now?: () => number;
+  /** Per-session agent-access preference applied to new leases (default true). */
+  getAgentAccessPreference?: (sessionID: string) => boolean | undefined;
 }
 
 const DEFAULT_BOOT_TIMEOUT_MS = 180_000;
@@ -82,9 +131,13 @@ export class AttachmentManager {
 
   private readonly emitEvent?: PanelEventEmitter;
   private readonly onChanged?: (sessionID: string) => void;
+  private readonly getAgentAccessPreference?: (sessionID: string) => boolean | undefined;
   private readonly now: () => number;
   private readonly bySession = new Map<string, SessionLease>();
   private readonly byDevice = new Map<string, string>();
+  /** Serializes attach/detach per session and lease binding per device. */
+  private readonly sessionLocks = new Map<string, Promise<void>>();
+  private readonly deviceLocks = new Map<string, Promise<void>>();
   private localWs: LocalWsServer | null;
   private idleTimer: NodeJS.Timeout | null = null;
   private disposed = false;
@@ -99,6 +152,7 @@ export class AttachmentManager {
     this.operationQueue = config.operationQueue;
     this.emitEvent = config.emitEvent;
     this.onChanged = config.onChanged;
+    this.getAgentAccessPreference = config.getAgentAccessPreference;
     this.now = config.now ?? (() => Date.now());
     this.localWs = config.localWs ?? null;
 
@@ -147,6 +201,24 @@ export class AttachmentManager {
     if (lease) lease.lastActivityAt = this.now();
   }
 
+  /** Runs `fn` after every earlier holder of `key` in `locks` has finished. */
+  private async withLock<T>(locks: Map<string, Promise<void>>, key: string, fn: () => Promise<T>): Promise<T> {
+    const previous = locks.get(key);
+    let release!: () => void;
+    const mine = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous ? previous.then(() => mine) : mine;
+    locks.set(key, tail);
+    try {
+      if (previous) await previous;
+      return await fn();
+    } finally {
+      release();
+      if (locks.get(key) === tail) locks.delete(key);
+    }
+  }
+
   async attach(
     sessionID: string,
     target: AttachTarget,
@@ -154,6 +226,21 @@ export class AttachmentManager {
   ): Promise<SessionLease> {
     if (typeof sessionID !== "string" || sessionID.trim().length === 0) {
       throw new AndroidPanelError("INVALID_ARGUMENT", "sessionID is required");
+    }
+    if (signal?.aborted) {
+      throw new AndroidPanelError("OPERATION_CANCELLED", "Attach cancelled");
+    }
+    // One attach/detach at a time per session: no duplicate leases or orphan hubs.
+    return this.withLock(this.sessionLocks, sessionID, () => this.attachLocked(sessionID, target, signal));
+  }
+
+  private async attachLocked(
+    sessionID: string,
+    target: AttachTarget,
+    signal?: AbortSignal,
+  ): Promise<SessionLease> {
+    if (this.disposed) {
+      throw new AndroidPanelError("COMMAND_FAILED", "Android panel is shutting down");
     }
     if (signal?.aborted) {
       throw new AndroidPanelError("OPERATION_CANCELLED", "Attach cancelled");
@@ -312,6 +399,19 @@ export class AttachmentManager {
       );
     }
 
+    const resolved = device;
+    // One session at a time may bind a device: the ownership check and the lease
+    // registration below must not interleave with another session's attach.
+    return this.withLock(this.deviceLocks, resolved.id, () => this.bindLease(sessionID, resolved, signal));
+  }
+
+  private async bindLease(sessionID: string, device: DeviceRecord, signal?: AbortSignal): Promise<SessionLease> {
+    if (this.disposed) {
+      throw new AndroidPanelError("COMMAND_FAILED", "Android panel is shutting down");
+    }
+    if (signal?.aborted) {
+      throw new AndroidPanelError("OPERATION_CANCELLED", "Attach cancelled");
+    }
     const ownerSession = this.byDevice.get(device.id);
     if (ownerSession && ownerSession !== sessionID) {
       throw new AndroidPanelError(
@@ -333,7 +433,7 @@ export class AttachmentManager {
         this.notifyChanged(sessionID);
         return existing;
       }
-      await this.detach(sessionID);
+      await this.detachInternal(sessionID);
     }
 
     const now = this.now();
@@ -344,13 +444,20 @@ export class AttachmentManager {
       ? detectActiveFormFactor(display)
       : "native";
 
+    let agentAccess = true;
+    try {
+      const pref = this.getAgentAccessPreference?.(sessionID);
+      if (typeof pref === "boolean") agentAccess = pref;
+    } catch {
+      // Preference lookup failures fall back to the default.
+    }
     const lease: SessionLease = {
       leaseId: `lease_${randomUUID()}`,
       sessionID,
       deviceId: device.id,
       deviceKey: device.key,
       device,
-      agentAccess: true,
+      agentAccess,
       activeFormFactor,
       acquiredAt: now,
       lastActivityAt: now,
@@ -385,6 +492,19 @@ export class AttachmentManager {
             : { width: 1080, height: 2400, rotation: 0 };
         },
         options: this.options,
+        connection: device.connection,
+        env: buildSdkEnv(currentTools),
+        getDisplayId: () =>
+          (lease.device.metadata as (DeviceMetadata & { activeDisplayId?: string }) | undefined)?.activeDisplayId,
+        checkScreenState: async () => {
+          if (this.bySession.get(sessionID)?.leaseId !== lease.leaseId) return null;
+          const metadata = await this.registry.refreshDeviceMetadata(device.id, AbortSignal.timeout(10_000));
+          if (!metadata) return null;
+          if (this.bySession.get(sessionID)?.leaseId === lease.leaseId) {
+            lease.device = this.registry.applyMetadata(lease.device, metadata);
+          }
+          return screenStateFromMetadata(metadata);
+        },
       });
       lease.hub = hub;
 
@@ -399,6 +519,10 @@ export class AttachmentManager {
       lease.watchdog = watchdog;
     }
 
+    if (this.disposed) {
+      void lease.hub?.stop().catch(() => {});
+      throw new AndroidPanelError("COMMAND_FAILED", "Android panel is shutting down");
+    }
     this.bySession.set(sessionID, lease);
     this.byDevice.set(device.id, sessionID);
     try {
@@ -411,6 +535,11 @@ export class AttachmentManager {
   }
 
   async detach(sessionID: string): Promise<void> {
+    if (!this.bySession.has(sessionID) && !this.sessionLocks.has(sessionID)) return;
+    await this.withLock(this.sessionLocks, sessionID, () => this.detachInternal(sessionID));
+  }
+
+  private async detachInternal(sessionID: string): Promise<void> {
     const lease = this.bySession.get(sessionID);
     if (!lease) return;
     this.bySession.delete(sessionID);
@@ -851,18 +980,28 @@ export class AttachmentManager {
       let width = 0;
       let height = 0;
       let mime: "image/png" | "image/jpeg" = "image/png";
-      try {
-        const shot = await captureScreenshotPng(adb, lease.device.serial);
-        png = shot.png;
-        width = shot.width;
-        height = shot.height;
-      } catch {
-        const latest = lease.hub?.getLatestFrame();
-        if (latest) {
-          png = latest.bytes;
-          width = latest.width;
-          height = latest.height;
-          mime = latest.mime;
+      const hubFrame = lease.hub?.getLatestFrame() ?? null;
+      const hubState = lease.hub?.getState();
+      if (hubFrame && (hubState?.active || hubState?.starting) && Date.now() - hubFrame.capturedAt <= FRESH_FRAME_MS) {
+        // The live stream already has the crash screen; skip a multi-MB screencap.
+        png = hubFrame.bytes;
+        width = hubFrame.width;
+        height = hubFrame.height;
+        mime = hubFrame.mime;
+      } else {
+        try {
+          const shot = await captureDisplayScreenshot(adb, lease.device);
+          png = shot.png;
+          width = shot.width;
+          height = shot.height;
+        } catch {
+          const latest = lease.hub?.getLatestFrame();
+          if (latest) {
+            png = latest.bytes;
+            width = latest.width;
+            height = latest.height;
+            mime = latest.mime;
+          }
         }
       }
       if (png && width > 0 && height > 0) {
@@ -886,7 +1025,7 @@ export class AttachmentManager {
         this.emit("filmstrip", {
           sessionID: lease.sessionID,
           count: this.filmstrip.count(lease.sessionID),
-          latest: entry,
+          latest: filmstripEventEntry(entry),
         });
       }
     } catch {

@@ -186,7 +186,9 @@ export const AndroidPanelRpc = Rpc.define({
           sessionID: { type: "string" },
           action: { type: "string" },
           entryId: { type: "string" },
+          // Defaults to false for "list"; "get" always returns the entry's data.
           includeData: { type: "boolean" },
+          label: { type: "string" },
         },
         required: ["sessionID"],
         additionalProperties: true,
@@ -201,6 +203,10 @@ export const AndroidPanelRpc = Rpc.define({
           sessionID: { type: "string" },
           action: { type: "string" },
           name: { type: "string" },
+          // Disambiguate same-named AVDs on the server and on Desktop bridges.
+          avdId: { type: "string" },
+          hostId: { type: "string" },
+          source: { type: "string" },
           snapshot: { type: "string" },
           confirm: { type: "boolean" },
           headless: { type: "boolean" },
@@ -284,6 +290,8 @@ export const AndroidPanelRpc = Rpc.define({
         type: "object",
         properties: {
           bridgeId: { type: "string" },
+          // Token of the current registration; required to take over a live bridgeId.
+          bridgeToken: { type: "string" },
           platform: { type: "string" },
           sessionIDs: { type: "array", items: { type: "string" } },
           tools: ANY_OBJECT,

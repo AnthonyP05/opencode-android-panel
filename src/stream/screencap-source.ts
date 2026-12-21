@@ -1,10 +1,26 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import type { FrameBackend } from "../types.ts";
-import { buildRawRgbaToMjpegArgs, MjpegFrameExtractor, readJpegDimensions } from "./ffmpeg.ts";
-import { killProcessTree, waitForExit, type FrameSource } from "./screenrecord-source.ts";
+import {
+  buildPngToMjpegArgs,
+  buildRawRgbaToMjpegArgs,
+  MjpegFrameExtractor,
+  readJpegDimensions,
+  type RawScreencapPixelFormat,
+} from "./ffmpeg.ts";
+import {
+  killProcessTree,
+  waitForExit,
+  type FrameSource,
+  type FrameSourceErrorMeta,
+  type SourceFrame,
+} from "./screenrecord-source.ts";
 
 const MAX_CAPTURE_BYTES = 64 * 1024 * 1024;
 const DEFAULT_FRAME_TIMEOUT_MS = 10_000;
+const TRANSCODE_TIMEOUT_MS = 10_000;
+const MAX_RAW_DIMENSION = 20_000;
+/** Leading text (e.g. multi-display warnings) is only searched for in this many bytes. */
+const RAW_HEADER_SEARCH_BYTES = 1024;
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0 || signal?.aborted) return Promise.resolve();
@@ -24,11 +40,29 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+/** Normalizes a SurfaceFlinger physical display ID (decimal, may exceed 2^53). */
+export function normalizeDisplayId(id: unknown): string | undefined {
+  if (typeof id === "number" && Number.isSafeInteger(id) && id >= 0) return String(id);
+  if (typeof id !== "string") return undefined;
+  const trimmed = id.trim();
+  return /^\d{1,24}$/.test(trimmed) ? trimmed : undefined;
+}
+
+/** `adb exec-out screencap` arguments, adding `-d <displayId>` when the display is known. */
+export function buildScreencapArgs(serial: string, opts: { png?: boolean; displayId?: string } = {}): string[] {
+  const args = ["-s", serial, "exec-out", "screencap"];
+  if (opts.png) args.push("-p");
+  const displayId = normalizeDisplayId(opts.displayId);
+  if (displayId) args.push("-d", displayId);
+  return args;
+}
+
 function runExecOut(
   adbPath: string,
   args: string[],
   timeoutMs: number,
   signal?: AbortSignal,
+  env?: NodeJS.ProcessEnv,
 ): Promise<{ stdout: Buffer; stderr: string; code: number | null }> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -42,6 +76,7 @@ function runExecOut(
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
         detached: process.platform !== "win32",
+        ...(env ? { env } : {}),
       });
     } catch (err) {
       reject(err instanceof Error ? err : new Error(String(err)));
@@ -95,26 +130,80 @@ function runExecOut(
   });
 }
 
-/**
- * Parses the raw `screencap` output: 12-byte (width, height, format) or 16-byte
- * (width, height, format, colorspace) little-endian header followed by RGBA_8888 pixels.
- */
-export function parseRawScreencap(buf: Buffer): { width: number; height: number; rgba: Buffer } | null {
-  if (!buf || buf.length < 12) return null;
-  const width = buf.readUInt32LE(0);
-  const height = buf.readUInt32LE(4);
-  const format = buf.readUInt32LE(8);
-  if (width <= 0 || height <= 0 || width > 20000 || height > 20000) return null;
-  if (format !== 1) return null; // RGBA_8888
-  const pixelBytes = width * height * 4;
+/** Android `PixelFormat` values `screencap` emits that ffmpeg can ingest as rawvideo. */
+const RAW_FORMATS: Readonly<Record<number, { pixelFormat: RawScreencapPixelFormat; bytesPerPixel: number }>> =
+  Object.freeze({
+    1: { pixelFormat: "rgba", bytesPerPixel: 4 }, // RGBA_8888
+    2: { pixelFormat: "rgb0", bytesPerPixel: 4 }, // RGBX_8888
+    4: { pixelFormat: "rgb565le", bytesPerPixel: 2 }, // RGB_565
+    5: { pixelFormat: "bgra", bytesPerPixel: 4 }, // BGRA_8888
+  });
+
+export interface ParsedRawScreencap {
+  width: number;
+  height: number;
+  /** Android pixel format (1 RGBA_8888, 2 RGBX_8888, 4 RGB_565, 5 BGRA_8888). */
+  format: number;
+  /** ffmpeg rawvideo pixel format matching `format`. */
+  pixelFormat: RawScreencapPixelFormat;
+  bytesPerPixel: number;
+  /** Raw pixel bytes in the device's native layout (RGBA only for format 1). */
+  rgba: Buffer;
+}
+
+function parseRawScreencapAt(buf: Buffer, off: number, exactOnly: boolean): ParsedRawScreencap | null {
+  const available = buf.length - off;
+  if (available < 12) return null;
+  const width = buf.readUInt32LE(off);
+  const height = buf.readUInt32LE(off + 4);
+  const format = buf.readUInt32LE(off + 8);
+  if (width <= 0 || height <= 0 || width > MAX_RAW_DIMENSION || height > MAX_RAW_DIMENSION) return null;
+  const spec = RAW_FORMATS[format];
+  if (!spec) return null;
+  const pixelBytes = width * height * spec.bytesPerPixel;
   if (!Number.isSafeInteger(pixelBytes) || pixelBytes <= 0) return null;
-  if (buf.length < pixelBytes + 12) return null;
-  const diff = buf.length - pixelBytes;
+  if (available < pixelBytes + 12) return null;
+  const diff = available - pixelBytes;
   let headerSize: number;
   if (diff === 16) headerSize = 16;
   else if (diff === 12) headerSize = 12;
-  else headerSize = buf.length >= pixelBytes + 16 ? 16 : 12;
-  return { width, height, rgba: buf.subarray(headerSize, headerSize + pixelBytes) };
+  else if (exactOnly) return null;
+  else headerSize = available >= pixelBytes + 16 ? 16 : 12;
+  return {
+    width,
+    height,
+    format,
+    pixelFormat: spec.pixelFormat,
+    bytesPerPixel: spec.bytesPerPixel,
+    rgba: buf.subarray(off + headerSize, off + headerSize + pixelBytes),
+  };
+}
+
+/**
+ * Parses the raw `screencap` output: 12-byte (width, height, format) or 16-byte
+ * (width, height, format, colorspace) little-endian header followed by pixels.
+ *
+ * `adb exec-out` merges the device's stderr into stdout, so text such as the
+ * multi-display "[Warning] Multiple displays were found..." notice can precede
+ * the header: offset 0 is tried first, then every offset just after a `\n` in
+ * the first 1024 bytes. Exact-length matches win over padded ones.
+ */
+export function parseRawScreencap(buf: Buffer): ParsedRawScreencap | null {
+  if (!buf || buf.length < 12) return null;
+  const offsets = [0];
+  const limit = Math.min(buf.length, RAW_HEADER_SEARCH_BYTES);
+  for (let i = 0; i < limit; i++) {
+    if (buf[i] === 0x0a) offsets.push(i + 1);
+  }
+  for (const off of offsets) {
+    const parsed = parseRawScreencapAt(buf, off, true);
+    if (parsed) return parsed;
+  }
+  for (const off of offsets) {
+    const parsed = parseRawScreencapAt(buf, off, false);
+    if (parsed) return parsed;
+  }
+  return null;
 }
 
 export interface ScreencapFfmpegSourceOptions {
@@ -127,12 +216,15 @@ export interface ScreencapFfmpegSourceOptions {
   idleIntervalMs?: number;
   isActive?: () => boolean;
   frameTimeoutMs?: number;
+  /** Physical display ID passed to `screencap -d` on multi-display devices. */
+  displayId?: string;
+  env?: NodeJS.ProcessEnv;
 }
 
 /**
- * Polls raw `adb exec-out screencap`, pipes RGBA_8888 frames into a persistent
- * ffmpeg rawvideo->MJPEG encoder (restarting ffmpeg when dimensions change), and
- * adapts polling between active/idle intervals.
+ * Polls raw `adb exec-out screencap`, pipes frames into a persistent ffmpeg
+ * rawvideo->MJPEG encoder (restarting ffmpeg when dimensions or pixel format
+ * change), and adapts polling between active/idle intervals.
  */
 export class ScreencapFfmpegSource implements FrameSource {
   readonly backend: FrameBackend = "screencap-ffmpeg";
@@ -146,19 +238,19 @@ export class ScreencapFfmpegSource implements FrameSource {
   private readonly idleIntervalMs: number;
   private readonly isActiveFn: (() => boolean) | undefined;
   private readonly frameTimeoutMs: number;
+  private readonly displayId: string | undefined;
+  private readonly env: NodeJS.ProcessEnv | undefined;
 
   private running = false;
   private abortController: AbortController | null = null;
   private loopPromise: Promise<void> | null = null;
-  private emitFn: ((frame: { bytes: Buffer; mime: "image/jpeg" | "image/png"; width: number; height: number }) => void) | null =
-    null;
-  private onErrorFn:
-    | ((err: Error, meta?: { beforeFirstFrame?: boolean; secureBlocked?: boolean }) => void)
-    | null = null;
+  private emitFn: ((frame: SourceFrame) => void) | null = null;
+  private onErrorFn: ((err: Error, meta?: FrameSourceErrorMeta) => void) | null = null;
 
   private ffmpeg: ChildProcess | null = null;
   private ffmpegW = 0;
   private ffmpegH = 0;
+  private ffmpegPixelFormat: RawScreencapPixelFormat | "" = "";
   private extractor: MjpegFrameExtractor = new MjpegFrameExtractor();
   private emittedAny = false;
 
@@ -175,12 +267,11 @@ export class ScreencapFfmpegSource implements FrameSource {
     this.isActiveFn = opts.isActive;
     this.frameTimeoutMs =
       typeof opts.frameTimeoutMs === "number" && opts.frameTimeoutMs > 0 ? opts.frameTimeoutMs : DEFAULT_FRAME_TIMEOUT_MS;
+    this.displayId = normalizeDisplayId(opts.displayId);
+    this.env = opts.env;
   }
 
-  async start(
-    emit: (frame: { bytes: Buffer; mime: "image/jpeg" | "image/png"; width: number; height: number }) => void,
-    onError: (err: Error, meta?: { beforeFirstFrame?: boolean; secureBlocked?: boolean }) => void,
-  ): Promise<void> {
+  async start(emit: (frame: SourceFrame) => void, onError: (err: Error, meta?: FrameSourceErrorMeta) => void): Promise<void> {
     if (this.running) await this.stop();
     this.emitFn = emit;
     this.onErrorFn = onError;
@@ -214,24 +305,20 @@ export class ScreencapFfmpegSource implements FrameSource {
 
   private async runLoop(): Promise<void> {
     let consecutiveErrors = 0;
+    const args = buildScreencapArgs(this.serial, this.displayId ? { displayId: this.displayId } : {});
     while (this.running && this.abortController && !this.abortController.signal.aborted) {
       const signal = this.abortController.signal;
       const started = Date.now();
       let succeeded = false;
       try {
-        const result = await runExecOut(
-          this.adbPath,
-          ["-s", this.serial, "exec-out", "screencap"],
-          this.frameTimeoutMs,
-          signal,
-        );
+        const result = await runExecOut(this.adbPath, args, this.frameTimeoutMs, signal, this.env);
         if (!this.running || signal.aborted) break;
         if (result.code !== 0) {
           throw new Error(result.stderr.trim() || `adb screencap exited with code ${result.code}`);
         }
         const parsed = parseRawScreencap(result.stdout);
         if (!parsed) throw new Error("Invalid raw screencap output");
-        await this.ensureFfmpeg(parsed.width, parsed.height);
+        await this.ensureFfmpeg(parsed.width, parsed.height, parsed.pixelFormat);
         if (!this.running || signal.aborted) break;
         await this.writeFrame(parsed.rgba, signal);
         succeeded = true;
@@ -259,8 +346,14 @@ export class ScreencapFfmpegSource implements FrameSource {
     }
   }
 
-  private async ensureFfmpeg(inWidth: number, inHeight: number): Promise<void> {
-    if (this.ffmpeg && this.ffmpeg.exitCode === null && this.ffmpegW === inWidth && this.ffmpegH === inHeight) {
+  private async ensureFfmpeg(inWidth: number, inHeight: number, pixelFormat: RawScreencapPixelFormat): Promise<void> {
+    if (
+      this.ffmpeg &&
+      this.ffmpeg.exitCode === null &&
+      this.ffmpegW === inWidth &&
+      this.ffmpegH === inHeight &&
+      this.ffmpegPixelFormat === pixelFormat
+    ) {
       return;
     }
     await this.stopFfmpeg();
@@ -269,16 +362,19 @@ export class ScreencapFfmpegSource implements FrameSource {
       inHeight,
       outWidth: this.outWidth,
       quality: this.quality,
+      pixelFormat,
     });
     const ff = spawn(this.ffmpegPath, args, {
       shell: false,
       windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
       detached: process.platform !== "win32",
+      ...(this.env ? { env: this.env } : {}),
     });
     this.ffmpeg = ff;
     this.ffmpegW = inWidth;
     this.ffmpegH = inHeight;
+    this.ffmpegPixelFormat = pixelFormat;
     this.extractor = new MjpegFrameExtractor();
     const extractor = this.extractor;
 
@@ -314,6 +410,7 @@ export class ScreencapFfmpegSource implements FrameSource {
         this.ffmpeg = null;
         this.ffmpegW = 0;
         this.ffmpegH = 0;
+        this.ffmpegPixelFormat = "";
       }
     });
   }
@@ -357,6 +454,7 @@ export class ScreencapFfmpegSource implements FrameSource {
     this.ffmpeg = null;
     this.ffmpegW = 0;
     this.ffmpegH = 0;
+    this.ffmpegPixelFormat = "";
     if (!ff) return;
     try {
       ff.stdin?.end();
@@ -368,6 +466,137 @@ export class ScreencapFfmpegSource implements FrameSource {
   }
 }
 
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const PNG_MAX_CHUNK_LENGTH = 0x7fffffff;
+
+function isPngChunkTypeByte(byte: number | undefined): boolean {
+  return byte !== undefined && ((byte >= 0x41 && byte <= 0x5a) || (byte >= 0x61 && byte <= 0x7a));
+}
+
+/**
+ * Locates the PNG signature (skipping leading junk such as device warnings),
+ * validates IHDR, then walks every chunk up to and including a complete `IEND`
+ * chunk (type + CRC). Truncated captures return null; bytes after IEND are
+ * dropped so the result is exactly one image.
+ */
+export function parsePngScreencap(buf: Buffer): { bytes: Buffer; width: number; height: number } | null {
+  if (!buf || buf.length < 24) return null;
+  const offset = buf.indexOf(PNG_SIGNATURE);
+  if (offset === -1) return null;
+  const png = offset === 0 ? buf : buf.subarray(offset);
+  // signature (8) + IHDR chunk (length 4 + type 4 + data 13 + CRC 4)
+  if (png.length < 33) return null;
+  // IHDR chunk must be the first chunk: length(4) + "IHDR"(4) + width(4) + height(4)
+  if (png.readUInt32BE(8) !== 13) return null;
+  if (png[12] !== 0x49 || png[13] !== 0x48 || png[14] !== 0x44 || png[15] !== 0x52) return null;
+  const width = png.readUInt32BE(16);
+  const height = png.readUInt32BE(20);
+  if (width <= 0 || height <= 0 || width > MAX_RAW_DIMENSION || height > MAX_RAW_DIMENSION) return null;
+
+  let pos = 8;
+  for (;;) {
+    // Each chunk is length (4) + type (4) + data (len) + CRC (4).
+    if (pos + 12 > png.length) return null;
+    const len = png.readUInt32BE(pos);
+    if (len > PNG_MAX_CHUNK_LENGTH) return null;
+    for (let i = 4; i < 8; i++) {
+      if (!isPngChunkTypeByte(png[pos + i])) return null;
+    }
+    const next = pos + 12 + len;
+    if (next > png.length) return null;
+    if (png[pos + 4] === 0x49 && png[pos + 5] === 0x45 && png[pos + 6] === 0x4e && png[pos + 7] === 0x44) {
+      return { bytes: next === png.length ? png : png.subarray(0, next), width, height };
+    }
+    pos = next;
+  }
+}
+
+export interface PngTranscodeOptions {
+  ffmpegPath: string;
+  png: Buffer;
+  outWidth: number;
+  quality: number;
+  env?: NodeJS.ProcessEnv;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+/**
+ * One-shot PNG -> scaled JPEG transcode: spawns ffmpeg, writes the PNG to
+ * stdin, closes stdin and resolves with the first complete JPEG on stdout.
+ */
+export function transcodePngToJpeg(
+  opts: PngTranscodeOptions,
+): Promise<{ bytes: Buffer; width: number; height: number }> {
+  return new Promise((resolve, reject) => {
+    const signal = opts.signal;
+    if (signal?.aborted) {
+      reject(new Error("aborted"));
+      return;
+    }
+    const outWidth = Math.max(2, Math.round(opts.outWidth / 2) * 2);
+    const args = buildPngToMjpegArgs({ outWidth, quality: opts.quality });
+    let ff: ChildProcess;
+    try {
+      ff = spawn(opts.ffmpegPath, args, {
+        shell: false,
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "pipe"],
+        detached: process.platform !== "win32",
+        ...(opts.env ? { env: opts.env } : {}),
+      });
+    } catch (err) {
+      reject(err instanceof Error ? err : new Error(String(err)));
+      return;
+    }
+
+    const extractor = new MjpegFrameExtractor();
+    let stderr = "";
+    let settled = false;
+    const timeoutMs =
+      typeof opts.timeoutMs === "number" && opts.timeoutMs > 0 ? opts.timeoutMs : TRANSCODE_TIMEOUT_MS;
+
+    const finish = (err: Error | null, frame?: Buffer) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      killProcessTree(ff);
+      if (err || !frame) {
+        reject(err ?? new Error("ffmpeg produced no JPEG frame"));
+        return;
+      }
+      const dims = readJpegDimensions(frame) ?? { width: outWidth, height: outWidth };
+      resolve({ bytes: frame, width: dims.width, height: dims.height });
+    };
+    const onAbort = () => finish(new Error("aborted"));
+    const timer = setTimeout(() => finish(new Error("ffmpeg PNG transcode timed out")), timeoutMs);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    ff.stdout?.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      const frames = extractor.push(chunk);
+      const first = frames[0];
+      if (first) finish(null, first);
+    });
+    ff.stderr?.on("data", (chunk: Buffer) => {
+      stderr = (stderr + chunk.toString("utf8")).slice(-4096);
+    });
+    ff.stdin?.on("error", () => {});
+    ff.on("error", (err) => finish(new Error(`ffmpeg failed: ${err.message}`)));
+    ff.on("close", (code) => {
+      const tail = stderr.replace(/\s+/g, " ").trim().slice(0, 240);
+      finish(new Error(`ffmpeg PNG transcode exited with code ${code ?? "null"}${tail ? `: ${tail}` : ""}`));
+    });
+    try {
+      ff.stdin?.end(opts.png);
+    } catch (err) {
+      finish(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
+}
+
 export interface ScreencapPngSourceOptions {
   adbPath: string;
   serial: string;
@@ -375,36 +604,24 @@ export interface ScreencapPngSourceOptions {
   idleIntervalMs?: number;
   isActive?: () => boolean;
   frameTimeoutMs?: number;
-}
-
-const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-
-/**
- * Locates the PNG signature and reads IHDR width/height. Returns a view starting
- * at the signature so leading junk (e.g. Windows line-ending conversion) is skipped.
- */
-export function parsePngScreencap(buf: Buffer): { bytes: Buffer; width: number; height: number } | null {
-  if (!buf || buf.length < 24) return null;
-  const offset = buf.indexOf(PNG_SIGNATURE);
-  if (offset === -1) return null;
-  const png = offset === 0 ? buf : buf.subarray(offset);
-  if (png.length < 24) return null;
-  // IHDR chunk must be the first chunk: length(4) + "IHDR"(4) + width(4) + height(4)
-  if (png.readUInt32BE(8) !== 13) return null;
-  if (png[12] !== 0x49 || png[13] !== 0x48 || png[14] !== 0x44 || png[15] !== 0x52) return null;
-  const width = png.readUInt32BE(16);
-  const height = png.readUInt32BE(20);
-  if (width <= 0 || height <= 0 || width > 20000 || height > 20000) return null;
-  return { bytes: png, width, height };
+  /** Physical display ID passed to `screencap -d` on multi-display devices. */
+  displayId?: string;
+  env?: NodeJS.ProcessEnv;
+  /**
+   * When set, every PNG is transcoded to a scaled JPEG with ffmpeg before it is
+   * emitted (the source then reports the `screencap-ffmpeg` backend), so remote
+   * viewers never receive multi-megabyte PNGs.
+   */
+  transcode?: { ffmpegPath: string; outWidth: number; quality: number };
 }
 
 /**
- * Zero-extra-dependency fallback: polls `adb exec-out screencap -p` (PNG), adapts
- * polling between active/idle intervals, and backs off exponentially (250ms -> 5000ms)
- * on consecutive errors.
+ * Polls `adb exec-out screencap -p` (PNG), optionally transcoding each image to
+ * a scaled JPEG, adapts polling between active/idle intervals, and backs off
+ * exponentially (250ms -> 5000ms) on consecutive errors.
  */
 export class ScreencapPngSource implements FrameSource {
-  readonly backend: FrameBackend = "screencap-png";
+  readonly backend: FrameBackend;
 
   private readonly adbPath: string;
   private readonly serial: string;
@@ -412,16 +629,18 @@ export class ScreencapPngSource implements FrameSource {
   private readonly idleIntervalMs: number;
   private readonly isActiveFn: (() => boolean) | undefined;
   private readonly frameTimeoutMs: number;
+  private readonly displayId: string | undefined;
+  private readonly env: NodeJS.ProcessEnv | undefined;
+  private readonly transcode: { ffmpegPath: string; outWidth: number; quality: number } | undefined;
 
   private running = false;
   private abortController: AbortController | null = null;
   private loopPromise: Promise<void> | null = null;
-  private emitFn: ((frame: { bytes: Buffer; mime: "image/jpeg" | "image/png"; width: number; height: number }) => void) | null =
-    null;
-  private onErrorFn:
-    | ((err: Error, meta?: { beforeFirstFrame?: boolean; secureBlocked?: boolean }) => void)
-    | null = null;
+  private emitFn: ((frame: SourceFrame) => void) | null = null;
+  private onErrorFn: ((err: Error, meta?: FrameSourceErrorMeta) => void) | null = null;
   private emittedAny = false;
+  private lastPng: Buffer | null = null;
+  private lastJpeg: SourceFrame | null = null;
 
   constructor(opts: ScreencapPngSourceOptions) {
     this.adbPath = opts.adbPath;
@@ -433,17 +652,23 @@ export class ScreencapPngSource implements FrameSource {
     this.isActiveFn = opts.isActive;
     this.frameTimeoutMs =
       typeof opts.frameTimeoutMs === "number" && opts.frameTimeoutMs > 0 ? opts.frameTimeoutMs : DEFAULT_FRAME_TIMEOUT_MS;
+    this.displayId = normalizeDisplayId(opts.displayId);
+    this.env = opts.env;
+    this.transcode =
+      opts.transcode && typeof opts.transcode.ffmpegPath === "string" && opts.transcode.ffmpegPath.length > 0
+        ? opts.transcode
+        : undefined;
+    this.backend = this.transcode ? "screencap-ffmpeg" : "screencap-png";
   }
 
-  async start(
-    emit: (frame: { bytes: Buffer; mime: "image/jpeg" | "image/png"; width: number; height: number }) => void,
-    onError: (err: Error, meta?: { beforeFirstFrame?: boolean; secureBlocked?: boolean }) => void,
-  ): Promise<void> {
+  async start(emit: (frame: SourceFrame) => void, onError: (err: Error, meta?: FrameSourceErrorMeta) => void): Promise<void> {
     if (this.running) await this.stop();
     this.emitFn = emit;
     this.onErrorFn = onError;
     this.running = true;
     this.emittedAny = false;
+    this.lastPng = null;
+    this.lastJpeg = null;
     this.abortController = new AbortController();
     this.loopPromise = this.runLoop();
   }
@@ -467,30 +692,57 @@ export class ScreencapPngSource implements FrameSource {
     }
     this.emitFn = null;
     this.onErrorFn = null;
+    this.lastPng = null;
+    this.lastJpeg = null;
+  }
+
+  private async toFrame(
+    parsed: { bytes: Buffer; width: number; height: number },
+    signal: AbortSignal,
+  ): Promise<SourceFrame> {
+    const transcode = this.transcode;
+    if (!transcode) {
+      return { bytes: parsed.bytes, mime: "image/png", width: parsed.width, height: parsed.height };
+    }
+    // Identical PNG (static screen): reuse the previous JPEG instead of re-encoding.
+    if (this.lastPng && this.lastJpeg && this.lastPng.equals(parsed.bytes)) return this.lastJpeg;
+    const jpeg = await transcodePngToJpeg({
+      ffmpegPath: transcode.ffmpegPath,
+      png: parsed.bytes,
+      outWidth: Math.min(transcode.outWidth, Math.max(2, parsed.width)),
+      quality: transcode.quality,
+      ...(this.env ? { env: this.env } : {}),
+      signal,
+    });
+    const frame: SourceFrame = { bytes: jpeg.bytes, mime: "image/jpeg", width: jpeg.width, height: jpeg.height };
+    this.lastPng = parsed.bytes;
+    this.lastJpeg = frame;
+    return frame;
   }
 
   private async runLoop(): Promise<void> {
     let backoffMs = 250;
+    const args = buildScreencapArgs(this.serial, {
+      png: true,
+      ...(this.displayId ? { displayId: this.displayId } : {}),
+    });
     while (this.running && this.abortController && !this.abortController.signal.aborted) {
       const signal = this.abortController.signal;
       const started = Date.now();
       try {
-        const result = await runExecOut(
-          this.adbPath,
-          ["-s", this.serial, "exec-out", "screencap", "-p"],
-          this.frameTimeoutMs,
-          signal,
-        );
+        const result = await runExecOut(this.adbPath, args, this.frameTimeoutMs, signal, this.env);
         if (!this.running || signal.aborted) break;
         if (result.code !== 0) {
           throw new Error(result.stderr.trim() || `adb screencap exited with code ${result.code}`);
         }
         const parsed = parsePngScreencap(result.stdout);
         if (!parsed) throw new Error("Invalid PNG screencap output");
+        const frame = await this.toFrame(parsed, signal);
+        if (!this.running || signal.aborted) break;
         this.emittedAny = true;
         backoffMs = 250;
         try {
-          this.emitFn?.({ bytes: parsed.bytes, mime: "image/png", width: parsed.width, height: parsed.height });
+          this.emitFn?.(frame);
         } catch {
           // Ignore consumer errors.
         }
