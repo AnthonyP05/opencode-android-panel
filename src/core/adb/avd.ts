@@ -6,7 +6,7 @@ import { sleep } from "../../util/async";
 import { AndroidPanelError } from "../../util/errors";
 import { killProcessTree, spawnBatWrapper } from "../process-runner";
 import { buildSdkEnv } from "../tool-discovery";
-import type { AdbClient } from "./client";
+import { AdbClient } from "./client";
 import { getEmulatorAvdName, listAdbDevices } from "./discovery";
 
 const NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
@@ -98,6 +98,41 @@ function isPidAlive(pid: number): boolean {
   } catch (err) {
     return (err as NodeJS.ErrnoException | undefined)?.code === "EPERM";
   }
+}
+
+/** SIGTERM the emulator's process group (POSIX only; Windows has no catchable equivalent). */
+function sendTerminate(pid: number): void {
+  if (process.platform === "win32" || !Number.isInteger(pid) || pid <= 0) return;
+  try {
+    process.kill(-pid, "SIGTERM");
+  } catch {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      // Already gone.
+    }
+  }
+}
+
+async function waitForPidExit(pid: number, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (isPidAlive(pid)) {
+    if (Date.now() >= deadline) return false;
+    await sleep(100);
+  }
+  return true;
+}
+
+/**
+ * Terminate an emulator process we own: SIGTERM first so it can release its
+ * AVD lock files and flush disk images, then a forced kill of the whole tree.
+ */
+async function terminatePid(pid: number, graceMs = 3_000): Promise<void> {
+  if (!isPidAlive(pid)) return;
+  sendTerminate(pid);
+  if (process.platform !== "win32" && (await waitForPidExit(pid, graceMs))) return;
+  killProcessTree(pid);
+  await waitForPidExit(pid, 3_000);
 }
 
 interface TrackedEmulator {
@@ -224,9 +259,47 @@ interface LaunchResult {
   exitedEarly?: boolean;
 }
 
+async function waitForAttemptExit(attempt: SpawnedEmulatorProcess, timeoutMs: number): Promise<boolean> {
+  if (attempt.exited()) return true;
+  await Promise.race([attempt.exitPromise, sleep(timeoutMs)]);
+  return attempt.exited();
+}
+
 export class AvdManager {
   private readonly launched = new Map<string, TrackedEmulator>();
-  private readonly timers = new Set<ReturnType<typeof setTimeout>>();
+
+  /**
+   * Stop an emulator attempt this manager spawned (boot cancelled or timed
+   * out), escalating gently: console `emu kill`, then SIGTERM, then a forced
+   * kill of the process tree. `attempt.exited()` is authoritative. Waits are
+   * not tied to the caller's abort signal so cleanup always completes.
+   */
+  private async terminateAttempt(
+    adb: AdbClient,
+    serial: string,
+    attempt: SpawnedEmulatorProcess,
+  ): Promise<void> {
+    try {
+      if (attempt.exited()) {
+        killProcessTree(attempt.pid);
+        return;
+      }
+      let consoleKill = false;
+      try {
+        const result = await adb.exec(["emu", "kill"], { serial, timeoutMs: 3_000 });
+        consoleKill = result.ok && !/\bKO\b/.test(`${result.stdout}\n${result.stderr}`);
+      } catch {
+        // Best effort: the emulator console may not be up yet.
+      }
+      if (consoleKill && (await waitForAttemptExit(attempt, 5_000))) return;
+      sendTerminate(attempt.pid);
+      if (process.platform !== "win32" && (await waitForAttemptExit(attempt, 3_000))) return;
+      killProcessTree(attempt.pid);
+      await waitForAttemptExit(attempt, 2_000);
+    } finally {
+      this.launched.delete(serial);
+    }
+  }
 
   private checkNotAlreadyRunning(avdName: string): void {
     for (const [serial, entry] of this.launched) {
@@ -269,8 +342,10 @@ export class AvdManager {
       excludePorts,
     } = params;
 
-    const port = await allocateEvenEmulatorPort(excludePorts);
-    const serial = `emulator-${port}`;
+    // Ports already in use plus every port a previous GPU attempt used: a
+    // crashed attempt can leave its console/adb sockets bound for a while, so
+    // each retry reserves a fresh pair.
+    const unavailablePorts = new Set<number>(excludePorts ?? []);
     const configuredTimeout = options.emulator.bootTimeoutMs;
     const bootTimeoutMs =
       typeof configuredTimeout === "number" &&
@@ -284,6 +359,9 @@ export class AvdManager {
       if (signal?.aborted) {
         throw new AndroidPanelError("BOOT_CANCELLED", "Emulator boot cancelled");
       }
+      const port = await allocateEvenEmulatorPort(unavailablePorts);
+      unavailablePorts.add(port);
+      const serial = `emulator-${port}`;
       const args = ["-avd", avdName, "-port", String(port), "-gpu", gpuMode];
       if (headless) args.push("-no-window");
       if (!options.emulator.audio) args.push("-no-audio");
@@ -400,11 +478,11 @@ export class AvdManager {
       }
 
       if (outcome === "abort") {
-        this.killOurProcess(pid, serial);
+        await this.terminateAttempt(adb, serial, attempt);
         throw new AndroidPanelError("BOOT_CANCELLED", "Emulator boot cancelled");
       }
       if (outcome === "timeout") {
-        this.killOurProcess(pid, serial);
+        await this.terminateAttempt(adb, serial, attempt);
         throw new AndroidPanelError(
           "BOOT_TIMEOUT",
           `Emulator ${serial} did not finish booting within ${bootTimeoutMs}ms`,
@@ -504,22 +582,15 @@ export class AvdManager {
     }
 
     // If the console command itself failed and we own the process, don't wait
-    // the full grace period before falling back to killing our process tree.
+    // the full grace period before terminating it ourselves (SIGTERM, then a
+    // forced kill of the tree).
     if (
       !emuKillOk &&
       tracked &&
       tracked.launchedByUs &&
       isPidAlive(tracked.pid)
     ) {
-      killProcessTree(tracked.pid);
-      const killDeadline = Date.now() + 3_000;
-      while (Date.now() < killDeadline && isPidAlive(tracked.pid)) {
-        try {
-          await sleep(100, signal);
-        } catch {
-          throw new AndroidPanelError("OPERATION_CANCELLED", "Stop emulator cancelled");
-        }
-      }
+      await terminatePid(tracked.pid);
       this.launched.delete(serial);
       return;
     }
@@ -557,16 +628,8 @@ export class AvdManager {
 
     let killedOurs = false;
     if (!gone && tracked && tracked.launchedByUs && isPidAlive(tracked.pid)) {
-      killProcessTree(tracked.pid);
+      await terminatePid(tracked.pid);
       killedOurs = true;
-      const killDeadline = Date.now() + 3_000;
-      while (Date.now() < killDeadline && isPidAlive(tracked.pid)) {
-        try {
-          await sleep(100, signal);
-        } catch {
-          break;
-        }
-      }
     }
     if (tracked) this.launched.delete(serial);
     if (!gone && !killedOurs) {
@@ -650,6 +713,11 @@ export class AvdManager {
     confirm: boolean;
     env?: NodeJS.ProcessEnv;
     signal?: AbortSignal;
+    /**
+     * Used to detect a running emulator of this AVD that was started outside
+     * this manager. Defaults to a client for `tools.adb`.
+     */
+    adb?: AdbClient;
   }): Promise<void> {
     if (opts.confirm !== true) {
       throw new AndroidPanelError("CONFIRMATION_REQUIRED", "Deleting an AVD requires confirmation");
@@ -665,6 +733,40 @@ export class AvdManager {
     }
 
     const env = buildSdkEnv(opts.tools, opts.env ?? process.env);
+
+    // Deleting the files of a running emulator corrupts it, and the `launched`
+    // map only knows about emulators this process started.
+    const adbPath = opts.tools.adb.path;
+    const adb =
+      opts.adb ??
+      (adbPath && opts.tools.adb.source !== "missing" ? new AdbClient(adbPath, env) : undefined);
+    if (adb) {
+      try {
+        const rows = await listAdbDevices(adb, opts.signal);
+        for (const row of rows) {
+          if (!row.isEmulator && row.connection !== "emulator") continue;
+          let runningName: string | undefined;
+          try {
+            runningName = await getEmulatorAvdName(adb, row.serial, opts.signal);
+          } catch {
+            runningName = undefined;
+          }
+          if (runningName === avdName) {
+            throw new AndroidPanelError(
+              "AVD_ALREADY_RUNNING",
+              `AVD "${avdName}" is running (${row.serial}); stop it before deleting`,
+            );
+          }
+        }
+      } catch (err) {
+        if (err instanceof AndroidPanelError && err.code === "AVD_ALREADY_RUNNING") throw err;
+        if (opts.signal?.aborted) {
+          throw new AndroidPanelError("OPERATION_CANCELLED", "Delete AVD cancelled");
+        }
+        // adb unavailable: fall through to avdmanager, as before.
+      }
+    }
+
     let result;
     try {
       result = await spawnBatWrapper(avdmanagerPath, ["delete", "avd", "-n", avdName], {
@@ -738,20 +840,29 @@ export class AvdManager {
       );
     }
     const names: string[] = [];
+    const add = (candidate: string | undefined) => {
+      if (!candidate || !NAME_RE.test(candidate) || candidate === "." || candidate === "..") return;
+      if (!names.includes(candidate)) names.push(candidate);
+    };
     for (const rawLine of result.stdout.split(/\r?\n/)) {
       const line = rawLine.trim();
       if (!line) continue;
       if (/^OK$/i.test(line) || /^KO\b/i.test(line)) continue;
       if (/^List of snapshots/i.test(line)) continue;
-      const candidate = line.replace(/^\*\s*/, "").trim();
-      if (
-        NAME_RE.test(candidate) &&
-        candidate !== "." &&
-        candidate !== ".." &&
-        !names.includes(candidate)
-      ) {
-        names.push(candidate);
+      // Table header of the emulator console: "ID  TAG  VM SIZE  DATE  VM CLOCK".
+      if (/^ID\s+TAG\b/i.test(line)) continue;
+      if (line.startsWith("*")) {
+        // "* name" list form.
+        add(line.replace(/^\*\s*/, "").split(/\s+/)[0]);
+        continue;
       }
+      const tokens = line.split(/\s+/);
+      if (tokens.length >= 2 && /^(?:--|\d+)$/.test(tokens[0] as string)) {
+        // Table row: "--  default_boot  269M  2024-01-01 12:00:00  00:01:23.456".
+        add(tokens[1]);
+        continue;
+      }
+      if (tokens.length === 1) add(tokens[0]);
     }
     return names;
   }
@@ -846,8 +957,8 @@ export class AvdManager {
     );
   }
 
+  /** Kept for API compatibility; the manager holds no timers or handles. */
   dispose(): void {
-    for (const timer of this.timers) clearTimeout(timer);
-    this.timers.clear();
+    // Nothing to release.
   }
 }

@@ -7,8 +7,11 @@ export type DeviceState =
   | "authorizing"
   | "connecting"
   | "recovery"
+  | "rescue"
   | "sideload"
   | "bootloader"
+  | "host"
+  | "detached"
   | "no-permissions"
   | "unknown";
 
@@ -87,6 +90,20 @@ export interface DeviceMetadata {
   bootCompleted?: boolean;
   emulatorAvd?: string;
   darkMode?: boolean;
+  /** Hardware serial (`ro.serialno` / `ro.boot.serialno`), stable across USB, TCP and mDNS transports. */
+  hardwareSerial?: string;
+  /** Power/display state from `dumpsys power`. */
+  screenState?: "on" | "off" | "doze" | "dreaming";
+  /** Keyguard is showing and not occluded by a show-when-locked activity. */
+  screenLocked?: boolean;
+  /** Keyguard is secured with a PIN, pattern or password. */
+  lockSecure?: boolean;
+  /**
+   * SurfaceFlinger physical display ID of the default logical display (from
+   * `dumpsys display`), usable with `screencap -d`. Kept as a string because it
+   * can exceed `Number.MAX_SAFE_INTEGER`.
+   */
+  activeDisplayId?: string;
 }
 
 export interface DeviceRecord {

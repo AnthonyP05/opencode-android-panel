@@ -280,7 +280,9 @@ export function computeDeviceDisplay(
 
   const physicalDensity = density?.physicalDensity;
   const densityValue = density?.overrideDensity ?? density?.physicalDensity ?? 420;
-  const orientation: "portrait" | "landscape" = swapped ? "landscape" : "portrait";
+  // Derived from the logical size rather than the rotation, so natural-landscape
+  // devices (tablets, TVs, Chromebooks) report "landscape" at rotation 0.
+  const orientation: "portrait" | "landscape" = width > height ? "landscape" : "portrait";
 
   return {
     physicalWidth,
@@ -296,22 +298,226 @@ export function computeDeviceDisplay(
   };
 }
 
-function parseScreenOn(powerStdout: string): boolean | undefined {
-  const wake = /mWakefulness\s*=\s*(\w+)/i.exec(powerStdout);
-  if (wake && wake[1]) {
-    const state = wake[1].toLowerCase();
-    if (state === "awake") return true;
-    if (state === "asleep" || state === "dozing") return false;
+export type ScreenState = NonNullable<DeviceMetadata["screenState"]>;
+
+function mapDisplayPowerState(state: string | undefined): ScreenState | undefined {
+  switch (state) {
+    case "ON":
+    case "VR":
+    case "ON_SUSPEND":
+      return "on";
+    case "OFF":
+      return "off";
+    case "DOZE":
+    case "DOZE_SUSPEND":
+      return "doze";
+    default:
+      return undefined;
   }
+}
+
+/**
+ * Parse the screen state from `dumpsys power`: `mWakefulness=Awake|Asleep|Dozing|Dreaming`,
+ * refined by `Display Power: state=ON|OFF|DOZE|DOZE_SUSPEND|VR|ON_SUSPEND`, with the
+ * legacy `mScreenOn=` as a last resort.
+ */
+export function parseScreenState(powerStdout: string): ScreenState | undefined {
+  if (!powerStdout) return undefined;
   const display = /Display Power:\s*state\s*=\s*(\w+)/i.exec(powerStdout);
-  if (display && display[1]) {
-    const state = display[1].toUpperCase();
-    if (state === "ON") return true;
-    if (state === "OFF") return false;
+  const displayState = display?.[1]?.toUpperCase();
+  const fromDisplay = mapDisplayPowerState(displayState);
+
+  const wake = /\bmWakefulness\s*=\s*(\w+)/i.exec(powerStdout);
+  switch (wake?.[1]?.toLowerCase()) {
+    case "asleep":
+      return "off";
+    case "dozing":
+      return "doze";
+    case "dreaming":
+      // A dream (screensaver) runs with the display on; an ambient-display
+      // "doze dream" runs with the display in a low-power doze state.
+      return fromDisplay === "doze" ? "doze" : "dreaming";
+    case "awake":
+      // Awake with the panel off happens e.g. under the proximity sensor in a call.
+      return fromDisplay === "off" ? "off" : "on";
+    default:
+      break;
   }
-  const screen = /mScreenOn\s*=\s*(true|false)/i.exec(powerStdout);
-  if (screen && screen[1]) return screen[1].toLowerCase() === "true";
+  if (fromDisplay) return fromDisplay;
+
+  const screen = /\bmScreenOn\s*=\s*(true|false)/i.exec(powerStdout);
+  if (screen?.[1]) return screen[1].toLowerCase() === "true" ? "on" : "off";
   return undefined;
+}
+
+function parseBoolToken(value: string | undefined): boolean | undefined {
+  if (value === undefined) return undefined;
+  const lower = value.toLowerCase();
+  if (lower === "true") return true;
+  if (lower === "false") return false;
+  return undefined;
+}
+
+/**
+ * Return the indented block that follows a section header line (e.g.
+ * `KeyguardServiceDelegate`) in a dumpsys dump, or `undefined` when absent.
+ */
+function extractIndentedSection(stdout: string, header: RegExp): string | undefined {
+  const lines = stdout.split(/\r?\n/);
+  const start = lines.findIndex((line) => header.test(line));
+  if (start < 0) return undefined;
+  const headerIndent = /^\s*/.exec(lines[start] as string)?.[0].length ?? 0;
+  const body: string[] = [];
+  for (let i = start + 1; i < lines.length; i += 1) {
+    const line = lines[i] as string;
+    if (line.trim().length === 0) continue;
+    const indent = /^\s*/.exec(line)?.[0].length ?? 0;
+    if (indent <= headerIndent) break;
+    body.push(line);
+  }
+  return body.join("\n");
+}
+
+export interface KeyguardInfo {
+  /** Keyguard (lock screen) is showing. */
+  showing?: boolean;
+  /** A show-when-locked activity (camera, call screen) covers the keyguard. */
+  occluded?: boolean;
+  /** The lock screen is protected by a PIN, pattern or password. */
+  secure?: boolean;
+  /** Keyguard is showing and not occluded, i.e. the user sees the lock screen. */
+  locked?: boolean;
+}
+
+/**
+ * Parse keyguard state from `dumpsys activity activities` (`mKeyguardShowing=`
+ * / per-display `KeyguardShowing=` and `Occluded=` in the KeyguardController
+ * section) and `dumpsys window policy` (`showing=`, `occluded=`, `secure=` in
+ * the `KeyguardServiceDelegate` section).
+ */
+export function parseKeyguard(activitiesStdout: string, policyStdout?: string): KeyguardInfo {
+  const activities = activitiesStdout ?? "";
+  const delegate = policyStdout
+    ? extractIndentedSection(policyStdout, /^\s*KeyguardServiceDelegate\b/)
+    : undefined;
+  const fromDelegate = (key: string): boolean | undefined => {
+    if (!delegate) return undefined;
+    const m = new RegExp(`^\\s*${key}\\s*=\\s*(true|false)\\b`, "im").exec(delegate);
+    return parseBoolToken(m?.[1]);
+  };
+
+  const activityShowing = parseBoolToken(
+    /(?:^|[\s,{])m?KeyguardShowing\s*[=:]\s*(true|false)\b/m.exec(activities)?.[1],
+  );
+  const activityOccluded = parseBoolToken(
+    /(?:^|[\s,{])m?Occluded\s*[=:]\s*(true|false)\b/m.exec(activities)?.[1],
+  );
+
+  const showing = activityShowing ?? fromDelegate("showing");
+  const occluded = fromDelegate("occluded") ?? activityOccluded;
+  const secure = fromDelegate("secure");
+
+  const info: KeyguardInfo = {};
+  if (showing !== undefined) info.showing = showing;
+  if (occluded !== undefined) info.occluded = occluded;
+  if (secure !== undefined) info.secure = secure;
+  if (showing !== undefined) info.locked = showing && occluded !== true;
+  return info;
+}
+
+const LOCAL_DISPLAY_ID_RE = /\buniqueId\s*=?\s*"local:(\d{1,20})"/;
+
+/**
+ * Parse the SurfaceFlinger physical display ID backing the default logical
+ * display from `dumpsys display` (`uniqueId "local:<id>"` in the `DisplayInfo`
+ * for `displayId 0`). This is the value `screencap -d` expects; on devices with
+ * several panels (foldables, desktop mode) omitting it captures an arbitrary
+ * display. Returned as a string because it can exceed 2^53.
+ */
+export function parseActiveDisplayId(displayStdout: string): string | undefined {
+  if (!displayStdout) return undefined;
+  const lines = displayStdout.split(/\r?\n/);
+  let defaultOn: string | undefined;
+  let defaultAny: string | undefined;
+  for (const line of lines) {
+    if (!line.includes("DisplayInfo{") || !/\bdisplayId 0\b/.test(line)) continue;
+    const id = LOCAL_DISPLAY_ID_RE.exec(line)?.[1];
+    if (!id) continue;
+    if (/\bstate ON\b/.test(line)) defaultOn ??= id;
+    else defaultAny ??= id;
+  }
+  if (defaultOn) return defaultOn;
+  if (defaultAny) return defaultAny;
+
+  const onDevices = new Set<string>();
+  for (const line of lines) {
+    if (!line.includes("DisplayDeviceInfo{")) continue;
+    const id = LOCAL_DISPLAY_ID_RE.exec(line)?.[1];
+    if (id && /\bstate ON\b/.test(line)) onDevices.add(id);
+  }
+  return onDevices.size === 1 ? [...onDevices][0] : undefined;
+}
+
+/**
+ * Parse the current rotation from `dumpsys window` output (`mRotation=N`).
+ * Only the numeric form is accepted; enum forms such as `mUserRotation=ROTATION_0`
+ * are user preferences, not the current rotation.
+ */
+export function parseWindowRotation(stdout: string): Rotation | undefined {
+  if (!stdout) return undefined;
+  const m = /(?:^|[\s,{])mRotation\s*=\s*([0-3])\b/m.exec(stdout);
+  return m?.[1] ? toRotation(m[1]) : undefined;
+}
+
+/**
+ * Parse `wm user-rotation` (no arguments): `free`, or `lock N` when rotation is
+ * locked to N. A bare `Rotation: N` line is reported as a rotation with an
+ * unknown lock mode.
+ */
+export function parseUserRotation(stdout: string): { locked?: boolean; rotation?: Rotation } | undefined {
+  if (!stdout) return undefined;
+  if (/^\s*free\s*$/im.test(stdout)) return { locked: false };
+  const lock = /^\s*lock\s+([0-3])\s*$/im.exec(stdout);
+  if (lock?.[1]) {
+    const rotation = toRotation(lock[1]);
+    return rotation !== undefined ? { locked: true, rotation } : { locked: true };
+  }
+  const labeled = /^\s*(?:user\s*)?rotation\s*[:=]\s*([0-3])\s*$/im.exec(stdout);
+  if (labeled?.[1]) {
+    const rotation = toRotation(labeled[1]);
+    if (rotation !== undefined) return { rotation };
+  }
+  return undefined;
+}
+
+/**
+ * Current rotation of the default display from `dumpsys display`
+ * (`mOverrideDisplayInfo=DisplayInfo{… displayId 0 … rotation N …}`). The
+ * `mBaseDisplayInfo` line is skipped: it describes the panel in its natural
+ * orientation and always reports rotation 0.
+ */
+export function parseDisplayRotation(displayStdout: string): Rotation | undefined {
+  if (!displayStdout) return undefined;
+  const lines = displayStdout.split(/\r?\n/);
+  const rotationOf = (line: string): Rotation | undefined => {
+    if (!line.includes("DisplayInfo{") || !/\bdisplayId 0\b/.test(line)) return undefined;
+    const m = /,\s*rotation\s+([0-3])\b/.exec(line);
+    return m?.[1] ? toRotation(m[1]) : undefined;
+  };
+  for (const line of lines) {
+    if (!line.includes("mOverrideDisplayInfo=")) continue;
+    const rotation = rotationOf(line);
+    if (rotation !== undefined) return rotation;
+  }
+  for (const line of lines) {
+    if (line.includes("mBaseDisplayInfo=")) continue;
+    const rotation = rotationOf(line);
+    if (rotation !== undefined) return rotation;
+  }
+  const legacy =
+    /\bmCurrentOrientation\s*[=:]\s*([0-3])\b/.exec(displayStdout) ??
+    /\bSurfaceOrientation:\s*([0-3])\b/.exec(displayStdout);
+  return legacy?.[1] ? toRotation(legacy[1]) : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -324,57 +530,81 @@ export async function fetchDeviceMetadata(
   opts: { signal?: AbortSignal; isEmulator?: boolean } = {},
 ): Promise<DeviceMetadata> {
   const shellOpts = { timeoutMs: 10_000, signal: opts.signal };
+  const largeDump = { ...shellOpts, maxOutputBytes: 4 * 1024 * 1024 };
 
-  const [propsRes, sizeRes, densityRes, rotationRes, batteryRes, activityRes, windowRes, nightRes, powerRes] =
-    await Promise.all([
-      adb.shell(serial, ["getprop"], shellOpts),
-      adb.shell(serial, ["wm", "size"], shellOpts),
-      adb.shell(serial, ["wm", "density"], shellOpts),
-      adb.shell(serial, ["wm", "rotation"], shellOpts),
-      adb.shell(serial, ["dumpsys", "battery"], shellOpts),
-      adb.shell(serial, ["dumpsys", "activity", "activities"], {
-        ...shellOpts,
-        maxOutputBytes: 4 * 1024 * 1024,
-      }),
-      adb.shell(serial, ["dumpsys", "window", "windows"], {
-        ...shellOpts,
-        maxOutputBytes: 4 * 1024 * 1024,
-      }),
-      adb.shell(serial, ["cmd", "uimode", "night"], shellOpts),
-      adb.shell(serial, ["dumpsys", "power"], { ...shellOpts, maxOutputBytes: 2 * 1024 * 1024 }),
-    ]);
+  // Note: there is no `wm rotation` command on stock Android; its usage/error
+  // text used to be parsed for stray digits. The current rotation comes from
+  // the window manager / display manager dumps instead.
+  const [
+    propsRes,
+    sizeRes,
+    densityRes,
+    userRotationRes,
+    batteryRes,
+    activityRes,
+    windowRes,
+    nightRes,
+    powerRes,
+    policyRes,
+    displayRes,
+  ] = await Promise.all([
+    adb.shell(serial, ["getprop"], shellOpts),
+    adb.shell(serial, ["wm", "size"], shellOpts),
+    adb.shell(serial, ["wm", "density"], shellOpts),
+    adb.shell(serial, ["wm", "user-rotation"], shellOpts),
+    adb.shell(serial, ["dumpsys", "battery"], shellOpts),
+    adb.shell(serial, ["dumpsys", "activity", "activities"], largeDump),
+    adb.shell(serial, ["dumpsys", "window", "windows"], largeDump),
+    adb.shell(serial, ["cmd", "uimode", "night"], shellOpts),
+    adb.shell(serial, ["dumpsys", "power"], { ...shellOpts, maxOutputBytes: 2 * 1024 * 1024 }),
+    adb.shell(serial, ["dumpsys", "window", "policy"], { ...shellOpts, maxOutputBytes: 2 * 1024 * 1024 }),
+    adb.shell(serial, ["dumpsys", "display"], largeDump),
+  ]);
 
   // getprop is essential: surface mapped adb errors (unauthorized/offline/not found).
   const propsStdout = adb.assertSuccess(propsRes, "Read device properties");
   const props = parseGetpropOutput(propsStdout);
+  // Empty or whitespace-only properties are as good as missing.
+  const prop = (key: string): string | undefined => {
+    const value = props[key]?.trim();
+    return value ? value : undefined;
+  };
 
   const model =
-    props["ro.product.model"] ??
-    props["ro.product.vendor.model"] ??
-    props["ro.product.system.model"] ??
+    prop("ro.product.model") ||
+    prop("ro.product.vendor.model") ||
+    prop("ro.product.system.model") ||
     "Unknown Android Device";
-  const manufacturer = props["ro.product.manufacturer"] ?? "unknown";
-  const androidRelease = props["ro.build.version.release"] ?? "unknown";
-  const sdkRaw = Number.parseInt(props["ro.build.version.sdk"] ?? "", 10);
+  const manufacturer =
+    prop("ro.product.manufacturer") || prop("ro.product.vendor.manufacturer") || "unknown";
+  const androidRelease = prop("ro.build.version.release") || "unknown";
+  const sdkRaw = Number.parseInt(prop("ro.build.version.sdk") ?? "", 10);
   const sdkInt = Number.isFinite(sdkRaw) ? sdkRaw : 0;
   const abi =
-    props["ro.product.cpu.abi"] ??
-    props["ro.product.cpu.abilist"]?.split(",")[0]?.trim() ??
+    prop("ro.product.cpu.abi") ||
+    prop("ro.product.cpu.abilist")?.split(",")[0]?.trim() ||
     "unknown";
+  const rawHardwareSerial = prop("ro.serialno") || prop("ro.boot.serialno");
+  const hardwareSerial =
+    rawHardwareSerial && rawHardwareSerial.toLowerCase() !== "unknown" ? rawHardwareSerial : undefined;
 
+  const windowStdout = windowRes.ok ? windowRes.stdout : "";
+  const displayStdout = displayRes.ok ? displayRes.stdout : "";
   const size = sizeRes.ok ? parseWmSize(sizeRes.stdout) : null;
   const density = densityRes.ok ? parseWmDensity(densityRes.stdout) : null;
-  const rotation = parseRotation(
-    rotationRes.ok ? rotationRes.stdout : "",
-    windowRes.ok ? windowRes.stdout : undefined,
-  );
+  // Actual rotation first (window manager, then display manager); the user
+  // rotation lock is only a preference an app's requested orientation can override.
+  const rotation: Rotation =
+    parseWindowRotation(windowStdout) ??
+    parseDisplayRotation(displayStdout) ??
+    (userRotationRes.ok ? parseUserRotation(userRotationRes.stdout)?.rotation : undefined) ??
+    0;
   const display = computeDeviceDisplay(size, density, rotation);
+  const activeDisplayId = parseActiveDisplayId(displayStdout);
 
   const battery = batteryRes.ok ? parseBattery(batteryRes.stdout) : undefined;
-  const foreground = parseForeground(
-    activityRes.ok ? activityRes.stdout : "",
-    windowRes.ok ? windowRes.stdout : undefined,
-  );
+  const activitiesStdout = activityRes.ok ? activityRes.stdout : "";
+  const foreground = parseForeground(activitiesStdout, windowRes.ok ? windowStdout : undefined);
 
   let darkMode = nightRes.ok ? parseDarkMode(nightRes.stdout) : undefined;
   if (darkMode === undefined) {
@@ -382,12 +612,20 @@ export async function fetchDeviceMetadata(
     if (nightSetting.ok) darkMode = parseDarkMode(nightSetting.stdout);
   }
 
-  const screenOn = powerRes.ok ? parseScreenOn(powerRes.stdout) : undefined;
+  const screenState = powerRes.ok ? parseScreenState(powerRes.stdout) : undefined;
+  // Backwards-compatible boolean: a screensaver dream keeps the panel lit.
+  const screenOn =
+    screenState === undefined ? undefined : screenState === "on" || screenState === "dreaming";
+
+  const keyguard = parseKeyguard(activitiesStdout, policyRes.ok ? policyRes.stdout : undefined);
+  const screenLocked = keyguard.locked;
+  const lockSecure = keyguard.secure;
 
   let bootCompleted: boolean | undefined;
-  if (props["sys.boot_completed"] === "1" || props["dev.bootcomplete"] === "1") {
+  const bootProp = prop("sys.boot_completed");
+  if (bootProp === "1" || prop("dev.bootcomplete") === "1") {
     bootCompleted = true;
-  } else if (props["sys.boot_completed"] === "0") {
+  } else if (bootProp === "0") {
     bootCompleted = false;
   }
 
@@ -414,6 +652,11 @@ export async function fetchDeviceMetadata(
     ...(bootCompleted !== undefined ? { bootCompleted } : {}),
     ...(emulatorAvd !== undefined ? { emulatorAvd } : {}),
     ...(darkMode !== undefined ? { darkMode } : {}),
+    ...(hardwareSerial !== undefined ? { hardwareSerial } : {}),
+    ...(screenState !== undefined ? { screenState } : {}),
+    ...(screenLocked !== undefined ? { screenLocked } : {}),
+    ...(lockSecure !== undefined ? { lockSecure } : {}),
+    ...(activeDisplayId !== undefined ? { activeDisplayId } : {}),
   };
   return metadata;
 }

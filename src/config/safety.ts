@@ -1,4 +1,5 @@
 import type { ResolvedPluginOptions } from "../options.ts";
+import type { DeviceConnection } from "../types.ts";
 import { AndroidPanelError } from "../util/errors.ts";
 
 /**
@@ -40,12 +41,40 @@ export interface DevicePolicyInput {
   model?: string;
   manufacturer?: string;
   avdName?: string;
+  /**
+   * Hardware serial (`ro.serialno`). Wireless transports expose the device under
+   * `host:port` or an mDNS service name, so protection patterns written against
+   * the USB serial must also be checked against this value.
+   */
+  hardwareSerial?: string;
+  /** Transport the device is attached over; inferred from `serial` when omitted. */
+  connection?: DeviceConnection;
 }
 
 export interface DevicePolicyResult {
   protected: boolean;
   agentPolicy: "allowed" | "protected" | "blocked";
   reason?: string;
+}
+
+const MDNS_CONNECT_SERIAL_RE = /^adb-(.+)-[^-.]+\._adb-tls-connect\._tcp\.?$/i;
+
+/**
+ * Extract the hardware serial embedded in an ADB-over-Wi-Fi mDNS serial such as
+ * `adb-<serialno>-<random>._adb-tls-connect._tcp`.
+ */
+export function extractMdnsHardwareSerial(serial: string | undefined): string | undefined {
+  if (typeof serial !== "string" || serial.length === 0) return undefined;
+  const match = MDNS_CONNECT_SERIAL_RE.exec(serial);
+  const value = match?.[1]?.trim();
+  return value ? value : undefined;
+}
+
+function inferConnection(serial: string): DeviceConnection {
+  if (serial.startsWith("emulator-")) return "emulator";
+  if (serial.includes("._adb-tls-") || serial.includes("._tcp")) return "mdns";
+  if (/^\[[^\]]+\]:\d+$/.test(serial) || /^[^:\s]+:\d+$/.test(serial)) return "network";
+  return "unknown";
 }
 
 function firstMatchingPattern(patterns: string[], candidates: string[]): { pattern: string; candidate: string } | null {
@@ -62,27 +91,60 @@ function firstMatchingPattern(patterns: string[], candidates: string[]): { patte
 /**
  * Evaluates whether a device is protected and how the agent may interact with it.
  *
+ * Serial patterns are matched against every identity the device is known by:
+ * the adb transport serial, the hardware serial (`ro.serialno`) and the serial
+ * embedded in an mDNS service name.
+ *
  * Precedence:
  * 1. `protectedSerials` -> hard block for the agent (read-only), never overridable.
- * 2. `allowedSerials` -> explicit serial allowlist match grants full agent access.
- * 3. `protectedModels` -> protected (overridable with `allowProtectedAgent`).
- * 4. `protectedAvds` -> protected (overridable with `allowProtectedAgent`).
- * 5. When `allowedSerials` is non-empty and the serial is not listed -> blocked.
+ * 2. Wireless (`network`/`mdns`) devices whose hardware serial is not yet known
+ *    are treated as protected while `protectedSerials` is configured, so a
+ *    protected phone cannot be reached by reconnecting it over Wi-Fi.
+ * 3. `allowedSerials` -> explicit serial allowlist match grants full agent access.
+ * 4. `protectedModels` -> protected (overridable with `allowProtectedAgent`).
+ * 5. `protectedAvds` -> protected (overridable with `allowProtectedAgent`).
+ * 6. When `allowedSerials` is non-empty and the serial is not listed -> blocked.
  */
 export function evaluateDevicePolicy(input: DevicePolicyInput, options: ResolvedPluginOptions): DevicePolicyResult {
   const serial = input.serial ?? "";
+  const hardwareSerial =
+    typeof input.hardwareSerial === "string" && input.hardwareSerial.trim().length > 0
+      ? input.hardwareSerial.trim()
+      : undefined;
+  const mdnsSerial = extractMdnsHardwareSerial(serial);
+  const identities = [...new Set([serial, hardwareSerial, mdnsSerial].filter(
+    (value): value is string => typeof value === "string" && value.length > 0,
+  ))];
 
-  const serialMatch = firstMatchingPattern(options.protectedSerials, [serial]);
+  const serialMatch = firstMatchingPattern(options.protectedSerials, identities);
   if (serialMatch) {
+    const via = serialMatch.candidate !== serial ? ` (hardware serial "${serialMatch.candidate}")` : "";
     return {
       protected: true,
       agentPolicy: "blocked",
-      reason: `Serial "${serial}" matches protected serial pattern "${serialMatch.pattern}"`,
+      reason: `Serial "${serial}"${via} matches protected serial pattern "${serialMatch.pattern}"`,
+    };
+  }
+
+  const connection =
+    input.connection !== undefined && input.connection !== "unknown"
+      ? input.connection
+      : inferConnection(serial);
+  if (
+    options.protectedSerials.length > 0 &&
+    (connection === "network" || connection === "mdns") &&
+    !hardwareSerial &&
+    !mdnsSerial
+  ) {
+    return {
+      protected: true,
+      agentPolicy: "protected",
+      reason: `Wireless device "${serial}" is treated as protected until its hardware serial is known`,
     };
   }
 
   if (options.allowedSerials.length > 0) {
-    const allowed = firstMatchingPattern(options.allowedSerials, [serial]);
+    const allowed = firstMatchingPattern(options.allowedSerials, identities);
     if (allowed) {
       return { protected: false, agentPolicy: "allowed" };
     }

@@ -1,7 +1,18 @@
+import type { DeviceState } from "../../types";
 import { sleep } from "../../util/async";
 import { AndroidPanelError } from "../../util/errors";
 import type { AdbClient } from "./client";
 import { listAdbDevices } from "./discovery";
+
+/** States a freshly connected transport passes through before becoming `device` or `unauthorized`. */
+const TRANSITIONAL_CONNECT_STATES: ReadonlySet<DeviceState> = new Set<DeviceState>([
+  "offline",
+  "connecting",
+  "authorizing",
+]);
+const CONNECT_APPEAR_TIMEOUT_MS = 5_000;
+/** Longer wait once the device is visible but still handshaking or awaiting the RSA prompt. */
+const CONNECT_HANDSHAKE_TIMEOUT_MS = 12_000;
 
 export interface MdnsService {
   serviceName: string;
@@ -284,33 +295,39 @@ export async function connectWirelessDevice(
     if (/^[A-Za-z0-9._:\[\]-]+$/.test(candidate)) hintSerial = candidate;
   }
   const host = extractHostFromAddress(safeAddress);
+  const isTarget = (row: { serial: string; connection: string }): boolean => {
+    if (row.serial === safeAddress) return true;
+    if (hintSerial && row.serial === hintSerial) return true;
+    if (row.serial.startsWith(`${safeAddress}`)) return true;
+    return row.connection === "mdns" && host !== undefined && host.length > 0 && row.serial.includes(host);
+  };
 
-  const deadline = Date.now() + 5_000;
+  // Rows are tracked in every state: a device that shows up `unauthorized`
+  // (RSA prompt not accepted) must be reported as such, not as "did not appear".
+  const startedAt = Date.now();
+  let deadline = startedAt + CONNECT_APPEAR_TIMEOUT_MS;
   let serial: string | undefined;
+  let lastState: DeviceState | undefined;
+  let lastSerial: string | undefined;
   while (true) {
     if (signal?.aborted) {
       throw new AndroidPanelError("OPERATION_CANCELLED", "Wireless connect cancelled");
     }
     try {
-      const rows = await listAdbDevices(adb, signal);
-      const match = rows.find((row) => {
-        if (row.state !== "device") return false;
-        if (row.serial === safeAddress) return true;
-        if (hintSerial && row.serial === hintSerial) return true;
-        if (row.serial.startsWith(`${safeAddress}`)) return true;
-        if (
-          row.connection === "mdns" &&
-          host !== undefined &&
-          host.length > 0 &&
-          row.serial.includes(host)
-        ) {
-          return true;
-        }
-        return false;
-      });
-      if (match) {
-        serial = match.serial;
+      const rows = (await listAdbDevices(adb, signal)).filter(isTarget);
+      const ready = rows.find((row) => row.state === "device");
+      if (ready) {
+        serial = ready.serial;
         break;
+      }
+      const pending = rows[0];
+      if (pending) {
+        lastState = pending.state;
+        lastSerial = pending.serial;
+        if (pending.state === "unauthorized" || TRANSITIONAL_CONNECT_STATES.has(pending.state)) {
+          // Give the handshake / the user's "Allow debugging?" tap time to finish.
+          deadline = Math.max(deadline, startedAt + CONNECT_HANDSHAKE_TIMEOUT_MS);
+        }
       }
     } catch {
       if (signal?.aborted) {
@@ -326,9 +343,18 @@ export async function connectWirelessDevice(
   }
 
   if (!serial) {
+    if (lastState === "unauthorized") {
+      throw new AndroidPanelError(
+        "DEVICE_UNAUTHORIZED",
+        `Connected to ${safeAddress}, but ${lastSerial ?? "the device"} has not authorized this computer; ` +
+          "accept the debugging prompt on the device and try again",
+      );
+    }
     throw new AndroidPanelError(
       "WIRELESS_FAILED",
-      `Connected to ${safeAddress} but the device did not appear in adb devices`,
+      lastState
+        ? `Connected to ${safeAddress} but the device stayed ${lastState} in adb devices`
+        : `Connected to ${safeAddress} but the device did not appear in adb devices`,
     );
   }
   const firstLine = rawOutput.split(/\r?\n/)[0]?.trim();

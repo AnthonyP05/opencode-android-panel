@@ -1,6 +1,7 @@
 import { readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import type { ApkCandidate, ResolvedTools } from "../../types";
+import { mapWithConcurrency } from "../../util/async";
 import { AndroidPanelError } from "../../util/errors";
 import { runCommand } from "../process-runner";
 import type { AdbClient } from "./client";
@@ -31,18 +32,84 @@ function toPosix(value: string): string {
 
 function isPathInside(root: string, target: string): boolean {
   const rel = path.relative(root, target);
-  return rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel);
+  if (rel.length === 0 || path.isAbsolute(rel)) return false;
+  // Compare the first segment, so a folder literally named "..foo" still counts as inside.
+  const firstSegment = rel.split(/[\\/]/, 1)[0];
+  return firstSegment !== "..";
 }
 
-function unescapeAaptValue(value: string): string {
-  return value.replace(/\\(['"\\])/g, "$1");
+/** Stop walking a workspace after this many directory entries (huge monorepos, home dirs). */
+const MAX_WORKSPACE_ENTRIES = 50_000;
+/** Concurrent `aapt dump badging` processes while enriching candidates. */
+const BADGING_CONCURRENCY = 4;
+
+interface WalkBudget {
+  remaining: number;
 }
 
-function extractQuotedAttr(line: string, name: string): string | undefined {
-  const pattern = new RegExp(`(?:^|\\s)${name}=(?:'([^']*)'|"([^"]*)")`);
-  const match = pattern.exec(line);
-  if (!match) return undefined;
-  return match[1] ?? match[2];
+/**
+ * True when the quote at `pos - 1` closes the value: it is followed by the end
+ * of the line, or by whitespace and the next `key=` attribute. aapt's
+ * `normalizeForOutput` escapes `\`, `"` and newlines but not `'`, so a quote
+ * followed by anything else is part of the value (e.g. `label='Bob's App'`).
+ */
+function closesAaptValue(text: string, pos: number): boolean {
+  if (pos >= text.length) return true;
+  const rest = text.slice(pos);
+  return /^\s*$/.test(rest) || /^\s+[A-Za-z_][A-Za-z0-9_.:-]*=/.test(rest);
+}
+
+/** Read a quoted aapt value starting at the opening quote, decoding `\x` escapes. */
+function readAaptQuotedValue(text: string, start: number): { value: string; end: number } | undefined {
+  const quote = text[start];
+  if (quote !== "'" && quote !== '"') return undefined;
+  let value = "";
+  let i = start + 1;
+  while (i < text.length) {
+    const ch = text[i] as string;
+    if (ch === "\\" && i + 1 < text.length) {
+      const next = text[i + 1] as string;
+      value += next === "n" ? "\n" : next === "t" ? "\t" : next;
+      i += 2;
+      continue;
+    }
+    if (ch === quote && closesAaptValue(text, i + 1)) {
+      return { value, end: i + 1 };
+    }
+    value += ch;
+    i += 1;
+  }
+  // Unterminated (truncated output): keep what was read.
+  return { value, end: text.length };
+}
+
+/** Parse `key='value' key2="value2"` attribute lists, scanning left to right. */
+function parseAaptAttrs(body: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const keyRe = /([A-Za-z_][A-Za-z0-9_.:-]*)=/y;
+  let i = 0;
+  while (i < body.length) {
+    while (i < body.length && /\s/.test(body[i] as string)) i += 1;
+    if (i >= body.length) break;
+    keyRe.lastIndex = i;
+    const match = keyRe.exec(body);
+    const parsed = match ? readAaptQuotedValue(body, i + match[0].length) : undefined;
+    if (!match || !parsed) {
+      while (i < body.length && !/\s/.test(body[i] as string)) i += 1;
+      continue;
+    }
+    const key = match[1] as string;
+    if (!(key in attrs)) attrs[key] = parsed.value;
+    i = parsed.end;
+  }
+  return attrs;
+}
+
+/** Value of a `prefix:'value'` line (e.g. `sdkVersion:'24'`). */
+function readAaptLineValue(line: string, prefix: string): string | undefined {
+  let i = prefix.length;
+  while (i < line.length && /\s/.test(line[i] as string)) i += 1;
+  return readAaptQuotedValue(line, i)?.value;
 }
 
 export function parseAaptBadging(stdout: string): {
@@ -69,50 +136,44 @@ export function parseAaptBadging(stdout: string): {
     if (!line) continue;
 
     if (line.startsWith("package:") && result.packageName === undefined) {
-      const body = line.slice("package:".length);
-      const name = extractQuotedAttr(body, "name");
-      if (name !== undefined) result.packageName = unescapeAaptValue(name);
-      const versionCode = extractQuotedAttr(body, "versionCode");
-      if (versionCode !== undefined) result.versionCode = unescapeAaptValue(versionCode);
-      const versionName = extractQuotedAttr(body, "versionName");
-      if (versionName !== undefined) result.versionName = unescapeAaptValue(versionName);
+      const attrs = parseAaptAttrs(line.slice("package:".length));
+      if (attrs["name"] !== undefined) result.packageName = attrs["name"];
+      if (attrs["versionCode"] !== undefined) result.versionCode = attrs["versionCode"];
+      if (attrs["versionName"] !== undefined) result.versionName = attrs["versionName"];
       continue;
     }
 
     if (line.startsWith("application-label:") && result.label === undefined) {
-      const match = /^application-label:\s*(?:'([^']*)'|"([^"]*)")/.exec(line);
-      const label = match ? (match[1] ?? match[2]) : undefined;
-      if (label !== undefined) result.label = unescapeAaptValue(label);
+      const label = readAaptLineValue(line, "application-label:");
+      if (label !== undefined) result.label = label;
       continue;
     }
 
     if (line.startsWith("launchable-activity:") && result.launchableActivity === undefined) {
-      const body = line.slice("launchable-activity:".length);
-      const name = extractQuotedAttr(body, "name");
-      if (name !== undefined) result.launchableActivity = unescapeAaptValue(name);
+      const attrs = parseAaptAttrs(line.slice("launchable-activity:".length));
+      if (attrs["name"] !== undefined) result.launchableActivity = attrs["name"];
       if (result.label === undefined) {
-        const label = extractQuotedAttr(body, "label");
-        if (label !== undefined && label.length > 0) result.label = unescapeAaptValue(label);
+        const label = attrs["label"];
+        if (label !== undefined && label.length > 0) result.label = label;
       }
       continue;
     }
 
     if (line.startsWith("application:") && result.label === undefined) {
-      const body = line.slice("application:".length);
-      const label = extractQuotedAttr(body, "label");
-      if (label !== undefined && label.length > 0) result.label = unescapeAaptValue(label);
+      const label = parseAaptAttrs(line.slice("application:".length))["label"];
+      if (label !== undefined && label.length > 0) result.label = label;
       continue;
     }
 
     if (line.startsWith("sdkVersion:") && result.sdkVersion === undefined) {
-      const match = /^sdkVersion:\s*(?:'([^']*)'|"([^"]*)")/.exec(line);
-      if (match) result.sdkVersion = match[1] ?? match[2];
+      const value = readAaptLineValue(line, "sdkVersion:");
+      if (value !== undefined) result.sdkVersion = value;
       continue;
     }
 
     if (line.startsWith("targetSdkVersion:") && result.targetSdkVersion === undefined) {
-      const match = /^targetSdkVersion:\s*(?:'([^']*)'|"([^"]*)")/.exec(line);
-      if (match) result.targetSdkVersion = match[1] ?? match[2];
+      const value = readAaptLineValue(line, "targetSdkVersion:");
+      if (value !== undefined) result.targetSdkVersion = value;
       continue;
     }
   }
@@ -142,8 +203,9 @@ async function collectApkTree(
   signal: AbortSignal | undefined,
   depth: number,
   maxDepth: number,
+  budget: WalkBudget,
 ): Promise<void> {
-  if (depth > maxDepth) return;
+  if (depth > maxDepth || budget.remaining <= 0) return;
   let entries;
   try {
     entries = await readdir(dir, { withFileTypes: true });
@@ -154,11 +216,13 @@ async function collectApkTree(
     if (signal?.aborted) {
       throw new AndroidPanelError("OPERATION_CANCELLED", "APK discovery cancelled");
     }
+    if (budget.remaining <= 0) return;
+    budget.remaining -= 1;
     if (entry.isSymbolicLink()) continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       if (SKIP_DIR_NAMES.has(entry.name) || entry.name.startsWith(".")) continue;
-      await collectApkTree(root, full, out, signal, depth + 1, maxDepth);
+      await collectApkTree(root, full, out, signal, depth + 1, maxDepth, budget);
     } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".apk")) {
       const rel = toPosix(path.relative(root, full));
       if (rel.length > 0 && !out.has(rel)) out.set(rel, full);
@@ -179,25 +243,32 @@ async function collectKnownBuildOutputs(
   buildDir: string,
   out: Map<string, string>,
   signal: AbortSignal | undefined,
+  budget: WalkBudget,
 ): Promise<void> {
   const gradleApkDir = path.join(buildDir, "outputs", "apk");
   if (await existsAsDirectory(gradleApkDir)) {
-    await collectApkTree(root, gradleApkDir, out, signal, 0, 8);
+    await collectApkTree(root, gradleApkDir, out, signal, 0, 8, budget);
   }
   const flutterDir = path.join(buildDir, "app", "outputs", "flutter-apk");
   if (await existsAsDirectory(flutterDir)) {
-    await collectApkTree(root, flutterDir, out, signal, 0, 4);
+    await collectApkTree(root, flutterDir, out, signal, 0, 4, budget);
   }
 }
 
+/**
+ * Walk the workspace looking for `build/` output folders. A shared entry
+ * budget bounds the walk, so opening a huge tree (a home directory, a
+ * monorepo) cannot stall the tool for minutes.
+ */
 async function walkWorkspace(
   root: string,
   dir: string,
   out: Map<string, string>,
   signal: AbortSignal | undefined,
   depth: number,
+  budget: WalkBudget = { remaining: MAX_WORKSPACE_ENTRIES },
 ): Promise<void> {
-  if (depth > 12) return;
+  if (depth > 12 || budget.remaining <= 0) return;
   if (signal?.aborted) {
     throw new AndroidPanelError("OPERATION_CANCELLED", "APK discovery cancelled");
   }
@@ -211,16 +282,18 @@ async function walkWorkspace(
     if (signal?.aborted) {
       throw new AndroidPanelError("OPERATION_CANCELLED", "APK discovery cancelled");
     }
+    if (budget.remaining <= 0) return;
+    budget.remaining -= 1;
     if (entry.isSymbolicLink()) continue;
     if (!entry.isDirectory()) continue;
     const name = entry.name;
     if (SKIP_DIR_NAMES.has(name) || name.startsWith(".")) continue;
     const full = path.join(dir, name);
     if (name === "build") {
-      await collectKnownBuildOutputs(root, full, out, signal);
+      await collectKnownBuildOutputs(root, full, out, signal, budget);
       continue;
     }
-    await walkWorkspace(root, full, out, signal, depth + 1);
+    await walkWorkspace(root, full, out, signal, depth + 1, budget);
   }
 }
 
@@ -331,15 +404,14 @@ export async function discoverWorkspaceApks(
       : 25;
   const limited = filtered.slice(0, limit);
 
-  const enrichCount = Math.min(limited.length, 25);
-  for (let i = 0; i < enrichCount; i += 1) {
+  const toEnrich = limited.slice(0, 25);
+  await mapWithConcurrency(toEnrich, BADGING_CONCURRENCY, async (candidate) => {
     if (opts.signal?.aborted) {
       throw new AndroidPanelError("OPERATION_CANCELLED", "APK discovery cancelled");
     }
-    const candidate = limited[i] as ApkCandidate;
     const absPath = path.join(root, candidate.relativePath);
     const badging = await readApkBadging(absPath, opts.tools, opts.signal);
-    if (!badging) continue;
+    if (!badging) return;
     if (badging.packageName !== undefined) candidate.packageName = badging.packageName;
     if (badging.launchableActivity !== undefined) {
       candidate.launchableActivity = badging.launchableActivity;
@@ -347,7 +419,7 @@ export async function discoverWorkspaceApks(
     if (badging.versionName !== undefined) candidate.versionName = badging.versionName;
     if (badging.versionCode !== undefined) candidate.versionCode = badging.versionCode;
     if (badging.label !== undefined) candidate.label = badging.label;
-  }
+  });
 
   return limited;
 }
@@ -562,28 +634,40 @@ export async function installApk(
     beforePackages = await listThirdPartyPackages(adb, serial, opts.signal);
   }
 
-  const installArgs = ["install", "-r"];
-  if (opts.allowDowngrade) installArgs.push("-d");
-  if (opts.grantPermissions) installArgs.push("-g");
-  installArgs.push(absApkPath);
+  const runInstall = async (allowTestOnly: boolean) => {
+    const installArgs = ["install", "-r"];
+    if (allowTestOnly) installArgs.push("-t");
+    if (opts.allowDowngrade) installArgs.push("-d");
+    if (opts.grantPermissions) installArgs.push("-g");
+    installArgs.push(absApkPath);
 
-  const result = await adb.exec(installArgs, {
-    serial,
-    timeoutMs: 120_000,
-    maxOutputBytes: 2 * 1024 * 1024,
-    signal: opts.signal,
-  });
-  if (result.aborted) {
-    throw new AndroidPanelError("OPERATION_CANCELLED", "Install cancelled", {
-      mayHaveExecuted: true,
+    const installResult = await adb.exec(installArgs, {
+      serial,
+      timeoutMs: 120_000,
+      maxOutputBytes: 2 * 1024 * 1024,
+      signal: opts.signal,
     });
+    if (installResult.aborted) {
+      throw new AndroidPanelError("OPERATION_CANCELLED", "Install cancelled", {
+        mayHaveExecuted: true,
+      });
+    }
+    if (installResult.timedOut) {
+      throw new AndroidPanelError("OPERATION_TIMEOUT", "Install timed out", {
+        mayHaveExecuted: true,
+      });
+    }
+    return installResult;
+  };
+
+  let result = await runInstall(false);
+  let combined = `${result.stdout}\n${result.stderr}`;
+  // APKs built by Android Studio's Run action are marked android:testOnly and
+  // are rejected unless `-t` is passed; retry once with it.
+  if (/\bINSTALL_FAILED_TEST_ONLY\b/.test(combined)) {
+    result = await runInstall(true);
+    combined = `${result.stdout}\n${result.stderr}`;
   }
-  if (result.timedOut) {
-    throw new AndroidPanelError("OPERATION_TIMEOUT", "Install timed out", {
-      mayHaveExecuted: true,
-    });
-  }
-  const combined = `${result.stdout}\n${result.stderr}`;
   const failureDetected =
     /Failure\s*\[/i.test(combined) ||
     /\bINSTALL_(?:PARSE_)?FAILED_[A-Z0-9_]+/i.test(combined) ||

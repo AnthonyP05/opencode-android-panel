@@ -1,4 +1,5 @@
-import { readdir, stat } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { access, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import type { ResolvedPluginOptions } from "../options";
@@ -10,7 +11,12 @@ type ToolKind = "adb" | "emulator" | "avdmanager" | "sdkmanager" | "aapt" | "aap
 interface FoundCandidate {
   path?: string;
   source: ToolInfo["source"];
+  /** The file exists but lacks the POSIX execute bit (spawning it would fail with EACCES). */
+  notExecutable?: boolean;
 }
+
+/** Native binaries whose `.bat`/`.cmd` PATH shims cannot be spawned without a shell. */
+const NATIVE_BINARY_TOOLS = new Set(["adb", "emulator", "ffmpeg"]);
 
 interface FfmpegCapabilities {
   h264Decode: boolean;
@@ -46,6 +52,18 @@ async function isFile(filePath: string): Promise<boolean> {
   try {
     const st = await stat(filePath);
     return st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** On POSIX also require the execute bit, like `which`; on Windows existence is enough. */
+async function isExecutableFile(filePath: string, platform: NodeJS.Platform): Promise<boolean> {
+  if (!(await isFile(filePath))) return false;
+  if (platform === "win32") return true;
+  try {
+    await access(filePath, fsConstants.X_OK);
+    return true;
   } catch {
     return false;
   }
@@ -118,37 +136,52 @@ async function findOnPath(
     .map((dir) => dir.trim().replace(/^"(.*)"$/, "$1"))
     .filter((dir) => dir.length > 0);
 
-  let fileNames: string[];
-  if (platform === "win32") {
-    const pathextRaw = lookupEnv(env, "PATHEXT", platform) ?? ".COM;.EXE;.BAT;.CMD";
-    const exts = pathextRaw
-      .split(";")
-      .map((ext) => ext.trim())
-      .filter((ext) => ext.length > 0);
-    const lower = name.toLowerCase();
-    if (exts.some((ext) => lower.endsWith(ext.toLowerCase()))) {
-      fileNames = [name];
-    } else {
-      const variants: string[] = [];
-      for (const ext of exts) {
-        variants.push(`${name}${ext}`);
-        const lowerExt = ext.toLowerCase();
-        if (lowerExt !== ext) variants.push(`${name}${lowerExt}`);
-      }
-      variants.push(name);
-      fileNames = [...new Set(variants)];
+  if (platform !== "win32") {
+    for (const dir of dirs) {
+      const candidate = path.join(dir, name);
+      if (await isExecutableFile(candidate, platform)) return candidate;
     }
-  } else {
-    fileNames = [name];
+    return undefined;
   }
 
-  for (const dir of dirs) {
-    for (const fileName of fileNames) {
-      const candidate = path.join(dir, fileName);
-      if (await isFile(candidate)) return candidate;
+  const pathextRaw = lookupEnv(env, "PATHEXT", platform) ?? ".COM;.EXE;.BAT;.CMD";
+  const exts = pathextRaw
+    .split(";")
+    .map((ext) => ext.trim())
+    .filter((ext) => ext.length > 0);
+  const lower = name.toLowerCase();
+  let fileNames: string[];
+  if (exts.some((ext) => lower.endsWith(ext.toLowerCase()))) {
+    fileNames = [name];
+  } else {
+    const variants: string[] = [];
+    for (const ext of exts) {
+      variants.push(`${name}${ext}`);
+      const lowerExt = ext.toLowerCase();
+      if (lowerExt !== ext) variants.push(`${name}${lowerExt}`);
     }
+    variants.push(name);
+    fileNames = [...new Set(variants)];
   }
-  return undefined;
+
+  const search = async (accept: (fileName: string) => boolean): Promise<string | undefined> => {
+    for (const dir of dirs) {
+      for (const fileName of fileNames) {
+        if (!accept(fileName)) continue;
+        const candidate = path.join(dir, fileName);
+        if (await isFile(candidate)) return candidate;
+      }
+    }
+    return undefined;
+  };
+
+  if (NATIVE_BINARY_TOOLS.has(lower)) {
+    // Package-manager `.cmd`/`.bat` shims for native tools cannot be spawned
+    // without a shell; prefer a real `.exe`/`.com` anywhere on PATH first.
+    const native = await search((fileName) => /\.(exe|com)$/i.test(fileName));
+    if (native) return native;
+  }
+  return search(() => true);
 }
 
 function standardSdkRoots(
@@ -179,15 +212,28 @@ function standardSdkRoots(
   ];
 }
 
+/**
+ * Return the first candidate that exists. When `requireExecutable` is set on
+ * POSIX, candidates lacking the execute bit are skipped in favour of a later
+ * executable one; if none is executable the first existing file is returned
+ * flagged `notExecutable` so it is reported as not runnable.
+ */
 async function pickFirst(
   candidates: Array<{ path: string; source: ToolInfo["source"] }>,
+  opts: { platform: NodeJS.Platform; requireExecutable: boolean },
 ): Promise<FoundCandidate> {
+  let fallback: FoundCandidate | undefined;
   for (const candidate of candidates) {
-    if (await isFile(candidate.path)) {
+    if (!(await isFile(candidate.path))) continue;
+    if (!opts.requireExecutable || opts.platform === "win32") {
       return { path: candidate.path, source: candidate.source };
     }
+    if (await isExecutableFile(candidate.path, opts.platform)) {
+      return { path: candidate.path, source: candidate.source };
+    }
+    fallback ??= { path: candidate.path, source: candidate.source, notExecutable: true };
   }
-  return { source: "missing" };
+  return fallback ?? { source: "missing" };
 }
 
 function runProbeCommand(
@@ -291,6 +337,11 @@ async function probeFfmpeg(
   }
 }
 
+/**
+ * Probe a tool once and share the in-flight promise. Only successful probes
+ * stay cached: a failed probe (e.g. a first run slowed down by an antivirus
+ * scan, or a tool installed after startup) is retried on the next discovery.
+ */
 function probeTool(
   kind: "adb" | "emulator" | "ffmpeg",
   program: string,
@@ -300,12 +351,22 @@ function probeTool(
   const key = `${kind}:${platform}:${program}`;
   const cached = probeCache.get(key);
   if (cached) return cached;
-  const promise =
+  const run =
     kind === "adb"
       ? probeAdb(program, platform, env)
       : kind === "emulator"
         ? probeEmulator(program, platform, env)
         : probeFfmpeg(program, platform, env);
+  const promise: Promise<ProbeResult> = run.then(
+    (result) => {
+      if (!result.runnable && probeCache.get(key) === promise) probeCache.delete(key);
+      return result;
+    },
+    (err: unknown) => {
+      if (probeCache.get(key) === promise) probeCache.delete(key);
+      throw err;
+    },
+  );
   probeCache.set(key, promise);
   return promise;
 }
@@ -316,6 +377,7 @@ async function resolveToolInfo(
   platform: NodeJS.Platform,
   env: NodeJS.ProcessEnv,
   probe: boolean,
+  probed?: ProbeResult,
 ): Promise<ToolInfo> {
   if (!found.path) return { source: "missing", runnable: false };
   const base: ToolInfo = {
@@ -324,12 +386,13 @@ async function resolveToolInfo(
     runnable: true,
   };
   if (!probe) return base;
+  if (found.notExecutable) return { ...base, runnable: false };
   if (kind === "adb" || kind === "emulator" || kind === "ffmpeg") {
-    const probed = await probeTool(kind, found.path, platform, env);
+    const result = probed ?? (await probeTool(kind, found.path, platform, env));
     return {
       ...base,
-      runnable: probed.runnable,
-      ...(probed.version !== undefined ? { version: probed.version } : {}),
+      runnable: result.runnable,
+      ...(result.version !== undefined ? { version: result.version } : {}),
     };
   }
   return base;
@@ -390,7 +453,10 @@ export async function discoverTools(
   }
   const pathAdb = await findOnPath("adb", env, platform);
   if (pathAdb) adbCandidates.push({ path: pathAdb, source: "path" });
-  const adbFound = await pickFirst(adbCandidates);
+  // Execute-bit checks are part of "probe" (runnability verification); a
+  // probe-less discovery only reports which files exist.
+  const pickOpts = { platform, requireExecutable: probe };
+  const adbFound = await pickFirst(adbCandidates, pickOpts);
 
   // Infer the SDK root from an adb located under <sdk>/platform-tools.
   if (!sdkRoot && adbFound.path) {
@@ -413,14 +479,24 @@ export async function discoverTools(
   }
   const pathEmulator = await findOnPath("emulator", env, platform);
   if (pathEmulator) emulatorCandidates.push({ path: pathEmulator, source: "path" });
-  const emulatorFound = await pickFirst(emulatorCandidates);
+  const emulatorFound = await pickFirst(emulatorCandidates, pickOpts);
 
-  // --- cmdline-tools: <sdk>/cmdline-tools/<ver>/bin, then legacy <sdk>/tools/bin ---
+  // --- cmdline-tools: <sdk>/cmdline-tools/latest/bin, then <sdk>/cmdline-tools/<ver>/bin
+  // (highest first), then a flat <sdk>/cmdline-tools/bin, then legacy <sdk>/tools/bin ---
   const cmdlineToolCandidates = async (tool: "avdmanager" | "sdkmanager") => {
     const list: Array<{ path: string; source: ToolInfo["source"] }> = [];
     if (sdkRoot) {
       const cmdlineRoot = path.join(sdkRoot, "cmdline-tools");
-      const dirs = await listVersionedSubdirs(cmdlineRoot);
+      const versioned = await listVersionedSubdirs(cmdlineRoot);
+      // `latest` is what Android Studio / sdkmanager keep up to date; numbered
+      // directories are older side-by-side installs.
+      const dirs = [
+        ...versioned.filter((dir) => path.basename(dir) === "latest"),
+        ...versioned.filter((dir) => {
+          const base = path.basename(dir);
+          return base !== "latest" && base !== "bin" && base !== "lib";
+        }),
+      ];
       const fileName = exeName(tool, platform, true);
       for (const dir of dirs) {
         list.push({ path: path.join(dir, "bin", fileName), source: "sdk" });
@@ -428,6 +504,7 @@ export async function discoverTools(
           list.push({ path: path.join(dir, "bin", exeName(tool, platform, false)), source: "sdk" });
         }
       }
+      list.push({ path: path.join(cmdlineRoot, "bin", fileName), source: "sdk" });
       list.push({
         path: path.join(sdkRoot, "tools", "bin", fileName),
         source: "sdk",
@@ -449,13 +526,13 @@ export async function discoverTools(
   avdmanagerCandidates.push(...(await cmdlineToolCandidates("avdmanager")));
   const pathAvdmanager = await findOnPath("avdmanager", env, platform);
   if (pathAvdmanager) avdmanagerCandidates.push({ path: pathAvdmanager, source: "path" });
-  const avdmanagerFound = await pickFirst(avdmanagerCandidates);
+  const avdmanagerFound = await pickFirst(avdmanagerCandidates, pickOpts);
 
   const sdkmanagerCandidates: Array<{ path: string; source: ToolInfo["source"] }> = [];
   sdkmanagerCandidates.push(...(await cmdlineToolCandidates("sdkmanager")));
   const pathSdkmanager = await findOnPath("sdkmanager", env, platform);
   if (pathSdkmanager) sdkmanagerCandidates.push({ path: pathSdkmanager, source: "path" });
-  const sdkmanagerFound = await pickFirst(sdkmanagerCandidates);
+  const sdkmanagerFound = await pickFirst(sdkmanagerCandidates, pickOpts);
 
   // --- build-tools: <sdk>/build-tools/<ver> highest-first ---
   const buildToolCandidates = async (tool: "aapt" | "aapt2") => {
@@ -475,14 +552,14 @@ export async function discoverTools(
   aaptCandidates.push(...(await buildToolCandidates("aapt")));
   const pathAapt = await findOnPath("aapt", env, platform);
   if (pathAapt) aaptCandidates.push({ path: pathAapt, source: "path" });
-  const aaptFound = await pickFirst(aaptCandidates);
+  const aaptFound = await pickFirst(aaptCandidates, pickOpts);
 
   const aapt2Candidates: Array<{ path: string; source: ToolInfo["source"] }> = [];
   if (options.aapt2Path) aapt2Candidates.push({ path: options.aapt2Path, source: "option" });
   aapt2Candidates.push(...(await buildToolCandidates("aapt2")));
   const pathAapt2 = await findOnPath("aapt2", env, platform);
   if (pathAapt2) aapt2Candidates.push({ path: pathAapt2, source: "path" });
-  const aapt2Found = await pickFirst(aapt2Candidates);
+  const aapt2Found = await pickFirst(aapt2Candidates, pickOpts);
 
   // --- FFmpeg: option -> env FFMPEG_PATH -> PATH ---
   const ffmpegCandidates: Array<{ path: string; source: ToolInfo["source"] }> = [];
@@ -491,28 +568,33 @@ export async function discoverTools(
   if (envFfmpeg) ffmpegCandidates.push({ path: envFfmpeg, source: "env" });
   const pathFfmpeg = await findOnPath("ffmpeg", env, platform);
   if (pathFfmpeg) ffmpegCandidates.push({ path: pathFfmpeg, source: "path" });
-  const ffmpegFound = await pickFirst(ffmpegCandidates);
+  const ffmpegFound = await pickFirst(ffmpegCandidates, pickOpts);
 
   // --- Build ToolInfo objects (with optional probing) ---
-  const [adb, emulator, avdmanager, sdkmanager, aapt, aapt2] = await Promise.all([
+  // ffmpeg is probed exactly once and the result reused for both the ToolInfo
+  // and the capability flags (failed probes are not cached, so probing twice
+  // could double a slow timeout).
+  const ffmpegProbePromise: Promise<ProbeResult | undefined> =
+    ffmpegFound.path && probe && !ffmpegFound.notExecutable
+      ? probeTool("ffmpeg", ffmpegFound.path, platform, env)
+      : Promise.resolve(undefined);
+  const [adb, emulator, avdmanager, sdkmanager, aapt, aapt2, ffmpegProbe] = await Promise.all([
     resolveToolInfo("adb", adbFound, platform, env, probe),
     resolveToolInfo("emulator", emulatorFound, platform, env, probe),
     resolveToolInfo("avdmanager", avdmanagerFound, platform, env, probe),
     resolveToolInfo("sdkmanager", sdkmanagerFound, platform, env, probe),
     resolveToolInfo("aapt", aaptFound, platform, env, probe),
     resolveToolInfo("aapt2", aapt2Found, platform, env, probe),
+    ffmpegProbePromise,
   ]);
 
-  const ffmpegBase = await resolveToolInfo("ffmpeg", ffmpegFound, platform, env, probe);
+  const ffmpegBase = await resolveToolInfo("ffmpeg", ffmpegFound, platform, env, probe, ffmpegProbe);
   let ffmpegCapabilities: FfmpegCapabilities = {
     h264Decode: false,
     mjpegEncode: false,
     rawvideoDemux: false,
   };
-  if (ffmpegFound.path && probe) {
-    const probed = await probeTool("ffmpeg", ffmpegFound.path, platform, env);
-    if (probed.capabilities) ffmpegCapabilities = probed.capabilities;
-  }
+  if (ffmpegProbe?.capabilities) ffmpegCapabilities = ffmpegProbe.capabilities;
   const ffmpeg: ResolvedTools["ffmpeg"] = {
     ...ffmpegBase,
     capabilities: ffmpegCapabilities,

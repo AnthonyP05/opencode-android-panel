@@ -110,13 +110,57 @@ function crashId(timestamp: string, pid: number | undefined, stackTrace: string)
   return `crash-${pid ?? 0}-${fnv1a(`${timestamp}\n${stackTrace}`)}`;
 }
 
+/**
+ * A process belongs to a package when it is the package's main process or one
+ * of its `pkg:suffix` sub-processes. `com.example.app.debug` is a different
+ * package and must not match `com.example.app`.
+ */
 function processMatchesPackage(processName: string | undefined, packageName: string): boolean {
   if (!processName) return false;
-  return (
-    processName === packageName ||
-    processName.startsWith(`${packageName}:`) ||
-    processName.startsWith(`${packageName}.`)
-  );
+  return processName === packageName || processName.startsWith(`${packageName}:`);
+}
+
+/**
+ * Matches a package name mentioned in free text on exact boundaries:
+ * `com.example.app/.Main` and `com.example.app:remote` match, while
+ * `com.example.app.debug` and `com.example.application` do not.
+ */
+function packageMentionRegExp(packageName: string): RegExp {
+  const escaped = packageName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![A-Za-z0-9_.])${escaped}(?![A-Za-z0-9_]|\\.[A-Za-z0-9_])`);
+}
+
+/**
+ * Other processes' lines that may appear inside a multi-chunk stack trace
+ * (logd interleaves entries from all writers) before the trace is considered over.
+ */
+const MAX_INTERLEAVED_FOREIGN_LINES = 40;
+
+const LOG_TIMESTAMP_RE = /^(?:(\d{4})-)?(\d{2})-\d{2}\s+\d{2}:\d{2}:\d{2}/;
+
+/**
+ * Compare two logcat timestamps (`MM-DD hh:mm:ss.mmm`, optionally with a year).
+ * Threadtime has no year, so a December stamp next to a January one is taken
+ * to be the older of the two. Returns 0 when either is unknown or they are equal.
+ */
+function compareLogTimestamps(a: string, b: string): number {
+  const ma = LOG_TIMESTAMP_RE.exec(a);
+  const mb = LOG_TIMESTAMP_RE.exec(b);
+  if (!ma || !mb) return 0;
+  if (!ma[1] && !mb[1]) {
+    const monthA = Number.parseInt(ma[2] as string, 10);
+    const monthB = Number.parseInt(mb[2] as string, 10);
+    if (monthA === 12 && monthB === 1) return -1;
+    if (monthA === 1 && monthB === 12) return 1;
+  }
+  if (Boolean(ma[1]) !== Boolean(mb[1])) return 0;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+interface LocatedCrash {
+  report: CrashReport;
+  /** Index of the line that starts the crash, used to break timestamp ties. */
+  lineIndex: number;
 }
 
 function buildCrashReport(params: {
@@ -145,26 +189,38 @@ function buildCrashReport(params: {
   };
 }
 
-function extractAndroidRuntimeCrashes(lines: ParsedLine[], packageName?: string): CrashReport[] {
-  const crashes: CrashReport[] = [];
+function extractAndroidRuntimeCrashes(lines: ParsedLine[], packageName?: string): LocatedCrash[] {
+  const crashes: LocatedCrash[] = [];
+  const mentionsPackage = packageName !== undefined ? packageMentionRegExp(packageName) : undefined;
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i] as ParsedLine;
     if (!/FATAL EXCEPTION/i.test(line.message)) continue;
     if (line.parsed && line.tag && !/AndroidRuntime/i.test(line.tag)) continue;
 
+    const startIndex = i;
     const block: ParsedLine[] = [line];
     const basePid = line.pid;
     const baseTag = line.tag;
+    let lastIndex = i;
+    let foreignRun = 0;
 
     for (let j = i + 1; j < lines.length && block.length < 200; j += 1) {
       const next = lines[j] as ParsedLine;
       if (/FATAL EXCEPTION/i.test(next.message)) break;
       if (basePid !== undefined) {
-        if (next.pid !== basePid) break;
+        if (next.pid !== basePid) {
+          // Long traces are written in several chunks and other processes'
+          // lines can land between them; skip a bounded number of those.
+          foreignRun += 1;
+          if (foreignRun > MAX_INTERLEAVED_FOREIGN_LINES) break;
+          continue;
+        }
         if (baseTag && next.tag && next.tag !== baseTag && !/AndroidRuntime/i.test(next.tag)) {
           break;
         }
+        foreignRun = 0;
         block.push(next);
+        lastIndex = j;
       } else {
         const trimmed = next.message.trim();
         if (!trimmed) break;
@@ -178,9 +234,12 @@ function extractAndroidRuntimeCrashes(lines: ParsedLine[], packageName?: string)
           break;
         }
         block.push(next);
+        lastIndex = j;
       }
     }
-    i += block.length - 1;
+    // Resume after the last line that belonged to this trace; skipped foreign
+    // lines after it are scanned again for their own crashes.
+    i = lastIndex;
 
     let processName: string | undefined;
     let pid: number | undefined = basePid;
@@ -205,7 +264,7 @@ function extractAndroidRuntimeCrashes(lines: ParsedLine[], packageName?: string)
     if (packageName !== undefined) {
       const matches = processName
         ? processMatchesPackage(processName, packageName)
-        : block.some((entry) => entry.message.includes(packageName));
+        : block.some((entry) => mentionsPackage?.test(entry.message) === true);
       if (!matches) continue;
     }
 
@@ -234,8 +293,8 @@ function extractAndroidRuntimeCrashes(lines: ParsedLine[], packageName?: string)
       .trim();
     const timestamp = line.timestamp || block.find((entry) => entry.timestamp)?.timestamp || "";
 
-    crashes.push(
-      buildCrashReport({
+    crashes.push({
+      report: buildCrashReport({
         timestamp,
         ...(processName ? { processName } : {}),
         ...(pid !== undefined ? { pid } : {}),
@@ -243,7 +302,8 @@ function extractAndroidRuntimeCrashes(lines: ParsedLine[], packageName?: string)
         stackTrace,
         ...(packageName !== undefined ? { packageName } : {}),
       }),
-    );
+      lineIndex: startIndex,
+    });
   }
   return crashes;
 }
@@ -274,7 +334,31 @@ function isNativeishMessage(message: string): boolean {
   );
 }
 
-function extractNativeCrash(lines: ParsedLine[], packageName?: string): CrashReport | null {
+/**
+ * Process name of a native crash, most specific source first: tombstone
+ * `>>> name <<<`, `Cmdline:`, libc's `pid N (name)`, then the `name:` field and
+ * `in tid N (name)`, which name the crashing *thread* (e.g. "RenderThread").
+ */
+function findNativeProcessName(block: ParsedLine[]): string | undefined {
+  const patterns: RegExp[] = [
+    />>>\s*([^<]+?)\s*<<</,
+    /^Cmdline:\s*(\S+)/i,
+    /(?:^|[\s,])pid\s+\d+\s+\(([^)]+)\)/,
+    /\bname:\s*([^\s,]+)/,
+    /in tid \d+ \(([^)]+)\)/,
+  ];
+  for (const pattern of patterns) {
+    for (const entry of block) {
+      const match = pattern.exec(entry.message.trim());
+      const name = match?.[1]?.trim();
+      if (name) return name;
+    }
+  }
+  return undefined;
+}
+
+function extractNativeCrash(lines: ParsedLine[], packageName?: string): LocatedCrash | null {
+  const mentionsPackage = packageName !== undefined ? packageMentionRegExp(packageName) : undefined;
   const isMarker = (message: string) => {
     const trimmed = message.trim();
     return (
@@ -290,33 +374,45 @@ function extractNativeCrash(lines: ParsedLine[], packageName?: string): CrashRep
     const markerLine = lines[marker] as ParsedLine;
     if (!isMarker(markerLine.message)) continue;
 
-    let start = marker;
-    while (start > 0 && marker - start < 60) {
-      const prev = lines[start - 1] as ParsedLine;
-      const sameTagPid =
-        prev.parsed &&
-        markerLine.parsed &&
-        prev.pid === markerLine.pid &&
-        prev.tag === markerLine.tag;
-      if (!isNativeishMessage(prev.message) && !sameTagPid) break;
-      start -= 1;
-    }
+    const sameTagPid = (line: ParsedLine) =>
+      line.parsed && markerLine.parsed && line.pid === markerLine.pid && line.tag === markerLine.tag;
+    // Unrelated output from another process that logd interleaved into the dump.
+    const isForeign = (line: ParsedLine) =>
+      line.parsed &&
+      markerLine.parsed &&
+      line.pid !== markerLine.pid &&
+      !isNativeishMessage(line.message);
 
-    const block: ParsedLine[] = [];
-    for (let k = start; k < lines.length && block.length < 200; k += 1) {
-      const current = lines[k] as ParsedLine;
-      if (k > marker && !isNativeishMessage(current.message)) {
-        const sameTagPid =
-          current.parsed &&
-          markerLine.parsed &&
-          current.pid === markerLine.pid &&
-          current.tag === markerLine.tag;
-        if (!sameTagPid) break;
+    const before: ParsedLine[] = [];
+    let foreignRun = 0;
+    for (let k = marker - 1; k >= 0 && before.length < 60; k -= 1) {
+      const prev = lines[k] as ParsedLine;
+      if (isForeign(prev)) {
+        foreignRun += 1;
+        if (foreignRun > MAX_INTERLEAVED_FOREIGN_LINES) break;
+        continue;
       }
+      if (!isNativeishMessage(prev.message) && !sameTagPid(prev)) break;
+      foreignRun = 0;
+      before.push(prev);
+    }
+    before.reverse();
+
+    const block: ParsedLine[] = [...before, markerLine];
+    foreignRun = 0;
+    for (let k = marker + 1; k < lines.length && block.length < 200; k += 1) {
+      const current = lines[k] as ParsedLine;
+      if (isForeign(current)) {
+        foreignRun += 1;
+        if (foreignRun > MAX_INTERLEAVED_FOREIGN_LINES) break;
+        continue;
+      }
+      if (!isNativeishMessage(current.message) && !sameTagPid(current)) break;
+      foreignRun = 0;
       block.push(current);
     }
 
-    let processName: string | undefined;
+    const processName = findNativeProcessName(block);
     let pid: number | undefined;
     let exception: string | undefined;
     let backtraceStart = -1;
@@ -330,25 +426,6 @@ function extractNativeCrash(lines: ParsedLine[], packageName?: string): CrashRep
           /\bpid:\s*(\d+)/.exec(msg) ??
           /(?:^|[\s,])pid\s+(\d+)\b/.exec(msg);
         if (pidMatch && pidMatch[1]) pid = Number.parseInt(pidMatch[1], 10);
-      }
-      if (!processName) {
-        const nameMatch = /\bname:\s*([^\s,]+)/.exec(msg);
-        if (nameMatch && nameMatch[1]) {
-          processName = nameMatch[1].trim();
-        } else {
-          const arrowMatch = />>>\s*([^<]+?)\s*<<</.exec(msg);
-          if (arrowMatch && arrowMatch[1]) {
-            processName = arrowMatch[1].trim();
-          } else {
-            const tidMatch = /in tid \d+ \(([^)]+)\)/.exec(msg);
-            if (tidMatch && tidMatch[1]) {
-              processName = tidMatch[1].trim();
-            } else {
-              const cmdMatch = /^Cmdline:\s*(\S+)/i.exec(msg);
-              if (cmdMatch && cmdMatch[1]) processName = cmdMatch[1];
-            }
-          }
-        }
       }
       if (!exception) {
         const sigMatch =
@@ -379,7 +456,7 @@ function extractNativeCrash(lines: ParsedLine[], packageName?: string): CrashRep
     if (packageName !== undefined) {
       const matches = processName
         ? processMatchesPackage(processName, packageName)
-        : block.some((entry) => entry.message.includes(packageName));
+        : block.some((entry) => mentionsPackage?.test(entry.message) === true);
       if (!matches) continue;
     }
 
@@ -391,23 +468,37 @@ function extractNativeCrash(lines: ParsedLine[], packageName?: string): CrashRep
       .join("\n")
       .trim();
 
-    return buildCrashReport({
-      timestamp,
-      ...(processName ? { processName } : {}),
-      ...(pid !== undefined ? { pid } : {}),
-      exception,
-      stackTrace,
-      ...(packageName !== undefined ? { packageName } : {}),
-    });
+    return {
+      report: buildCrashReport({
+        timestamp,
+        ...(processName ? { processName } : {}),
+        ...(pid !== undefined ? { pid } : {}),
+        exception,
+        stackTrace,
+        ...(packageName !== undefined ? { packageName } : {}),
+      }),
+      lineIndex: marker,
+    };
   }
   return null;
 }
 
+/**
+ * Return the most recent crash in the log: the latest Java (`FATAL EXCEPTION`)
+ * crash and the latest native crash are compared by timestamp (falling back
+ * to their position in the log), so an older Java crash never hides a newer
+ * native one.
+ */
 export function extractLatestCrash(stdout: string, packageName?: string): CrashReport | null {
   const lines = stdout.split(/\r?\n/).map(parseAnyLine);
-  const crashes = extractAndroidRuntimeCrashes(lines, packageName);
-  if (crashes.length > 0) return crashes[crashes.length - 1] as CrashReport;
-  return extractNativeCrash(lines, packageName);
+  const javaCrashes = extractAndroidRuntimeCrashes(lines, packageName);
+  const java = javaCrashes.length > 0 ? javaCrashes[javaCrashes.length - 1] : undefined;
+  const native = extractNativeCrash(lines, packageName);
+  if (!java) return native?.report ?? null;
+  if (!native) return java.report;
+  const order = compareLogTimestamps(java.report.timestamp, native.report.timestamp);
+  if (order !== 0) return order > 0 ? java.report : native.report;
+  return java.lineIndex >= native.lineIndex ? java.report : native.report;
 }
 
 function validateLogLevel(level: string | undefined): LogcatEntry["level"] {
@@ -426,6 +517,30 @@ function validateLogBuffer(buffer: string | undefined): "main" | "crash" | "all"
   return value;
 }
 
+/** Lines fetched when no `tail` is given, so a full ring buffer is never dumped by default. */
+const DEFAULT_LOGCAT_TAIL = 2000;
+
+const LOGCAT_SINCE_TIME_RE =
+  /^(?:\d{4}-)?\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,9})?$|^\d+(?:\.\d{1,9})?$/;
+
+/**
+ * Validate a logcat `-T` start time: `MM-DD hh:mm:ss[.mmm]`,
+ * `YYYY-MM-DD hh:mm:ss[.mmm]` or epoch seconds `sssss[.mmm]`. A bare integer
+ * would be read by logcat as a line count, so epoch seconds always get a
+ * fractional part.
+ */
+function validateSinceTime(sinceTime: string | undefined): string | undefined {
+  if (sinceTime === undefined) return undefined;
+  const value = typeof sinceTime === "string" ? sinceTime.trim() : "";
+  if (!LOGCAT_SINCE_TIME_RE.test(value)) {
+    throw new AndroidPanelError(
+      "INVALID_ARGUMENT",
+      "sinceTime must be 'MM-DD hh:mm:ss.mmm', 'YYYY-MM-DD hh:mm:ss.mmm' or epoch seconds",
+    );
+  }
+  return /^\d+$/.test(value) ? `${value}.0` : value;
+}
+
 export async function fetchLogcat(
   adb: AdbClient,
   serial: string,
@@ -436,6 +551,8 @@ export async function fetchLogcat(
     filter?: string;
     tail?: number;
     buffer?: "main" | "crash" | "all";
+    /** Only entries at or after this time (logcat `-T`); see {@link validateSinceTime}. */
+    sinceTime?: string;
     signal?: AbortSignal;
   } = {},
 ): Promise<{ entries: LogcatEntry[]; text: string; pid?: number; processRunning?: boolean }> {
@@ -444,6 +561,7 @@ export async function fetchLogcat(
     opts.packageName !== undefined ? validatePackageName(opts.packageName) : undefined;
   const level = validateLogLevel(opts.level);
   const buffer = validateLogBuffer(opts.buffer);
+  const sinceTime = validateSinceTime(opts.sinceTime);
   const filter = opts.filter?.trim();
 
   let pid: number | undefined = opts.pid;
@@ -480,9 +598,9 @@ export async function fetchLogcat(
   const tail =
     opts.tail !== undefined && Number.isFinite(opts.tail)
       ? Math.max(1, Math.min(5000, Math.floor(opts.tail)))
-      : undefined;
-  const fetchTail =
-    tail !== undefined ? (pid !== undefined ? Math.min(5000, tail * 5) : tail) : undefined;
+      : DEFAULT_LOGCAT_TAIL;
+  // Client-side filters drop lines, so over-fetch when filtering by PID.
+  const fetchTail = pid !== undefined ? Math.min(5000, tail * 5) : tail;
 
   const args = ["logcat", "-d", "-v", "threadtime"];
   if (buffer === "all") {
@@ -490,7 +608,10 @@ export async function fetchLogcat(
   } else {
     args.push("-b", buffer);
   }
-  if (fetchTail !== undefined) args.push("-t", String(fetchTail));
+  // `-t` and `-T` set the same start point (the last one wins), so with a
+  // start time the line limit is applied client-side below.
+  if (sinceTime !== undefined) args.push("-T", sinceTime);
+  else args.push("-t", String(fetchTail));
 
   const result = await adb.exec(args, {
     serial,
@@ -512,11 +633,9 @@ export async function fetchLogcat(
   if (pid !== undefined) {
     entries = entries.filter((entry) => entry.pid === pid);
   } else if (packageName !== undefined) {
+    const mentionsPackage = packageMentionRegExp(packageName);
     entries = entries.filter(
-      (entry) =>
-        entry.tag.includes(packageName) ||
-        entry.message.includes(packageName) ||
-        entry.raw.includes(packageName),
+      (entry) => mentionsPackage.test(entry.tag) || mentionsPackage.test(entry.message),
     );
   }
   if (level !== "V") {
@@ -529,7 +648,7 @@ export async function fetchLogcat(
       `${entry.tag} ${entry.message}`.toLowerCase().includes(needle),
     );
   }
-  if (tail !== undefined && entries.length > tail) {
+  if (entries.length > tail) {
     entries = entries.slice(-tail);
   }
 
@@ -545,18 +664,29 @@ export async function fetchLogcat(
 export async function fetchLatestCrash(
   adb: AdbClient,
   serial: string,
-  opts: { packageName?: string; signal?: AbortSignal } = {},
+  opts: {
+    packageName?: string;
+    /** Only consider crashes logged at or after this time (logcat `-T`). */
+    sinceTime?: string;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<CrashReport | null> {
   const signal = opts.signal;
   const packageName =
     opts.packageName !== undefined ? validatePackageName(opts.packageName) : undefined;
+  const sinceTime = validateSinceTime(opts.sinceTime);
+  const range = (lines: number): string[] =>
+    sinceTime !== undefined ? ["-T", sinceTime] : ["-t", String(lines)];
 
-  const crashResult = await adb.exec(["logcat", "-d", "-b", "crash", "-v", "threadtime"], {
-    serial,
-    timeoutMs: 10_000,
-    maxOutputBytes: 4 * 1024 * 1024,
-    signal,
-  });
+  const crashResult = await adb.exec(
+    ["logcat", "-d", "-b", "crash", "-v", "threadtime", ...range(DEFAULT_LOGCAT_TAIL)],
+    {
+      serial,
+      timeoutMs: 10_000,
+      maxOutputBytes: 4 * 1024 * 1024,
+      signal,
+    },
+  );
   if (crashResult.aborted) {
     throw new AndroidPanelError("OPERATION_CANCELLED", "Fetch crash log cancelled");
   }
@@ -566,7 +696,7 @@ export async function fetchLatestCrash(
   }
 
   const mainResult = await adb.exec(
-    ["logcat", "-d", "-b", "main", "-v", "threadtime", "-t", "3000"],
+    ["logcat", "-d", "-b", "main", "-v", "threadtime", ...range(3000)],
     {
       serial,
       timeoutMs: 15_000,

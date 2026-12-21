@@ -5,6 +5,18 @@ import type { AdbClient } from "./client";
 
 const UI_DUMP_PATH_PREFIX = "/data/local/tmp/opencode_ui_";
 const MAX_XML_BYTES = 4 * 1024 * 1024;
+/**
+ * `uiautomator dump` waits up to 10 s for the UI to go idle (and reports
+ * "could not get idle state" itself when it doesn't), plus app_process start-up
+ * time, so each attempt gets slightly longer than that.
+ */
+const DUMP_ATTEMPT_TIMEOUT_MS = 12_000;
+/**
+ * Matches only our own dumps (their command line contains the output path),
+ * never another tool's uiautomator. The bracket keeps the pattern from
+ * matching the `sh -c "pkill …"` wrapper that runs it.
+ */
+const OWN_DUMP_PROCESS_PATTERN = "[o]pencode_ui_";
 
 async function removeRemoteFile(adb: AdbClient, serial: string, remotePath: string): Promise<void> {
   try {
@@ -14,9 +26,14 @@ async function removeRemoteFile(adb: AdbClient, serial: string, remotePath: stri
   }
 }
 
+/**
+ * Kill stale `uiautomator dump` processes left behind by our own earlier
+ * (timed-out) attempts; a lingering one keeps the UiAutomation connection
+ * registered and makes every later dump fail.
+ */
 async function cleanupStaleUiAutomator(adb: AdbClient, serial: string): Promise<void> {
   try {
-    await adb.shell(serial, ["pkill", "-f", "com.android.commands.uiautomator"], {
+    await adb.shell(serial, ["pkill", "-f", OWN_DUMP_PROCESS_PATTERN], {
       timeoutMs: 2_000,
     });
   } catch {
@@ -65,15 +82,14 @@ export async function dumpUiHierarchyXml(
   if (signal?.aborted) {
     throw new AndroidPanelError("OPERATION_CANCELLED", "UI hierarchy dump cancelled");
   }
+  // The random nonce makes the path unique per dump, so there is no stale file
+  // to delete up front; the `finally` below removes it afterwards.
   const nonce = `${Date.now().toString(36)}_${randomBytes(6).toString("hex")}`;
   const remotePath = `${UI_DUMP_PATH_PREFIX}${nonce}.xml`;
 
-  // Never read a stale file: remove any pre-existing file first.
-  await removeRemoteFile(adb, serial, remotePath);
-
   let compressed = false;
   try {
-    const first = await runDumpAttempt(adb, serial, [remotePath], 4_000, signal);
+    const first = await runDumpAttempt(adb, serial, [remotePath], DUMP_ATTEMPT_TIMEOUT_MS, signal);
     if (!first.ok) {
       await cleanupStaleUiAutomator(adb, serial);
       await sleep(250, signal);
@@ -81,7 +97,7 @@ export async function dumpUiHierarchyXml(
         adb,
         serial,
         ["--compressed", remotePath],
-        5_000,
+        DUMP_ATTEMPT_TIMEOUT_MS,
         signal,
       );
       if (!second.ok) {

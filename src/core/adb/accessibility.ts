@@ -473,6 +473,12 @@ function formatMarkLine(mark: UiMark): string {
   if (desc && node.text.trim() && desc !== node.text.trim()) {
     line += ` desc="${truncateLabel(sanitizeLabel(desc), 60)}"`;
   }
+  // State the agent needs to reason about toggles, tabs, focus and secrets.
+  if (node.checkable) line += node.checked ? " checked" : " unchecked";
+  else if (node.checked) line += " checked";
+  if (node.selected) line += " selected";
+  if (node.focused) line += " focused";
+  if (node.password) line += " password";
   return line;
 }
 
@@ -588,29 +594,31 @@ export class SnapshotStore {
         "UI snapshot is missing or stale; take a fresh snapshot",
       );
     }
-    const needle = text.trim().toLowerCase();
+    const normalize = (value: string) => value.replace(/\s+/g, " ").trim().toLowerCase();
+    const needle = normalize(text);
     let best: UiMark | null = null;
+    let bestRank = Number.POSITIVE_INFINITY;
     let bestArea = Number.POSITIVE_INFINITY;
-    let bestExact = false;
 
+    // Match quality wins first (exact < prefix < substring), so "Continue" is
+    // never beaten by a smaller "Continue anyway"; area only breaks ties.
     for (const mark of cache.marks.values()) {
-      const fields = [mark.node.text.trim(), mark.node.desc.trim()]
-        .filter((field) => field.length > 0)
-        .map((field) => field.toLowerCase());
+      const fields = [mark.node.text, mark.node.desc]
+        .map(normalize)
+        .filter((field) => field.length > 0);
       if (fields.length === 0) continue;
-      const exact = fields.some((field) => field === needle);
-      if (!exact && !fields.some((field) => field.includes(needle))) continue;
+      let rank: number;
+      if (fields.some((field) => field === needle)) rank = 0;
+      else if (fields.some((field) => field.startsWith(needle))) rank = 1;
+      else if (fields.some((field) => field.includes(needle))) rank = 2;
+      else continue;
       const bounds = mark.node.bounds;
       const area =
         Math.max(0, bounds.x2 - bounds.x1) * Math.max(0, bounds.y2 - bounds.y1);
-      if (
-        best === null ||
-        area < bestArea ||
-        (area === bestArea && exact && !bestExact)
-      ) {
+      if (best === null || rank < bestRank || (rank === bestRank && area < bestArea)) {
         best = mark;
+        bestRank = rank;
         bestArea = area;
-        bestExact = exact;
       }
     }
 

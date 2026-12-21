@@ -130,11 +130,22 @@ export async function applyFormFactor(
   );
   adb.assertSuccess(sizeResult, "Set display size");
   if (validDensity !== undefined) {
-    const densityResult = await adb.shell(serial, ["wm", "density", String(validDensity)], {
-      timeoutMs: 10_000,
-      signal,
-    });
-    adb.assertSuccess(densityResult, "Set display density");
+    try {
+      const densityResult = await adb.shell(serial, ["wm", "density", String(validDensity)], {
+        timeoutMs: 10_000,
+        signal,
+      });
+      adb.assertSuccess(densityResult, "Set display density");
+    } catch (err) {
+      // Don't leave the device on the new size with its old density. The
+      // rollback deliberately ignores `signal` so it also runs on cancellation.
+      try {
+        await adb.shell(serial, ["wm", "size", "reset"], { timeoutMs: 10_000 });
+      } catch {
+        // Best effort: the original error is what the caller needs to see.
+      }
+      throw err;
+    }
   }
   await sleep(250, signal);
   const metadata = await fetchDeviceMetadata(adb, serial, { signal });
