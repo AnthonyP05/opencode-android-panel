@@ -19,7 +19,7 @@ type MenuAction =
 
 type AttachChoice =
   | { kind: "device"; deviceId: string; serial: string; name: string }
-  | { kind: "avd"; avdName: string; boot: boolean; name: string };
+  | { kind: "avd"; avdName: string; avdId?: string; boot: boolean; name: string };
 
 type InstallChoice =
   | { kind: "latest"; relativePath: string }
@@ -347,17 +347,35 @@ export default Plugin.define({
       },
     });
 
+    /**
+     * The session the footer and commands are about: the open session, or the
+     * last one opened while none is. Opening another session clears what the
+     * footer showed for the previous one and loads the new one's state.
+     */
     function activeSessionID(): string {
-      const route = context.ui.router.current();
-      if (route.type === "session") {
-        if (state.lastSessionID !== route.sessionID) {
-          setState((draft) => {
-            draft.lastSessionID = route.sessionID;
-          });
-        }
+      let route: ReturnType<typeof context.ui.router.current> | undefined;
+      try {
+        route = context.ui.router.current();
+      } catch {
+        route = undefined;
+      }
+      if (route?.type === "session") {
+        if (state.lastSessionID !== route.sessionID) switchSession(route.sessionID);
         return route.sessionID;
       }
       return state.lastSessionID;
+    }
+
+    function switchSession(sessionID: string): void {
+      setState((draft) => {
+        draft.lastSessionID = sessionID;
+        draft.attachedName = "";
+        draft.deviceCount = 0;
+        draft.crashCount = 0;
+        draft.activeFormFactor = "native";
+        draft.busy = false;
+      });
+      void refreshState(sessionID);
     }
 
     function requireSession(): string | undefined {
@@ -390,6 +408,10 @@ export default Plugin.define({
     }
 
     function applyPanel(sessionID: string, panel: Record<string, any>): void {
+      // A reply or event about a session that is no longer the active one (the
+      // user switched while it was on its way) must not take over the footer.
+      const active = activeSessionID();
+      if (!active || (sessionID && sessionID !== active)) return;
       const hasDeviceField = "device" in panel;
       const attached = typeof panel.attached === "boolean" ? panel.attached : Boolean(panel.device);
       const nextName = attached ? deviceDisplayName(panel.device) : "";
@@ -410,7 +432,6 @@ export default Plugin.define({
         } else if ("latestCrash" in panel) {
           draft.crashCount = panel.latestCrash ? Math.max(1, draft.crashCount) : 0;
         }
-        if (sessionID) draft.lastSessionID = sessionID;
       });
     }
 
@@ -429,25 +450,22 @@ export default Plugin.define({
       const panel = unwrapPanel(res);
       if (panel) {
         applyPanel(sessionID, panel);
-      } else if (fallbackName) {
+      } else if (fallbackName && sessionID === activeSessionID()) {
         setState((draft) => {
           draft.attachedName = fallbackName;
-          draft.lastSessionID = sessionID;
         });
       }
       void refreshState(sessionID);
     }
 
+    /**
+     * Whether an event is about the active session. With no session open (and
+     * none opened before) nothing is: an event never makes some other client's
+     * session the one this footer follows.
+     */
     function eventSessionRelevant(sessionID: string | undefined): boolean {
       const active = activeSessionID();
-      if (!active) {
-        if (sessionID) {
-          setState((draft) => {
-            draft.lastSessionID = sessionID;
-          });
-        }
-        return true;
-      }
+      if (!active) return false;
       return !sessionID || sessionID === active;
     }
 
@@ -514,9 +532,13 @@ export default Plugin.define({
         if (asString(avd.abi)) details.push(asString(avd.abi)!);
         if (asString(avd.deviceProfile)) details.push(asString(avd.deviceProfile)!);
         if (Boolean(avd.protected)) details.push("protected (read-only for agents)");
+        const avdId = asString(avd.id);
+        const source = asString(avd.source);
+        if (source === "desktop") details.push("on the Desktop");
         options.push({
           title: `Boot AVD: ${avdName}`,
-          value: { kind: "avd", avdName, boot: true, name: avdName },
+          // The id picks this very AVD when the server and a Desktop both have one by this name.
+          value: { kind: "avd", avdName, ...(avdId ? { avdId } : {}), boot: true, name: avdName },
           description: details.join(" · ") || "Stopped AVD",
           category: "Stopped AVDs",
           disabled: avdState === "booting",
@@ -551,6 +573,8 @@ export default Plugin.define({
               }, rpcOptions())
             : await rpc.attach({
                 sessionID,
+                // An AVD id as deviceId wins over avdName, which stays for the activity label.
+                ...(choice.avdId ? { deviceId: choice.avdId } : {}),
                 avdName: choice.avdName,
                 boot: choice.boot,
               }, rpcOptions());
@@ -1276,11 +1300,25 @@ export default Plugin.define({
       ],
     }));
 
-    // Populate the footer immediately when the plugin loads inside a session.
+    // Populate the footer immediately when the plugin loads inside a session
+    // (opening a session the footer did not follow already loads it).
+    const previousSession = state.lastSessionID;
     const initialSession = activeSessionID();
-    if (initialSession) void refreshState(initialSession);
+    if (initialSession && initialSession === previousSession) void refreshState(initialSession);
+
+    // The router has no change event: look for a session switch once a second
+    // (a local read) so the footer never shows the previous session's device.
+    const sessionWatch = setInterval(() => {
+      try {
+        activeSessionID();
+      } catch {
+        // Ignore router errors; the next tick looks again.
+      }
+    }, 1000);
+    (sessionWatch as { unref?: () => void }).unref?.();
 
     return () => {
+      clearInterval(sessionWatch);
       try {
         disposeSlot();
       } catch {

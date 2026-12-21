@@ -156,6 +156,9 @@ export const AndroidPanelRpc = Rpc.define({
           sessionID: { type: "string" },
           recordFilmstrip: { type: "boolean" },
           label: { type: "string" },
+          // Defaults to "png"; "jpeg" and maxWidth need ffmpeg on the server.
+          format: { type: "string", enum: ["png", "jpeg"] },
+          maxWidth: { type: "number" },
         },
         required: ["sessionID"],
         additionalProperties: true,
@@ -184,6 +187,7 @@ export const AndroidPanelRpc = Rpc.define({
         type: "object",
         properties: {
           sessionID: { type: "string" },
+          // Defaults to "get" when entryId is given, otherwise to "list".
           action: { type: "string" },
           entryId: { type: "string" },
           // Defaults to false for "list"; "get" always returns the entry's data.
@@ -202,6 +206,7 @@ export const AndroidPanelRpc = Rpc.define({
         properties: {
           sessionID: { type: "string" },
           action: { type: "string" },
+          // Optional when avdId is given; must name the same AVD when both are.
           name: { type: "string" },
           // Disambiguate same-named AVDs on the server and on Desktop bridges.
           avdId: { type: "string" },
@@ -297,6 +302,8 @@ export const AndroidPanelRpc = Rpc.define({
           tools: ANY_OBJECT,
           devices: { type: "array", items: ANY_OBJECT },
           avds: { type: "array", items: ANY_OBJECT },
+          // What the bridge supports beyond the base protocol, e.g. "input.batch".
+          capabilities: { type: "array", items: { type: "string" } },
         },
         required: ["bridgeId", "platform"],
         additionalProperties: true,
@@ -326,6 +333,9 @@ export const AndroidPanelRpc = Rpc.define({
         properties: {
           bridgeId: { type: "string" },
           bridgeToken: { type: "string" },
+          // The bridge means to return (a window reload): hold its device leases
+          // for the reconnect grace window instead of releasing them at once.
+          keepLeases: { type: "boolean" },
         },
         required: ["bridgeId", "bridgeToken"],
         additionalProperties: false,
@@ -389,6 +399,20 @@ export const AndroidPanelRpc = Rpc.define({
           kind: { type: "string" },
         },
         required: ["bridgeId", "bridgeToken", "kind"],
+        additionalProperties: true,
+      },
+      output: ANY_OBJECT,
+      errors: COMMON_ERRORS,
+    },
+    // The plugin's last 100 diagnostic events (attach/detach, bridge lifecycle,
+    // display changes, stream tier changes, failed calls by error code).
+    diagnostics: {
+      input: {
+        type: "object",
+        properties: {
+          // Return only events recorded after this sequence number.
+          sinceSeq: { type: "number" },
+        },
         additionalProperties: true,
       },
       output: ANY_OBJECT,

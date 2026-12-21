@@ -51,6 +51,15 @@ function asStringArray(v: unknown): string[] {
   return v.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim());
 }
 
+/**
+ * A list option that may also be written as one bare string: `"Pixel 8*"` means
+ * `["Pixel 8*"]`. Dropping it to `[]` would silently switch a protection off.
+ */
+function asStringList(v: unknown): string[] {
+  if (typeof v === "string") return v.trim().length > 0 ? [v.trim()] : [];
+  return asStringArray(v);
+}
+
 function asBool(v: unknown, fallback: boolean): boolean {
   return typeof v === "boolean" ? v : fallback;
 }
@@ -91,10 +100,10 @@ export function resolvePluginOptions(raw: unknown): ResolvedPluginOptions {
     aaptPath: asString(obj.aaptPath),
     aapt2Path: asString(obj.aapt2Path),
 
-    protectedSerials: asStringArray(obj.protectedSerials),
-    protectedModels: asStringArray(obj.protectedModels),
-    protectedAvds: asStringArray(obj.protectedAvds),
-    allowedSerials: asStringArray(obj.allowedSerials),
+    protectedSerials: asStringList(obj.protectedSerials),
+    protectedModels: asStringList(obj.protectedModels),
+    protectedAvds: asStringList(obj.protectedAvds),
+    allowedSerials: asStringList(obj.allowedSerials),
     allowProtectedAgent: asBool(obj.allowProtectedAgent, false),
 
     stream: {
@@ -102,7 +111,7 @@ export function resolvePluginOptions(raw: unknown): ResolvedPluginOptions {
       jpegQuality: asInt(stream.jpegQuality, 5, 2, 20),
       maxFrameBytes: asInt(stream.maxFrameBytes, 262_144, 32_768, 2_097_152),
       localMaxFps: asInt(stream.localMaxFps, 20, 1, 30),
-      remoteMaxFps: asInt(stream.remoteMaxFps, 12, 1, 24),
+      remoteMaxFps: asInt(stream.remoteMaxFps, 20, 1, 24),
       idleFps: asInt(stream.idleFps, 1, 1, 5),
       captureIdleStopMs: asInt(stream.captureIdleStopMs, 15_000, 2_000, 300_000),
       localWs: asBool(stream.localWs, true),

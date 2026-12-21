@@ -4,6 +4,7 @@ import { Plugin, Skill } from "@opencode/plugin";
 import { resolvePluginOptions } from "./options";
 import { AndroidPanelRpc } from "./rpc";
 import { AndroidService, type AndroidPanelEventName } from "./core/android-service";
+import type { DiagnosticEvent } from "./types";
 import { registerAndroidTools } from "./tools/index";
 import { AndroidPanelError, isAndroidPanelError } from "./util/errors";
 import { shortHash } from "./util/hash";
@@ -72,6 +73,54 @@ function rpcError(
   throw err;
 }
 
+/** Diagnostic lines written to the host log per window before the rest is held back. */
+const LOG_BURST = 20;
+const LOG_WINDOW_MS = 10_000;
+
+/**
+ * Writes diagnostic events to the host's logger, when this OpenCode version
+ * hands plugins one (`ctx.logger`). Each line carries the event's structured
+ * code. Past `LOG_BURST` lines per window the rest is counted, not written.
+ */
+function diagnosticsLogger(ctx: unknown): ((event: DiagnosticEvent) => void) | undefined {
+  const logger = (ctx as { logger?: unknown } | null)?.logger;
+  if (!logger || typeof logger !== "object") return undefined;
+  const methods = logger as Record<string, unknown>;
+  const write = (level: "info" | "warn", message: string, data: Record<string, unknown>): void => {
+    const method = [methods[level], methods.info, methods.log].find((fn) => typeof fn === "function");
+    if (typeof method !== "function") return;
+    try {
+      method.call(logger, message, data);
+    } catch {
+      // Logging must never break the plugin.
+    }
+  };
+  let windowStart = 0;
+  let written = 0;
+  let heldBack = 0;
+  return (event) => {
+    const now = Date.now();
+    if (now - windowStart >= LOG_WINDOW_MS) {
+      if (heldBack > 0) write("info", "android-panel diagnostics held back", { count: heldBack });
+      windowStart = now;
+      written = 0;
+      heldBack = 0;
+    }
+    if (written >= LOG_BURST) {
+      heldBack += 1;
+      return;
+    }
+    written += 1;
+    const { seq: _seq, at: _at, count: _count, kind, ...data } = event;
+    const failure = kind.endsWith(".error") || kind === "bridge.expire" || kind === "bridge.gone";
+    write(
+      failure ? "warn" : "info",
+      `android-panel ${kind}${event.code ? ` ${event.code}` : ""}`,
+      { kind, ...data },
+    );
+  };
+}
+
 export default Plugin.define({
   id: "opencode-android-panel",
   async setup(ctx) {
@@ -95,13 +144,30 @@ export default Plugin.define({
     let emitRpcEvent: ((name: AndroidPanelEventName, data: Record<string, unknown>) => void) | null =
       null;
 
+    const logDiagnostic = diagnosticsLogger(ctx);
     const service = new AndroidService({
       options,
       workspaceDir,
       emitEvent: (name, data) => {
         emitRpcEvent?.(name, data);
       },
+      ...(logDiagnostic ? { onDiagnostic: logDiagnostic } : {}),
     });
+
+    /** Answers a failed RPC call, noting the failure and its code in the diagnostics. */
+    const fail = (
+      method: string,
+      input: unknown,
+      context: { error: (...args: any[]) => any },
+      err: unknown,
+    ): unknown => {
+      // A refused bridge is already recorded by the registry, with its reason.
+      if (!(isAndroidPanelError(err) && err.code === "BRIDGE_UNAUTHORIZED")) {
+        const sessionID = optString(asRecord(input), "sessionID");
+        service.recordError("rpc.error", err, { method, ...(sessionID ? { sessionID } : {}) });
+      }
+      return rpcError(context, err);
+    };
 
     // Disposers of what setup registered so far; run in reverse order on teardown
     // and when setup fails part-way.
@@ -141,7 +207,7 @@ export default Plugin.define({
             const sessionID = requireString(rec, "sessionID");
             return await service.getSessionState(sessionID);
           } catch (err) {
-            return rpcError(context, err);
+            return fail("state", input, context, err);
           }
         },
 
@@ -152,7 +218,7 @@ export default Plugin.define({
             const refresh = optBool(rec, "refresh") === true;
             return await service.listDevices(sessionID, refresh);
           } catch (err) {
-            return rpcError(context, err);
+            return fail("devices", input, context, err);
           }
         },
 
@@ -176,7 +242,7 @@ export default Plugin.define({
               context.signal,
             );
           } catch (err) {
-            return rpcError(context, err);
+            return fail("attach", input, context, err);
           }
         },
 
@@ -186,7 +252,7 @@ export default Plugin.define({
             const sessionID = requireString(rec, "sessionID");
             return await service.detach(sessionID);
           } catch (err) {
-            return rpcError(context, err);
+            return fail("detach", input, context, err);
           }
         },
 
@@ -197,7 +263,7 @@ export default Plugin.define({
             const enabled = requireBool(rec, "enabled");
             return await service.setAgentAccess(sessionID, enabled);
           } catch (err) {
-            return rpcError(context, err);
+            return fail("setAgentAccess", input, context, err);
           }
         },
 
@@ -209,7 +275,7 @@ export default Plugin.define({
             const preferLocalWs = optBool(rec, "preferLocalWs") === true;
             return await service.viewerOpen(sessionID, viewerId, preferLocalWs);
           } catch (err) {
-            return rpcError(context, err);
+            return fail("viewerOpen", input, context, err);
           }
         },
 
@@ -220,7 +286,7 @@ export default Plugin.define({
             const viewerId = requireString(rec, "viewerId");
             return await service.viewerHeartbeat(sessionID, viewerId);
           } catch (err) {
-            return rpcError(context, err);
+            return fail("viewerHeartbeat", input, context, err);
           }
         },
 
@@ -231,7 +297,7 @@ export default Plugin.define({
             const viewerId = requireString(rec, "viewerId");
             return await service.viewerClose(sessionID, viewerId);
           } catch (err) {
-            return rpcError(context, err);
+            return fail("viewerClose", input, context, err);
           }
         },
 
@@ -249,7 +315,7 @@ export default Plugin.define({
               signal: context.signal,
             });
           } catch (err) {
-            return rpcError(context, err);
+            return fail("getFrame", input, context, err);
           }
         },
 
@@ -265,7 +331,7 @@ export default Plugin.define({
               context.signal,
             );
           } catch (err) {
-            return rpcError(context, err);
+            return fail("action", input, context, err);
           }
         },
 
@@ -275,24 +341,31 @@ export default Plugin.define({
             const sessionID = requireString(rec, "sessionID");
             const recordFilmstrip = optBool(rec, "recordFilmstrip");
             const label = optString(rec, "label");
+            const format = optString(rec, "format");
+            if (format !== undefined && format !== "png" && format !== "jpeg") {
+              throw new AndroidPanelError("INVALID_ARGUMENT", "format must be png or jpeg");
+            }
+            const maxWidth = optNumber(rec, "maxWidth");
             const shot = await service.takeScreenshot(sessionID, "human", {
               ...(recordFilmstrip !== undefined ? { recordFilmstrip } : {}),
               ...(label ? { label } : {}),
+              ...(format ? { format } : {}),
+              ...(maxWidth !== undefined ? { maxWidth } : {}),
               signal: context.signal,
             });
             const state = await service.getSessionState(sessionID);
             const display = state.device?.metadata?.display;
             const capturedAt = Date.now();
-            // A single base64 copy of the PNG, inside `frame` (screenshots run to MBs).
+            // A single base64 copy of the image, inside `frame` (screenshots run to MBs).
             const frame = {
               seq: 0,
               etag: shortHash(shot.base64),
-              mime: "image/png",
+              mime: shot.mime,
               dataBase64: shot.base64,
               width: shot.width,
               height: shot.height,
-              deviceWidth: display?.width ?? shot.width,
-              deviceHeight: display?.height ?? shot.height,
+              deviceWidth: display?.width ?? shot.sourceWidth,
+              deviceHeight: display?.height ?? shot.sourceHeight,
               rotation: display?.rotation ?? 0,
               capturedAt,
               backend: "screencap-png",
@@ -304,10 +377,11 @@ export default Plugin.define({
               deviceName: shot.deviceName,
               serial: shot.serial,
               ...(shot.foreground ? { foreground: shot.foreground } : {}),
+              ...(shot.note ? { note: shot.note } : {}),
               filmstripCount: state.filmstripCount,
             };
           } catch (err) {
-            return rpcError(context, err);
+            return fail("screenshot", input, context, err);
           }
         },
 
@@ -331,7 +405,7 @@ export default Plugin.define({
               context.signal,
             );
           } catch (err) {
-            return rpcError(context, err);
+            return fail("formFactor", input, context, err);
           }
         },
 
@@ -352,7 +426,7 @@ export default Plugin.define({
               actor: "human",
             });
           } catch (err) {
-            return rpcError(context, err);
+            return fail("filmstrip", input, context, err);
           }
         },
 
@@ -368,7 +442,7 @@ export default Plugin.define({
               context.signal,
             );
           } catch (err) {
-            return rpcError(context, err);
+            return fail("avd", input, context, err);
           }
         },
 
@@ -384,7 +458,7 @@ export default Plugin.define({
               context.signal,
             );
           } catch (err) {
-            return rpcError(context, err);
+            return fail("wireless", input, context, err);
           }
         },
 
@@ -400,7 +474,7 @@ export default Plugin.define({
               context.signal,
             );
           } catch (err) {
-            return rpcError(context, err);
+            return fail("apk", input, context, err);
           }
         },
 
@@ -410,7 +484,7 @@ export default Plugin.define({
             const sessionID = requireString(rec, "sessionID");
             return await service.logcatAction(sessionID, "human", rec, context.signal);
           } catch (err) {
-            return rpcError(context, err);
+            return fail("logcat", input, context, err);
           }
         },
 
@@ -431,7 +505,7 @@ export default Plugin.define({
                 : {}),
             });
           } catch (err) {
-            return rpcError(context, err);
+            return fail("setSettings", input, context, err);
           }
         },
 
@@ -446,6 +520,7 @@ export default Plugin.define({
               : undefined;
             const devices = optArray(rec, "devices");
             const avds = optArray(rec, "avds");
+            const capabilities = optStringArray(rec, "capabilities");
             const bridgeToken = optString(rec, "bridgeToken");
             return service.bridgeRegister({
               bridgeId,
@@ -455,9 +530,10 @@ export default Plugin.define({
               ...(tools ? { tools } : {}),
               ...(devices ? { devices } : {}),
               ...(avds ? { avds } : {}),
+              ...(capabilities ? { capabilities } : {}),
             });
           } catch (err) {
-            return rpcError(context, err);
+            return fail("bridgeRegister", input, context, err);
           }
         },
 
@@ -477,7 +553,7 @@ export default Plugin.define({
               ...(avds ? { avds } : {}),
             });
           } catch (err) {
-            return rpcError(context, err);
+            return fail("bridgeHeartbeat", input, context, err);
           }
         },
 
@@ -486,9 +562,10 @@ export default Plugin.define({
             const rec = asRecord(input);
             const bridgeId = requireString(rec, "bridgeId");
             const bridgeToken = requireString(rec, "bridgeToken");
-            return service.bridgeUnregister({ bridgeId, bridgeToken });
+            const keepLeases = optBool(rec, "keepLeases") === true;
+            return service.bridgeUnregister({ bridgeId, bridgeToken, keepLeases });
           } catch (err) {
-            return rpcError(context, err);
+            return fail("bridgeUnregister", input, context, err);
           }
         },
 
@@ -507,7 +584,7 @@ export default Plugin.define({
               context.signal,
             );
           } catch (err) {
-            return rpcError(context, err);
+            return fail("bridgeCommandPoll", input, context, err);
           }
         },
 
@@ -543,7 +620,7 @@ export default Plugin.define({
                 : {}),
             });
           } catch (err) {
-            return rpcError(context, err);
+            return fail("bridgeCommandResult", input, context, err);
           }
         },
 
@@ -563,7 +640,7 @@ export default Plugin.define({
               length,
             });
           } catch (err) {
-            return rpcError(context, err);
+            return fail("bridgeBlobGet", input, context, err);
           }
         },
 
@@ -575,7 +652,15 @@ export default Plugin.define({
             const kind = requireString(rec, "kind");
             return service.bridgeEvent({ ...rec, bridgeId, bridgeToken, kind });
           } catch (err) {
-            return rpcError(context, err);
+            return fail("bridgeEvent", input, context, err);
+          }
+        },
+
+        diagnostics: async (input, context) => {
+          try {
+            return service.getDiagnostics(optNumber(asRecord(input), "sinceSeq"));
+          } catch (err) {
+            return fail("diagnostics", input, context, err);
           }
         },
       });

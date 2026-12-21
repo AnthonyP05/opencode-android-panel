@@ -1,5 +1,10 @@
 import type { BridgeRegistry } from "../bridge/bridge-registry";
-import { evaluateDevicePolicy } from "../config/safety";
+import {
+  evaluateDevicePolicy,
+  matchGlob,
+  type DevicePolicyInput,
+  type DevicePolicyResult,
+} from "../config/safety";
 import type { ResolvedPluginOptions } from "../options";
 import {
   formatAvdId,
@@ -70,6 +75,44 @@ function deviceDisplayName(input: {
   const model = input.model?.trim() || undefined;
   if (avdLabel && (input.isEmulator || !model || isGenericEmulatorModel(model))) return avdLabel;
   return model ?? avdLabel ?? input.serial;
+}
+
+/** Everything the safety rules can match a device record by. */
+function devicePolicyInput(
+  device: Pick<DeviceRecord, "serial" | "connection" | "avdName">,
+  metadata: DeviceMetadata | undefined,
+): DevicePolicyInput {
+  const avdName = device.avdName ?? metadata?.emulatorAvd;
+  return {
+    serial: device.serial,
+    ...(metadata?.model ? { model: metadata.model } : {}),
+    ...(metadata?.manufacturer ? { manufacturer: metadata.manufacturer } : {}),
+    ...(avdName ? { avdName } : {}),
+    ...(metadata?.hardwareSerial ? { hardwareSerial: metadata.hardwareSerial } : {}),
+    connection: device.connection,
+  };
+}
+
+/**
+ * Agent policy for an AVD. A running AVD is judged like its emulator device. A
+ * stopped one has no serial yet, which `allowedSerials` would count as "not
+ * listed": it is allow-listed when its *name* matches an `allowedSerials`
+ * pattern, and `start` is never refused for the missing serial alone, because
+ * the serial it boots with is checked like any other device's afterwards.
+ * `protectedAvds` applies either way.
+ */
+export function evaluateAvdPolicy(
+  avd: { name: string; serial?: string },
+  options: ResolvedPluginOptions,
+  action: "start" | "other" = "other",
+): DevicePolicyResult {
+  const serial = avd.serial ?? "";
+  const policy = evaluateDevicePolicy({ serial, avdName: avd.name }, options);
+  if (serial.length > 0 || policy.agentPolicy !== "blocked") return policy;
+  const listedByName = options.allowedSerials.some(
+    (pattern) => pattern.length > 0 && matchGlob(pattern, avd.name),
+  );
+  return listedByName || action === "start" ? { protected: false, agentPolicy: "allowed" } : policy;
 }
 
 function adbSetupHint(): string {
@@ -163,21 +206,9 @@ export class DeviceRegistry {
    * metadata loads) and a generic emulator name is replaced by the AVD name.
    */
   applyMetadata(device: DeviceRecord, metadata: DeviceMetadata, at: number = Date.now()): DeviceRecord {
-    const meta = metadata as DeviceMetadata & { hardwareSerial?: string };
     const avdName = device.avdName ?? metadata.emulatorAvd;
     const isEmulator = device.kind === "emulator" || device.connection === "emulator";
-    const policyInput: Parameters<typeof evaluateDevicePolicy>[0] & {
-      hardwareSerial?: string;
-      connection?: DeviceRecord["connection"];
-    } = {
-      serial: device.serial,
-      ...(metadata.model ? { model: metadata.model } : {}),
-      ...(metadata.manufacturer ? { manufacturer: metadata.manufacturer } : {}),
-      ...(avdName ? { avdName } : {}),
-      ...(meta.hardwareSerial ? { hardwareSerial: meta.hardwareSerial } : {}),
-      connection: device.connection,
-    };
-    const policy = evaluateDevicePolicy(policyInput, this.options);
+    const policy = evaluateDevicePolicy(devicePolicyInput(device, metadata), this.options);
     if (device.source === "server") this.metadataCache.set(device.id, { metadata, at });
     const genericName =
       !device.name || device.name === device.serial || isGenericEmulatorModel(device.name.replace(/ /g, "_"));
@@ -198,6 +229,27 @@ export class DeviceRegistry {
       protected: policy.protected,
       agentPolicy: policy.agentPolicy,
     };
+  }
+
+  /**
+   * Returns `device` with this server's protection policy applied. A record's
+   * own `protected`/`agentPolicy` are never trusted: a Desktop bridge reports
+   * its devices as unprotected, and only this evaluation knows the options.
+   */
+  applyPolicy(device: DeviceRecord): DeviceRecord {
+    const avdName = device.avdName ?? device.metadata?.emulatorAvd;
+    const policy = evaluateDevicePolicy(devicePolicyInput(device, device.metadata), this.options);
+    return {
+      ...device,
+      ...(avdName ? { avdName } : {}),
+      protected: policy.protected,
+      agentPolicy: policy.agentPolicy,
+    };
+  }
+
+  /** Devices reported by Desktop bridges, normalized and with this server's policy applied. */
+  listBridgeDevices(leases?: Map<string, { sessionID: string; leaseId: string }>): DeviceRecord[] {
+    return this.bridgeRegistry.listDevices().map((raw) => this.normalizeBridgeDevice(raw, leases));
   }
 
   async refreshDeviceMetadata(
@@ -356,13 +408,7 @@ export class DeviceRegistry {
       const runningDevice = serial
         ? serverDevices.find((device) => device.serial === serial)
         : undefined;
-      const policy = evaluateDevicePolicy(
-        {
-          serial: serial ?? "",
-          avdName: avd.name,
-        },
-        this.options,
-      );
+      const policy = evaluateAvdPolicy({ name: avd.name, ...(serial ? { serial } : {}) }, this.options);
       const record: AvdRecord = {
         id: formatAvdId("server", SERVER_HOST_ID, avd.name),
         name: avd.name,
@@ -379,85 +425,7 @@ export class DeviceRegistry {
       serverAvds.push(record);
     }
 
-    const bridgeDevices: DeviceRecord[] = this.bridgeRegistry.listDevices().map((raw) => {
-      const parsed = typeof raw.id === "string" ? parseDeviceId(raw.id) : null;
-      const hostId = raw.key?.hostId ?? parsed?.hostId ?? "bridge";
-      const serial =
-        typeof raw.serial === "string" && raw.serial.length > 0
-          ? raw.serial
-          : parsed?.serial ?? "";
-      const key =
-        raw.key && raw.key.source === "desktop"
-          ? raw.key
-          : { source: "desktop" as const, hostId, serial };
-      const id = typeof raw.id === "string" && raw.id.length > 0 ? raw.id : formatDeviceId(key);
-      const state = raw.state ?? "unknown";
-      const kind =
-        raw.kind ??
-        (serial.startsWith("emulator-") || raw.connection === "emulator"
-          ? "emulator"
-          : "physical");
-      const connection =
-        raw.connection ??
-        (serial.startsWith("emulator-")
-          ? "emulator"
-          : serial.includes("._adb-tls-") || serial.includes("._tcp")
-            ? "mdns"
-            : /^\[[0-9a-fA-F:%]+\]:\d+$/.test(serial) || /^[^:\s]+:\d+$/.test(serial)
-              ? "network"
-              : "usb");
-      const avdName =
-        typeof raw.avdName === "string" && raw.avdName.length > 0
-          ? raw.avdName
-          : typeof raw.metadata?.emulatorAvd === "string" && raw.metadata.emulatorAvd.length > 0
-            ? raw.metadata.emulatorAvd
-            : undefined;
-      const rawMeta = raw.metadata as (DeviceMetadata & { hardwareSerial?: string }) | undefined;
-      const hardwareSerial =
-        typeof rawMeta?.hardwareSerial === "string" && rawMeta.hardwareSerial.length > 0
-          ? rawMeta.hardwareSerial
-          : undefined;
-      const policyInput: Parameters<typeof evaluateDevicePolicy>[0] & {
-        hardwareSerial?: string;
-        connection?: DeviceRecord["connection"];
-      } = {
-        serial,
-        ...(raw.metadata?.model ? { model: raw.metadata.model } : {}),
-        ...(raw.metadata?.manufacturer
-          ? { manufacturer: raw.metadata.manufacturer }
-          : {}),
-        ...(avdName ? { avdName } : {}),
-        ...(hardwareSerial ? { hardwareSerial } : {}),
-        connection,
-      };
-      const policy = evaluateDevicePolicy(policyInput, this.options);
-      const rawName = typeof raw.name === "string" && raw.name.length > 0 ? raw.name : undefined;
-      const name =
-        rawName && !(avdName && kind === "emulator" && isGenericEmulatorModel(rawName.replace(/ /g, "_")))
-          ? rawName
-          : deviceDisplayName({
-              ...(raw.metadata?.model ? { model: raw.metadata.model } : {}),
-              ...(avdName ? { avdName } : {}),
-              serial: serial || id,
-              isEmulator: kind === "emulator",
-            });
-      return {
-        ...raw,
-        id,
-        key,
-        source: "desktop",
-        kind,
-        serial,
-        name,
-        ...(avdName ? { avdName } : {}),
-        state,
-        connection,
-        attachable: state === "device",
-        protected: policy.protected,
-        agentPolicy: policy.agentPolicy,
-        ownedBy: leases?.get(id) ?? (serial ? leases?.get(serial) : undefined) ?? null,
-      };
-    });
+    const bridgeDevices = this.listBridgeDevices(leases);
 
     const bridgeAvds: AvdRecord[] = this.bridgeRegistry.listAvds().map((raw) => {
       const parsed = typeof raw.id === "string" ? parseDeviceId(raw.id) : null;
@@ -473,13 +441,7 @@ export class DeviceRegistry {
       const serial =
         typeof raw.serial === "string" && raw.serial.length > 0 ? raw.serial : undefined;
       const state = raw.state ?? (serial ? "running" : "stopped");
-      const policy = evaluateDevicePolicy(
-        {
-          serial: serial ?? "",
-          avdName: name,
-        },
-        this.options,
-      );
+      const policy = evaluateAvdPolicy({ name, ...(serial ? { serial } : {}) }, this.options);
       return {
         ...raw,
         id,
@@ -496,6 +458,89 @@ export class DeviceRegistry {
       devices: [...serverDevices, ...bridgeDevices],
       avds: [...serverAvds, ...bridgeAvds],
       tools,
+    };
+  }
+
+  private normalizeBridgeDevice(
+    raw: DeviceRecord,
+    leases?: Map<string, { sessionID: string; leaseId: string }>,
+  ): DeviceRecord {
+    const parsed = typeof raw.id === "string" ? parseDeviceId(raw.id) : null;
+    const hostId = raw.key?.hostId ?? parsed?.hostId ?? "bridge";
+    const serial =
+      typeof raw.serial === "string" && raw.serial.length > 0
+        ? raw.serial
+        : parsed?.serial ?? "";
+    const key =
+      raw.key && raw.key.source === "desktop"
+        ? raw.key
+        : { source: "desktop" as const, hostId, serial };
+    const id = typeof raw.id === "string" && raw.id.length > 0 ? raw.id : formatDeviceId(key);
+    const state = raw.state ?? "unknown";
+    const kind =
+      raw.kind ??
+      (serial.startsWith("emulator-") || raw.connection === "emulator"
+        ? "emulator"
+        : "physical");
+    const connection =
+      raw.connection ??
+      (serial.startsWith("emulator-")
+        ? "emulator"
+        : serial.includes("._adb-tls-") || serial.includes("._tcp")
+          ? "mdns"
+          : /^\[[0-9a-fA-F:%]+\]:\d+$/.test(serial) || /^[^:\s]+:\d+$/.test(serial)
+            ? "network"
+            : "usb");
+    const avdName =
+      typeof raw.avdName === "string" && raw.avdName.length > 0
+        ? raw.avdName
+        : typeof raw.metadata?.emulatorAvd === "string" && raw.metadata.emulatorAvd.length > 0
+          ? raw.metadata.emulatorAvd
+          : undefined;
+    const rawMeta = raw.metadata as (DeviceMetadata & { hardwareSerial?: string }) | undefined;
+    const hardwareSerial =
+      typeof rawMeta?.hardwareSerial === "string" && rawMeta.hardwareSerial.length > 0
+        ? rawMeta.hardwareSerial
+        : undefined;
+    const policyInput: Parameters<typeof evaluateDevicePolicy>[0] & {
+      hardwareSerial?: string;
+      connection?: DeviceRecord["connection"];
+    } = {
+      serial,
+      ...(raw.metadata?.model ? { model: raw.metadata.model } : {}),
+      ...(raw.metadata?.manufacturer
+        ? { manufacturer: raw.metadata.manufacturer }
+        : {}),
+      ...(avdName ? { avdName } : {}),
+      ...(hardwareSerial ? { hardwareSerial } : {}),
+      connection,
+    };
+    const policy = evaluateDevicePolicy(policyInput, this.options);
+    const rawName = typeof raw.name === "string" && raw.name.length > 0 ? raw.name : undefined;
+    const name =
+      rawName && !(avdName && kind === "emulator" && isGenericEmulatorModel(rawName.replace(/ /g, "_")))
+        ? rawName
+        : deviceDisplayName({
+            ...(raw.metadata?.model ? { model: raw.metadata.model } : {}),
+            ...(avdName ? { avdName } : {}),
+            serial: serial || id,
+            isEmulator: kind === "emulator",
+          });
+    return {
+      ...raw,
+      id,
+      key,
+      source: "desktop",
+      kind,
+      serial,
+      name,
+      ...(avdName ? { avdName } : {}),
+      state,
+      connection,
+      attachable: state === "device",
+      protected: policy.protected,
+      agentPolicy: policy.agentPolicy,
+      ownedBy: leases?.get(id) ?? (serial ? leases?.get(serial) : undefined) ?? null,
     };
   }
 }

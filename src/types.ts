@@ -414,8 +414,40 @@ export interface FilmstripEntry {
   crashSummary?: string;
 }
 
+/** State of the Desktop bridge hosting an attached device. */
+export interface SessionBridgeState {
+  bridgeId: string;
+  /** `reconnecting`: the bridge was lost and may still re-register and keep the lease. */
+  status: "online" | "reconnecting";
+  /** When `reconnecting`: the time (ms epoch) the lease is dropped unless the bridge returns. */
+  graceEndsAt?: number;
+}
+
+/** One entry of the plugin's diagnostics ring buffer (`android-panel/diagnostics`). */
+export interface DiagnosticEvent {
+  seq: number;
+  /** Time of the latest occurrence (ms epoch). */
+  at: number;
+  /** Dotted category: `attach`, `detach`, `bridge.register`, `display.rotate`, `rpc.error`, ... */
+  kind: string;
+  /** Structured code: an `AndroidErrorCode` for errors, otherwise a short reason. */
+  code?: string;
+  sessionID?: string;
+  deviceId?: string;
+  bridgeId?: string;
+  message?: string;
+  details?: Record<string, unknown>;
+  /** Identical consecutive events are folded into one entry; this counts them. */
+  count: number;
+}
+
 export interface SessionPanelState {
   sessionID: string;
+  /**
+   * Monotonic per-session revision, incremented on every state change. A client
+   * may drop any state whose `rev` is lower than the one it already applied.
+   */
+  rev?: number;
   attached: boolean;
   device: DeviceRecord | null;
   activeFormFactor: FormFactorPresetId | "custom";
@@ -442,6 +474,8 @@ export interface SessionPanelState {
     maxFps: number;
     mode: "auto" | "mjpeg" | "screencap";
   };
+  /** Present while a Desktop-hosted device is attached. */
+  bridge?: SessionBridgeState;
 }
 
 export interface BridgeCommand {

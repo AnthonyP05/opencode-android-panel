@@ -7,6 +7,7 @@ import type {
   FilmstripActionOptions,
   FormFactorInput,
 } from "../core/android-service";
+import type { AttachTarget } from "../core/attachment-manager";
 import path from "node:path";
 import { realpathSync } from "node:fs";
 import {
@@ -181,6 +182,26 @@ function formatTimestamp(ms: unknown): string {
   }
 }
 
+/**
+ * Display and OS of a device in one line, e.g. `1080x2400 portrait @420dpi,
+ * Android 15 (API 35)`. Empty when its metadata has not been read yet.
+ */
+function describeDeviceMetadata(device: DeviceRecord): string {
+  const meta = device.metadata;
+  if (!meta) return "";
+  const parts: string[] = [];
+  const display = meta.display;
+  if (display && display.width > 0 && display.height > 0) {
+    const turned = display.rotation ? ` rot ${display.rotation * 90}°` : "";
+    const dpi = display.density > 0 ? ` @${display.density}dpi` : "";
+    parts.push(`${display.width}x${display.height} ${display.orientation}${turned}${dpi}`);
+  }
+  const release = meta.androidRelease ? `Android ${meta.androidRelease}` : "";
+  const api = meta.sdkInt > 0 ? `API ${meta.sdkInt}` : "";
+  if (release || api) parts.push(release && api ? `${release} (${api})` : release || api);
+  return parts.join(", ");
+}
+
 function formatCrash(crash: CrashReport): string {
   const lines: string[] = [];
   lines.push(crash.exception || crash.summary || "Android crash");
@@ -196,6 +217,26 @@ function formatCrash(crash: CrashReport): string {
     lines.push(crash.stackTrace);
   }
   return lines.join("\n");
+}
+
+/**
+ * The `scroll` direction that moves the finger like a `swipe` in `direction`.
+ * A scroll is named for the way the content moves, a swipe for the finger:
+ * swiping up scrolls down. Anything else is passed on for the service to refuse.
+ */
+function scrollDirectionForSwipe(direction: string): string {
+  switch (direction.trim().toLowerCase()) {
+    case "up":
+      return "down";
+    case "down":
+      return "up";
+    case "left":
+      return "right";
+    case "right":
+      return "left";
+    default:
+      return direction;
+  }
 }
 
 function normalizeAvdToolAction(raw: string | undefined): string {
@@ -313,12 +354,14 @@ export async function registerAndroidTools(
               device.connection,
               device.state,
               device.protected ? "protected" : "",
+              `agent ${device.agentPolicy}`,
               listed.activeDeviceId === device.id ? "attached" : "",
             ]
               .filter(Boolean)
               .join(", ");
+            const details = describeDeviceMetadata(device);
             lines.push(
-              `- ${device.name} (${device.serial}) id=${device.id} [${flags}]${device.avdName ? ` avd=${device.avdName}` : ""}`,
+              `- ${device.name} (${device.serial}) id=${device.id} [${flags}]${details ? ` ${details}` : ""}${device.avdName ? ` avd=${device.avdName}` : ""}`,
             );
           }
           lines.push(`AVDs (${listed.avds.length}):`);
@@ -340,6 +383,9 @@ export async function registerAndroidTools(
           lines.push(
             `Tools: adb=${listed.tools.adb.runnable ? "yes" : "no"} emulator=${listed.tools.emulator.runnable ? "yes" : "no"} ffmpeg=${listed.tools.ffmpeg.runnable ? "yes" : "no"} aapt2=${listed.tools.aapt2.runnable ? "yes" : "no"}`,
           );
+          lines.push(
+            "Agent policy: allowed = full control; protected = read-only (screenshot, snapshot, logcat) unless allowProtectedAgent is set; blocked = read-only, always.",
+          );
           return textPayload(lines.join("\n"), {
             activeDeviceId: listed.activeDeviceId,
             devices: listed.devices,
@@ -352,12 +398,16 @@ export async function registerAndroidTools(
     editor.add({
       name: "attach",
       description:
-        "Attach this session to an Android device by deviceId/serial, boot and attach a stopped AVD by avdName, or detach the current device with detach: true. Only one device can be attached per session.",
+        "Attach this session to an Android device by deviceId/serial, boot and attach a stopped AVD by avdName or its AVD id (deviceId from android_devices; it wins over avdName), or detach the current device with detach: true. Only one device can be attached per session. Booting asks for android_lifecycle permission and is refused on protected AVDs. Fails with AGENT_ACCESS_REVOKED while the user has agent access turned off for the attached device.",
       input: objectSchema(
         {
           deviceId: { type: "string", description: "Device ID from android_devices" },
           serial: { type: "string", description: "Device serial (alternative to deviceId)" },
-          avdName: { type: "string", description: "AVD name to start or attach" },
+          avdName: {
+            type: "string",
+            description:
+              "AVD name to start or attach. An AVD deviceId wins over it; with a device deviceId/serial it is the fallback when that device is not connected",
+          },
           boot: {
             type: "boolean",
             description: "Boot a stopped AVD before attaching (default true when avdName is given)",
@@ -376,40 +426,50 @@ export async function registerAndroidTools(
         const boot = optBool(rec, "boot");
         if (detach) {
           return withAndroidErrors(async () => {
-            const state = await service.detach(context.sessionID);
+            // As the agent: a human who turned agent access off keeps their device.
+            const state = await service.detach(context.sessionID, "agent");
             return textPayload("Detached from the Android device.", {
               attached: false,
               state,
             });
           });
         }
-        // Attaching to a stopped AVD boots it, whether it is named directly or by
-        // its AVD device id (`<source>:<hostId>:avd:<name>`).
-        const bootTarget = avdName ?? (deviceId ? parseDeviceId(deviceId)?.avdName : undefined);
-        if (bootTarget && boot !== false) {
+        const target: AttachTarget = {
+          ...(deviceId ? { deviceId } : {}),
+          ...(serial ? { serial } : {}),
+          ...(avdName ? { avdName } : {}),
+          ...(boot !== undefined ? { boot } : {}),
+        };
+        // Before anything is asked: agent access (a human's device is not swapped
+        // while it is off), what the target really names (an AVD device id or a
+        // connected device wins over avdName) and whether the agent may boot it.
+        const plan = await withAndroidErrors(() =>
+          service.planAttach(context.sessionID, target, "agent", context.signal),
+        );
+        let approvedAvdId: string | undefined;
+        const approveBoot = async (avd: AvdRecord): Promise<void> => {
           await assertPermission(ctx, context, {
             action: "android_lifecycle",
-            resources: [bootTarget],
+            resources: [avd.name],
             metadata: {
               tool: "android_attach",
-              avdName: bootTarget,
+              avdName: avd.name,
+              avdId: avd.id,
               boot: true,
               ...(deviceId ? { deviceId } : {}),
             },
           });
-        }
+          approvedAvdId = avd.id;
+        };
+        if (plan.wouldBoot && plan.avd) await approveBoot(plan.avd);
         return withAndroidErrors(async () => {
-          const state = await service.attach(
-            context.sessionID,
-            {
-              ...(deviceId ? { deviceId } : {}),
-              ...(serial ? { serial } : {}),
-              ...(avdName ? { avdName } : {}),
-              ...(boot !== undefined ? { boot } : {}),
+          const state = await service.attach(context.sessionID, target, "agent", context.signal, {
+            // The list may have changed since the plan: whatever AVD is really
+            // about to boot must have been approved.
+            beforeAvdBoot: async (avd) => {
+              if (avd.id !== approvedAvdId) await approveBoot(avd);
             },
-            "agent",
-            context.signal,
-          );
+          });
           const device = state.device;
           return textPayload(
             state.attached && device
@@ -431,7 +491,7 @@ export async function registerAndroidTools(
     editor.add({
       name: "screenshot",
       description:
-        "Capture a PNG screenshot of the attached Android device. Returns text metadata and the actual PNG image so vision models can inspect the screen. Recorded in the filmstrip by default.",
+        "Capture a screenshot of the attached Android device. Returns text metadata and the image itself so vision models can inspect the screen. Full-size PNG by default; format: \"jpeg\" and/or maxWidth return a smaller image (needs ffmpeg on the server, otherwise the full-size PNG comes back with a note). A scaled image is smaller than the device: tap with nx/ny, or multiply its pixel positions by sourceWidth/width. Recorded in the filmstrip by default.",
       input: objectSchema(
         {
           recordFilmstrip: {
@@ -439,6 +499,15 @@ export async function registerAndroidTools(
             description: "Add this screenshot to the session filmstrip (default true)",
           },
           label: { type: "string", description: "Filmstrip label" },
+          format: {
+            type: "string",
+            enum: ["png", "jpeg"],
+            description: "Image format (default png). jpeg is much smaller",
+          },
+          maxWidth: {
+            type: "number",
+            description: "Scale the image down to at most this width in pixels (minimum 64); never scaled up",
+          },
         },
         [],
       ),
@@ -447,31 +516,49 @@ export async function registerAndroidTools(
         const rec = asRecord(input);
         const recordFilmstrip = optBool(rec, "recordFilmstrip") !== false;
         const label = optString(rec, "label");
+        const formatRaw = optString(rec, "format")?.toLowerCase();
+        const format = formatRaw === "jpg" ? "jpeg" : formatRaw;
+        const maxWidth = optNumber(rec, "maxWidth");
         return withAndroidErrors(async () => {
+          if (format !== undefined && format !== "png" && format !== "jpeg") {
+            throw new AndroidPanelError("INVALID_ARGUMENT", "format must be png or jpeg");
+          }
           const shot = await service.takeScreenshot(context.sessionID, "agent", {
             recordFilmstrip,
             ...(label ? { label } : {}),
+            ...(format ? { format } : {}),
+            ...(maxWidth !== undefined ? { maxWidth } : {}),
             signal: context.signal,
           });
-          const details = `${shot.width}x${shot.height}`;
-          const text = `Screenshot of ${shot.deviceName} (${shot.serial}) ${details}${shot.foreground ? ` · ${shot.foreground}` : ""}`;
+          const scaled = shot.width !== shot.sourceWidth || shot.height !== shot.sourceHeight;
+          const details = scaled
+            ? `${shot.width}x${shot.height} (scaled from ${shot.sourceWidth}x${shot.sourceHeight}; multiply pixel positions by ${(shot.sourceWidth / shot.width).toFixed(3)} or tap with nx/ny)`
+            : `${shot.width}x${shot.height}`;
+          const lines = [
+            `Screenshot of ${shot.deviceName} (${shot.serial}) ${details}${shot.foreground ? ` · ${shot.foreground}` : ""}`,
+          ];
+          if (shot.note) lines.push(shot.note);
+          const jpeg = shot.mime === "image/jpeg";
           return payload(
             [
-              textContent(text),
+              textContent(lines.join("\n")),
               fileContent(
-                `data:image/png;base64,${shot.base64}`,
-                "image/png",
-                "android-screen.png",
+                `data:${shot.mime};base64,${shot.base64}`,
+                shot.mime,
+                jpeg ? "android-screen.jpg" : "android-screen.png",
               ),
             ],
             {
               width: shot.width,
               height: shot.height,
+              sourceWidth: shot.sourceWidth,
+              sourceHeight: shot.sourceHeight,
               deviceName: shot.deviceName,
               serial: shot.serial,
               ...(shot.foreground ? { foreground: shot.foreground } : {}),
-              bytes: shot.png.length,
-              mime: "image/png",
+              ...(shot.note ? { note: shot.note } : {}),
+              bytes: shot.bytes.length,
+              mime: shot.mime,
             },
           );
         });
@@ -618,13 +705,14 @@ export async function registerAndroidTools(
     editor.add({
       name: "swipe",
       description:
-        "Swipe or perform a multi-step scroll on the attached Android device by direction (up/down/left/right) or explicit coordinates. Requires android_control permission.",
+        "Swipe on the attached Android device by direction or explicit coordinates, optionally repeated with steps. direction is the way the FINGER moves, with or without steps: \"up\" drags from the lower middle of the screen to the upper middle, which scrolls a list towards its end (content moves up, revealing what is below); \"down\" scrolls back towards the top; \"left\" moves to the next page/tab; \"right\" to the previous one. Direction swipes run through the middle of the screen; use coordinates for edge gestures (e.g. y1 near 0 to pull down the notification shade). steps repeats the same swipe that many times (1-50). Requires android_control permission.",
       input: objectSchema(
         {
           direction: {
             type: "string",
             enum: ["up", "down", "left", "right"],
-            description: "Swipe/scroll direction",
+            description:
+              "Direction the finger moves (same with or without steps): up = scroll content towards the end of a list, down = towards the top",
           },
           x1: { type: "number" },
           y1: { type: "number" },
@@ -635,8 +723,11 @@ export async function registerAndroidTools(
           nx2: { type: "number" },
           ny2: { type: "number" },
           durationMs: { type: "number" },
-          steps: { type: "number", description: "Number of scroll steps" },
-          distance: { type: "number", description: "Travel distance in pixels" },
+          steps: {
+            type: "number",
+            description: "Repeat the direction swipe this many times (default 1); direction keeps its meaning",
+          },
+          distance: { type: "number", description: "Finger travel distance in pixels (direction swipes)" },
         },
         [],
       ),
@@ -689,10 +780,13 @@ export async function registerAndroidTools(
               ...(durationMs !== undefined ? { durationMs } : {}),
             };
           } else if (direction) {
-            if (steps !== undefined) {
+            if (steps !== undefined && steps > 1) {
+              // `scroll` is named for the way the content moves, the opposite of
+              // the finger: a finger swipe up is a scroll down. Turned here, so
+              // steps never flips what direction means.
               action = {
                 kind: "scroll",
-                direction,
+                direction: scrollDirectionForSwipe(direction),
                 steps,
                 ...(distance !== undefined ? { distance } : {}),
                 ...(durationMs !== undefined ? { durationMs } : {}),
@@ -717,13 +811,14 @@ export async function registerAndroidTools(
             action as { kind: string; [key: string]: unknown },
             context.signal,
           );
+          const times = typeof result.steps === "number" && result.steps > 1 ? ` ×${result.steps}` : "";
           return textPayload(
-            direction
-              ? `Performed ${action.kind === "scroll" ? "scroll" : "swipe"} ${direction}${result.steps ? ` ×${result.steps}` : ""}.`
+            direction && !hasCoords
+              ? `Swiped ${direction}${times} (finger moved ${direction}, from (${result.x1 ?? 0}, ${result.y1 ?? 0}) to (${result.x2 ?? 0}, ${result.y2 ?? 0})).`
               : `Swiped from (${result.x1 ?? 0}, ${result.y1 ?? 0}) to (${result.x2 ?? 0}, ${result.y2 ?? 0}).`,
             {
               action: action.kind,
-              ...(direction ? { direction } : {}),
+              ...(direction && !hasCoords ? { direction } : {}),
               ...(result.x1 !== undefined ? { x1: result.x1, y1: result.y1, x2: result.x2, y2: result.y2 } : {}),
               ...(result.steps !== undefined ? { steps: result.steps } : {}),
               ...(result.trail ? { trail: result.trail } : {}),
@@ -736,7 +831,7 @@ export async function registerAndroidTools(
     editor.add({
       name: "type",
       description:
-        "Type text into the focused input on the attached Android device (ASCII fast-path, Unicode clipboard fallback). Optionally clear the field first or commit with Enter. Requires android_control permission.",
+        "Type text into the focused input on the attached Android device. Plain ASCII is typed directly. Any other Unicode (accents, emoji, CJK) needs the ADBKeyboard IME (com.android.adbkeyboard) installed on the device: it is switched in for the call and the user's keyboard is restored afterwards; without it the call fails with TEXT_INPUT_UNSUPPORTED. The clipboard is never used. Optionally clear the field first or commit with Enter. Requires android_control permission.",
       input: objectSchema(
         {
           text: { type: "string", description: "Text to type" },
@@ -1226,13 +1321,13 @@ export async function registerAndroidTools(
     editor.add({
       name: "filmstrip",
       description:
-        "List or inspect before-and-after action filmstrip frames (inspecting an entry returns the image as PNG/JPEG content) or clear the session filmstrip.",
+        "The session filmstrip of before-and-after action frames. Actions: list (default) the entries (includeData: true also attaches the latest images); get one entry's image by entryId (the default when entryId is given without action); capture the current screen as a new entry (optional label) and return it, like android_screenshot but kept in the filmstrip; clear the filmstrip (requires android_control permission). get and capture return the image as PNG/JPEG content.",
       input: objectSchema(
         {
           action: {
             type: "string",
             enum: ["list", "get", "clear", "capture"],
-            description: "Filmstrip action (default list)",
+            description: "Filmstrip action (default list, or get when entryId is given)",
           },
           entryId: { type: "string", description: "Filmstrip entry ID to inspect" },
           includeData: {
@@ -1246,13 +1341,16 @@ export async function registerAndroidTools(
       options,
       execute: async (input, context) => {
         const rec = asRecord(input);
-        const actionRaw = optString(rec, "action") ?? "list";
+        // An entry id with no action asks for that entry.
+        const actionRaw = optString(rec, "action") ?? (optString(rec, "entryId") ? "get" : "list");
         const actionKey = actionRaw.trim().toLowerCase();
-        const action = (
-          actionKey === "get" || actionKey === "clear" || actionKey === "capture"
-            ? actionKey
-            : "list"
-        ) as NonNullable<FilmstripActionOptions["action"]>;
+        if (actionKey !== "list" && actionKey !== "get" && actionKey !== "clear" && actionKey !== "capture") {
+          throw new ToolError({
+            message: "[INVALID_ARGUMENT] Filmstrip action must be list, get, capture or clear",
+            metadata: { code: "INVALID_ARGUMENT", action: actionRaw },
+          });
+        }
+        const action = actionKey as NonNullable<FilmstripActionOptions["action"]>;
         // Capturing only reads the screen (like android_screenshot); clearing
         // discards history and works without an attached device.
         if (action === "clear") {
@@ -1368,7 +1466,7 @@ export async function registerAndroidTools(
     editor.add({
       name: "avd",
       description:
-        "Manage Android Virtual Devices: list, start, stop, restart, wipe, delete, or manage snapshots (snapshot_list, snapshot_save, snapshot_load, snapshot_delete). Mutating actions require android_lifecycle permission; wipe, delete and snapshot_delete require confirm: true. Stop/restart/wipe/delete fail with DEVICE_IN_USE while another session is attached to the emulator. Pass avdId (from android_devices) when AVDs with the same name exist on the server and a Desktop.",
+        "Manage Android Virtual Devices: list, start, stop, restart, wipe, delete, or manage snapshots (snapshot_list, snapshot_save, snapshot_load, snapshot_delete). Mutating actions require android_lifecycle permission, asked per action and AVD (approving start does not approve wipe or delete) and refused on protected AVDs; wipe, delete and snapshot_delete require confirm: true. Stop/restart/wipe/delete fail with DEVICE_IN_USE while another session is attached to the emulator. Pass avdId (from android_devices) when AVDs with the same name exist on the server and a Desktop; name may then be left out, and must match the AVD of avdId when given.",
       input: objectSchema(
         {
           action: {
@@ -1407,11 +1505,20 @@ export async function registerAndroidTools(
         const actionRaw = optString(rec, "action") ?? "";
         const action = normalizeAvdToolAction(actionRaw);
         const avdId = optString(rec, "avdId");
-        const name =
-          optString(rec, "name") ??
-          optString(rec, "avdName") ??
-          (avdId ? parseDeviceId(avdId)?.avdName : undefined);
+        // Only a name the caller gave: one taken from avdId would hide a
+        // disagreement between the two, which the service refuses.
+        const givenName = optString(rec, "name") ?? optString(rec, "avdName");
+        let name = givenName ?? (avdId ? parseDeviceId(avdId)?.avdName : undefined);
         const snapshot = optString(rec, "snapshot");
+        const serviceInput = {
+          action: actionRaw,
+          ...(givenName ? { name: givenName } : {}),
+          ...(avdId ? { avdId } : {}),
+          ...(snapshot ? { snapshot } : {}),
+          ...(optBool(rec, "confirm") !== undefined ? { confirm: optBool(rec, "confirm") } : {}),
+          ...(optBool(rec, "headless") !== undefined ? { headless: optBool(rec, "headless") } : {}),
+        };
+        let actionInput: typeof serviceInput & { avdId?: string } = serviceInput;
         const mutating =
           action === "start" ||
           action === "stop" ||
@@ -1422,14 +1529,31 @@ export async function registerAndroidTools(
           action === "snapshot_load" ||
           action === "snapshot_delete";
         if (mutating) {
+          // Everything the action checks is checked before asking (name/avdId
+          // agreement, the AVD, confirm, agent access, protection, in use), so
+          // the prompt names the AVD the action then really acts on.
+          const resolved = await withAndroidErrors(() =>
+            service.resolveAvdAction(context.sessionID, serviceInput, context.signal, "agent"),
+          );
+          name = resolved.name;
+          // The approved AVD is the one acted on, even if a same-named AVD
+          // appears on another host before the action runs.
+          if (resolved.avd && !avdId) actionInput = { ...serviceInput, avdId: resolved.avd.id };
+          // Scoped by action: "always allow" for start never grants wipe or delete.
+          const resource = `avd:${resolved.action}:${resolved.name}`;
           await assertPermission(ctx, context, {
             action: "android_lifecycle",
-            resources: [name ?? "avd"],
+            resources: [resource],
+            save: [resource],
             metadata: {
               tool: "android_avd",
-              action,
-              ...(name ? { name } : {}),
-              ...(avdId ? { avdId } : {}),
+              action: resolved.action,
+              name: resolved.name,
+              ...(resolved.avd
+                ? { avdId: resolved.avd.id, source: resolved.avd.source, hostId: resolved.avd.hostId }
+                : avdId
+                  ? { avdId }
+                  : {}),
               ...(snapshot ? { snapshot } : {}),
             },
           });
@@ -1438,19 +1562,7 @@ export async function registerAndroidTools(
           const result = await service.avdAction(
             context.sessionID,
             "agent",
-            {
-              action: actionRaw,
-              ...(name ? { name } : {}),
-              ...(optString(rec, "avdName") ? { avdName: optString(rec, "avdName") } : {}),
-              ...(avdId ? { avdId } : {}),
-              ...(snapshot ? { snapshot } : {}),
-              ...(optBool(rec, "confirm") !== undefined
-                ? { confirm: optBool(rec, "confirm") }
-                : {}),
-              ...(optBool(rec, "headless") !== undefined
-                ? { headless: optBool(rec, "headless") }
-                : {}),
-            },
+            actionInput,
             context.signal,
           );
           if (action === "list") {
@@ -1506,7 +1618,7 @@ export async function registerAndroidTools(
     editor.add({
       name: "wireless",
       description:
-        "Manage Wireless ADB: discover mDNS services, pair with a 6-digit code, connect to host:port, disconnect, or list devices. Pair/connect/disconnect require android_lifecycle permission.",
+        "Manage Wireless ADB: discover mDNS services, pair with a 6-digit code, connect to host:port, disconnect one device by its address, or list devices. Pair/connect/disconnect require android_lifecycle permission. disconnect always needs address, and fails with DEVICE_IN_USE while another session is attached to that device or DEVICE_PROTECTED/DEVICE_BLOCKED on a protected one.",
       input: objectSchema(
         {
           action: {
@@ -1525,6 +1637,14 @@ export async function registerAndroidTools(
         const action = normalizeWirelessToolAction(actionRaw);
         const address = optString(rec, "address");
         const code = optString(rec, "code");
+        if (action === "disconnect" && !address) {
+          // Without an address adb drops every wireless device, whoever uses them.
+          throw new ToolError({
+            message:
+              "[INVALID_ARGUMENT] Wireless disconnect requires the address (host:port) of the device to disconnect",
+            metadata: { code: "INVALID_ARGUMENT", action },
+          });
+        }
         if (action === "pair" || action === "connect" || action === "disconnect") {
           await assertPermission(ctx, context, {
             action: "android_lifecycle",
