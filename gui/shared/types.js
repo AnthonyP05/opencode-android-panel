@@ -3,7 +3,8 @@
 "use strict";
 
 /** @typedef {"server" | "desktop"} SourceKind */
-/** @typedef {"device" | "offline" | "unauthorized" | "authorizing" | "connecting" | "recovery" | "sideload" | "bootloader" | "no-permissions" | "unknown"} DeviceState */
+/** @typedef {"device" | "offline" | "unauthorized" | "authorizing" | "connecting" | "recovery" | "rescue" | "sideload" | "bootloader" | "host" | "detached" | "no-permissions" | "unknown"} DeviceState */
+/** @typedef {"on" | "off" | "doze" | "dreaming"} ScreenState */
 /** @typedef {"usb" | "emulator" | "network" | "mdns" | "unknown"} DeviceConnection */
 /** @typedef {0 | 1 | 2 | 3} Rotation */
 
@@ -58,6 +59,11 @@
  *   battery?: DeviceBattery,
  *   foreground?: ForegroundApp,
  *   screenOn?: boolean,
+ *   screenState?: ScreenState,
+ *   screenLocked?: boolean,
+ *   lockSecure?: boolean,
+ *   activeDisplayId?: string,
+ *   hardwareSerial?: string,
  *   bootCompleted?: boolean,
  *   emulatorAvd?: string,
  *   darkMode?: boolean,
@@ -171,6 +177,8 @@
  */
 
 /**
+ * Filmstrip lists and events carry metadata only; `filmstrip({ action: "get", entryId })`
+ * returns the entry with `dataBase64`.
  * @typedef {{
  *   id: string,
  *   sessionID: string,
@@ -180,7 +188,7 @@
  *   actor: "agent" | "human" | "system",
  *   capturedAt: number,
  *   mime: "image/jpeg" | "image/png",
- *   dataBase64: string,
+ *   dataBase64?: string,
  *   width: number,
  *   height: number,
  *   foreground?: string,

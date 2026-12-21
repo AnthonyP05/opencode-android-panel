@@ -126,6 +126,28 @@ function errorDetails(err) {
 }
 
 /**
+ * Builds a readable message from a response whose body was not a JSON error:
+ * the HTTP status plus the start of the body text (HTML tags dropped).
+ * @param {any} res
+ * @param {number} status
+ * @returns {string}
+ */
+function httpFallbackMessage(res, status) {
+  const raw = res && typeof res.text === "string" ? res.text : "";
+  const snippet = raw
+    .slice(0, 2000)
+    .replace(/<[^>]*>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 200);
+  const transport = res && typeof res.error === "string" ? res.error.trim() : "";
+  const head = status > 0 ? `HTTP ${status}` : transport || "RPC failed";
+  if (snippet) return `${head}: ${snippet}`;
+  if (status > 0 && transport) return `${head}: ${transport}`;
+  return head;
+}
+
+/**
  * @param {any} json
  * @param {any} res
  * @returns {RpcError}
@@ -157,9 +179,12 @@ function extractRpcError(json, res) {
   const code = sourceCode !== "COMMAND_FAILED" ? sourceCode : fallbackCode;
   const exec = source ? mayHaveExecuted(source) : false;
   const details = source ? errorDetails(source) : undefined;
-  const message = errorMessage(source || json) !== "Unknown error"
-    ? errorMessage(source || json)
-    : errorMessage(res);
+  let message = errorMessage(source || json);
+  if (message === "Unknown error") {
+    // The body was not a JSON error (an HTML proxy page, plain text or nothing):
+    // report the HTTP status and the start of the body instead.
+    message = httpFallbackMessage(res, status);
+  }
   return makeRpcError(message, code, status, exec, details);
 }
 
@@ -194,10 +219,11 @@ function unwrapRpcResponse(res) {
     if (hasDataOutput) {
       return json.data.output;
     }
+    // `error: null` (or `android_error: null`) is a success body, not a failure.
     if (
       json.ok === false ||
-      json.android_error !== undefined ||
-      (json.error !== undefined && json.ok !== true && json.sessionID === undefined)
+      json.android_error != null ||
+      (json.error != null && json.ok !== true && json.sessionID === undefined)
     ) {
       throw extractRpcError(json, res);
     }

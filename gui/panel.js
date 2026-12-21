@@ -17,7 +17,60 @@ const { FORM_FACTOR_PRESETS, formatAge, formatSize } = require("./state");
 /**
  * @typedef {"status-danger" | "status-warning" | "text-base" | "text-muted"} LogLevelColor
  * @typedef {{ text: string, variant: "neutral" | "accent" | "subtle" | "warning" | "danger" | "success" }} DeviceBadge
+ * @typedef {"" | "off" | "locked" | "lockedSecure"} ScreenCondition
  */
+
+/** Log rows drawn at most; older matches stay in the copy and send actions. */
+const LOG_DISPLAY_LIMIT = 300;
+/** Width of one filmstrip card plus its gap. */
+const FILMSTRIP_CARD_STRIDE = 136;
+
+/**
+ * Whether a device is attached and online (`adb` state `device`).
+ * @param {any} entry
+ * @returns {boolean}
+ */
+function deviceReady(entry) {
+  return !!(entry && entry.attached && entry.device && entry.device.state === "device");
+}
+
+/**
+ * Whether the person at the panel may send input right now.
+ * @param {any} entry
+ * @returns {boolean}
+ */
+function canInteract(entry) {
+  return deviceReady(entry) && !entry.busy && !entry.booting;
+}
+
+/**
+ * Tells why device actions are unavailable.
+ * @param {any} env
+ * @param {any} entry
+ */
+function toastNotReady(env, entry) {
+  const I18n = env.I18n;
+  if (!entry.attached || !entry.device) {
+    env.Toast.Info(I18n.T("toast.noDevice"));
+  } else if (entry.device.state === "unauthorized") {
+    env.Toast.Info(I18n.T("screen.unauthorized"));
+  } else {
+    env.Toast.Info(I18n.T("screen.offline"));
+  }
+}
+
+/**
+ * Reads the display condition from device metadata.
+ * @param {any} device
+ * @returns {ScreenCondition}
+ */
+function screenCondition(device) {
+  const meta = device && device.metadata;
+  if (!meta || typeof meta !== "object") return "";
+  if (meta.screenOn === false || meta.screenState === "off" || meta.screenState === "doze") return "off";
+  if (meta.screenLocked === true) return meta.lockSecure === true ? "lockedSecure" : "locked";
+  return "";
+}
 
 /**
  * @param {any} env
@@ -79,8 +132,8 @@ function openCustomFormFactorDialog(env, entry) {
  * @param {string} avdName
  */
 function openSnapshotsDialog(env, entry, avdName) {
-  if (env.dialogUi && typeof env.dialogUi.resetSnapshots === "function") {
-    env.dialogUi.resetSnapshots();
+  if (env.dialogUi && typeof env.dialogUi.openSnapshots === "function") {
+    env.dialogUi.openSnapshots(entry.sessionId, avdName);
   }
   env.Dialog.Open("snapshots", { sessionId: entry.sessionId, avdName });
 }
@@ -214,20 +267,49 @@ function allDevices(env, entry) {
  * @returns {any[]}
  */
 function mergeAvds(env, entry) {
-  /** @type {any[]} */
-  const out = [];
-  const seen = new Set();
+  /** @param {any} a */
+  const rank = (a) => (a.state === "running" ? 2 : a.state === "booting" ? 1 : 0);
+  /** @type {Map<string, any>} */
+  const byName = new Map();
   /** @param {any} a */
   const add = (a) => {
     if (!a || typeof a !== "object" || !a.name) return;
-    if (seen.has(a.name)) return;
-    seen.add(a.name);
-    out.push(a);
+    const prev = byName.get(a.name);
+    // The same AVD can be listed by the server and this computer: the livelier wins.
+    if (!prev || rank(a) > rank(prev)) byName.set(a.name, a);
   };
   for (const a of entry.avds) add(a);
   const local = env.localAdb ? env.localAdb.cachedAvds() : [];
   for (const a of local) add(a);
-  return out;
+  return Array.from(byName.values());
+}
+
+/**
+ * How the Agent control should look for the attached device and its policy.
+ * @param {any} env
+ * @param {any} entry
+ * @returns {{ attached: boolean, on: boolean, tone: "success" | "warning" | "danger" | undefined, help: string }}
+ */
+function agentControlState(env, entry) {
+  const I18n = env.I18n;
+  const attached = !!(entry.attached && entry.device);
+  if (!attached) {
+    return { attached, on: false, tone: undefined, help: I18n.T("panel.header.attachFirst") };
+  }
+  const on = entry.agentAccess === true;
+  const policy = entry.device.agentPolicy;
+  if (policy === "blocked") {
+    return { attached, on, tone: "danger", help: I18n.T("panel.header.agentBlocked") };
+  }
+  if (policy === "protected") {
+    return { attached, on, tone: "warning", help: I18n.T("panel.header.agentProtected") };
+  }
+  return {
+    attached,
+    on,
+    tone: on ? "success" : undefined,
+    help: on ? I18n.T("panel.header.agentAccessOn") : I18n.T("panel.header.agentAccessOff"),
+  };
 }
 
 /**
@@ -235,19 +317,36 @@ function mergeAvds(env, entry) {
  * @param {any} entry
  */
 async function toggleAgentAccess(env, entry) {
+  const I18n = env.I18n;
+  if (!entry.attached || !entry.device) {
+    env.Toast.Info(I18n.T("panel.header.attachFirst"));
+    return;
+  }
+  const enable = entry.agentAccess !== true;
+  if (enable && entry.device.agentPolicy === "blocked") {
+    // Config forbids agent control of this device; turning access on would mislead.
+    env.Toast.Info(I18n.T("panel.header.agentBlocked"));
+    return;
+  }
   try {
-    await env.state.setAgentAccess(entry, !entry.agentAccess);
+    await env.state.setAgentAccess(entry, enable);
+    if (enable && entry.device && entry.device.agentPolicy === "protected") {
+      env.Toast.Info(I18n.T("panel.header.agentProtected"));
+    }
   } catch (err) {
-    env.Toast.Error(env.I18n.T("toast.action.failed"), errorMessage(err));
+    env.Toast.Error(I18n.T("toast.action.failed"), errorMessage(err));
   }
 }
 
 /**
+ * The newest log entries matching the level, crash and text filters, oldest first.
  * @param {any} env
  * @param {any} entry
+ * @param {number} [limit] Most entries returned. Defaults to LOG_DISPLAY_LIMIT.
  * @returns {any[]}
  */
-function filteredLogs(env, entry) {
+function filteredLogs(env, entry, limit) {
+  const max = typeof limit === "number" && limit > 0 ? limit : LOG_DISPLAY_LIMIT;
   const level = entry.logLevel || "all";
   const allowed =
     level === "error"
@@ -260,7 +359,9 @@ function filteredLogs(env, entry) {
   const filter = String(env.editors.logFilter.Text() || "").trim().toLowerCase();
   /** @type {any[]} */
   const out = [];
-  for (const item of entry.logs) {
+  const logs = Array.isArray(entry.logs) ? entry.logs : [];
+  for (let i = logs.length - 1; i >= 0 && out.length < max; i -= 1) {
+    const item = logs[i];
     if (!item) continue;
     if (allowed && !allowed.includes(item.level)) continue;
     if (entry.crashOnly) {
@@ -276,21 +377,53 @@ function filteredLogs(env, entry) {
     }
     out.push(item);
   }
-  return out.slice(-500);
+  return out.reverse();
 }
 
 /**
+ * The filmstrip entries whose images the screen tab shows now: the previewed frame,
+ * then the newest cards that fit the tray width.
+ * @param {any} entry
+ * @param {number} width
+ * @returns {string[]}
+ */
+function visibleFilmstripIds(entry, width) {
+  /** @type {string[]} */
+  const ids = [];
+  if (entry.mode !== "screen") return ids;
+  const selected = entry.selectedFilmstripId || "";
+  if (selected) ids.push(selected);
+  if (!entry.filmstripOpen) return ids;
+  const fit = Math.ceil(Math.max(0, (width || 440) - 20) / FILMSTRIP_CARD_STRIDE) + 1;
+  const count = Math.max(2, Math.min(8, fit));
+  const items = entry.filmstrip;
+  for (let i = items.length - 1, added = 0; i >= 0 && added < count; i -= 1) {
+    if (items[i].id === selected) continue;
+    ids.push(items[i].id);
+    added += 1;
+  }
+  return ids;
+}
+
+/**
+ * Reads the load state of already-decoded filmstrip images so the panel redraws when
+ * they land. Only reads the cache: it never fetches or decodes anything.
  * @param {any} env
  * @param {any} entry
  * @returns {string}
  */
 function collectImageStatusKey(env, entry) {
+  if (entry.mode !== "screen") return "";
   const parts = [];
-  const preview = env.state.previewImage(entry);
-  if (preview) parts.push(`p:${env.Images.State(preview).status}`);
-  for (const item of entry.filmstrip) {
-    const img = env.state.filmstripImage(entry, item);
-    if (img) parts.push(`${item.id}:${env.Images.State(img).status}`);
+  /** @type {Set<string>} */
+  const ids = new Set();
+  if (entry.selectedFilmstripId) ids.add(entry.selectedFilmstripId);
+  if (entry.filmstripOpen) {
+    for (const item of entry.filmstrip) ids.add(item.id);
+  }
+  for (const id of ids) {
+    const img = env.state.peekFilmstripImage(entry, id);
+    if (img) parts.push(`${id}:${env.Images.State(img).status}`);
   }
   return parts.join(",");
 }
@@ -322,8 +455,8 @@ async function launchPackageFromInput(env, entry) {
     env.Toast.Error(env.I18n.T("toast.error.title"), env.I18n.T("apps.packageRequired"));
     return;
   }
-  if (!entry.attached) {
-    env.Toast.Info(env.I18n.T("toast.noDevice"));
+  if (!deviceReady(entry)) {
+    toastNotReady(env, entry);
     return;
   }
   try {
@@ -345,8 +478,8 @@ async function openUrlFromInput(env, entry) {
     env.Toast.Error(env.I18n.T("toast.error.title"), env.I18n.T("apps.urlRequired"));
     return;
   }
-  if (!entry.attached) {
-    env.Toast.Info(env.I18n.T("toast.noDevice"));
+  if (!deviceReady(entry)) {
+    toastNotReady(env, entry);
     return;
   }
   try {
@@ -362,7 +495,7 @@ async function openUrlFromInput(env, entry) {
  * @param {any} entry
  */
 function copyLogs(env, entry) {
-  const logs = filteredLogs(env, entry);
+  const logs = filteredLogs(env, entry, entry.logs.length);
   const text = logs
     .map((item) => item.raw || `${item.timestamp || ""} ${item.level || ""} ${item.tag || ""}: ${item.message || ""}`)
     .join("\n");
@@ -400,6 +533,20 @@ async function sendHuman(env, entry, kind, params) {
   } catch (err) {
     env.Toast.Error(env.I18n.T("toast.action.failed"), errorMessage(err));
   }
+}
+
+/**
+ * Turns the display on, then refreshes the device so the screen-off notice clears.
+ * @param {any} env
+ * @param {any} entry
+ */
+async function wakeScreen(env, entry) {
+  await sendHuman(env, entry, "key", { key: "wakeup" });
+  // Metadata reports the new screen state only once the display is on.
+  task.delay(0.8, () => {
+    void env.state.refreshState(entry.sessionId);
+    void env.state.refreshDevices(entry.sessionId, true);
+  });
 }
 
 /**
@@ -589,7 +736,7 @@ async function pickAvd(env, entry, avd) {
  * @param {any} entry
  */
 async function startFirstStoppedAvd(env, entry) {
-  const stopped = mergeAvds(env, entry).filter((a) => a.state !== "running");
+  const stopped = mergeAvds(env, entry).filter((a) => a.state === "stopped");
   if (stopped.length > 0) {
     await pickAvd(env, entry, stopped[0]);
     return;
@@ -603,12 +750,16 @@ async function startFirstStoppedAvd(env, entry) {
  */
 async function refreshNow(env, entry) {
   if (env.localAdb) void env.localAdb.refresh(true);
-  await Promise.all([
+  const [stateOk, devicesOk] = await Promise.all([
     env.state.refreshState(entry.sessionId),
     env.state.refreshDevices(entry.sessionId, true),
     env.state.loadFilmstrip(entry),
   ]);
-  env.Toast.Success(env.I18n.T("toast.refreshed"));
+  if (stateOk && devicesOk) {
+    env.Toast.Success(env.I18n.T("toast.refreshed"));
+  } else {
+    env.Toast.Error(env.I18n.T("toast.error.title"), entry.lastRefreshError || undefined);
+  }
 }
 
 /**
@@ -653,19 +804,23 @@ async function openFormFactorMenu(env, entry, anchorKey) {
 async function openOverflowMenu(env, entry, anchorKey) {
   const I18n = env.I18n;
   const attached = entry.attached && !!entry.device;
+  const agent = agentControlState(env, entry);
+  const blocked = attached && entry.device.agentPolicy === "blocked";
   /** @type {MenuEntry[]} */
   const items = [
     {
       id: "agent-access",
       title: I18n.T("menu.agentAccess"),
       icon: "brain",
-      checked: entry.agentAccess === true,
+      checked: agent.attached && agent.on,
+      // A blocked device may only have access turned off.
+      enabled: attached && !(blocked && !agent.on),
     },
     {
       id: "screenshot",
       title: I18n.T("menu.screenshot"),
       icon: "outline-photo",
-      enabled: attached && !entry.busy,
+      enabled: deviceReady(entry) && !entry.busy,
     },
     {
       id: "filmstrip",
@@ -695,11 +850,7 @@ async function openOverflowMenu(env, entry, anchorKey) {
   });
   if (!picked) return;
   if (picked === "agent-access") {
-    try {
-      await env.state.setAgentAccess(entry, !entry.agentAccess);
-    } catch (err) {
-      env.Toast.Error(env.I18n.T("toast.action.failed"), errorMessage(err));
-    }
+    await toggleAgentAccess(env, entry);
   } else if (picked === "screenshot") {
     void env.state.sendScreenshotToChat(entry);
   } else if (picked === "filmstrip") {
@@ -763,7 +914,7 @@ function agentBannerText(env, entry) {
 function createSurfaceHandlers(env, entry) {
   return {
     down(event) {
-      if (!entry.attached || entry.busy || entry.booting) return;
+      if (!canInteract(entry)) return;
       if (event && event.button && event.button !== "left" && event.button !== "none") return;
       const disp = env.state.displaySize(entry);
       const pt = surfacePointToDevice(event, disp.width, disp.height);
@@ -795,7 +946,7 @@ function createSurfaceHandlers(env, entry) {
       const st = entry.pointerState;
       entry.pointerState = null;
       if (!st) return;
-      if (!entry.attached || entry.busy || entry.booting) return;
+      if (!canInteract(entry)) return;
       const disp = env.state.displaySize(entry);
       const upPt = surfacePointToDevice(event, disp.width, disp.height);
       const end = upPt || { x: st.x2, y: st.y2, nx: st.nx2, ny: st.ny2 };
@@ -824,7 +975,7 @@ function createSurfaceHandlers(env, entry) {
       }
     },
     scroll(event) {
-      if (!entry.attached || entry.busy || entry.booting) return;
+      if (!canInteract(entry)) return;
       if (entry.pointerState) return;
       const current = env.System.Now();
       if (entry.lastScrollAt && current - entry.lastScrollAt < 110) return;
@@ -835,7 +986,7 @@ function createSurfaceHandlers(env, entry) {
       void sendHuman(env, entry, "swipe", swipe);
     },
     keyDown(event) {
-      if (!entry.attached || entry.busy || entry.booting) return;
+      if (!canInteract(entry)) return;
       const mapped = mapSurfaceKeyEvent(event);
       if (!mapped) return;
       if (mapped.kind === "type") {
@@ -890,7 +1041,7 @@ function buildHeader(env, entry, dims) {
       onPress: () => openDevicePicker(env, entry, pickerKey),
     },
     [
-      ui.box({ w: 8, h: 8, radius: 4, fill: dotColor, shrink: false }),
+      ui.box({ w: 8, h: 8, radius: 4, fill: dotColor }),
       ui.text(attached && device ? device.name : I18n.T("panel.header.noDevice"), {
         size: 13,
         weight: "medium",
@@ -910,7 +1061,7 @@ function buildHeader(env, entry, dims) {
             standard: true,
           })
         : null,
-      ui.icon("chevron-down", { size: 12, color: "icon-weak", shrink: false }),
+      ui.icon("chevron-down", { size: 12, color: "icon-weak" }),
     ],
   );
 
@@ -952,6 +1103,7 @@ function buildHeader(env, entry, dims) {
         variant: "ghost-muted",
         label: I18n.T("panel.header.formFactor"),
         help: I18n.T("panel.header.formFactor"),
+        disabled: !deviceReady(entry),
         onPress: () => {
           void openFormFactorMenu(env, entry, `android-formfactor-${sid}`);
         },
@@ -970,31 +1122,35 @@ function buildHeader(env, entry, dims) {
       onPress: () => env.state.setFilmstripOpen(sid, !entry.filmstripOpen),
     }),
   );
+  const agent = agentControlState(env, entry);
   if (narrow) {
     children.push(
       ui.iconButton({
         key: `android-agent-${sid}`,
         icon: "brain",
         size: "small",
-        variant: entry.agentAccess ? "neutral" : "ghost-muted",
+        variant: agent.on ? "neutral" : "ghost-muted",
         label: I18n.T("panel.header.agentAccess"),
-        help: entry.agentAccess ? I18n.T("panel.header.agentAccessOn") : I18n.T("panel.header.agentAccessOff"),
-        pressed: entry.agentAccess === true,
+        help: agent.help,
+        pressed: agent.on,
+        disabled: !agent.attached,
         onPress: () => {
           void toggleAgentAccess(env, entry);
         },
       }),
     );
   } else {
+    // A pill cannot be disabled: unattached it stays muted and explains itself on press.
     children.push(
       ui.pill({
         key: `android-agent-${sid}`,
         text: I18n.T("panel.header.agentShort"),
         icon: "brain",
-        pressed: entry.agentAccess === true,
-        tone: entry.agentAccess ? "success" : undefined,
+        pressed: agent.on,
+        tone: agent.tone,
         label: I18n.T("panel.header.agentAccess"),
-        help: entry.agentAccess ? I18n.T("panel.header.agentAccessOn") : I18n.T("panel.header.agentAccessOff"),
+        help: agent.help,
+        opacity: agent.attached ? undefined : 0.6,
         onPress: () => {
           void toggleAgentAccess(env, entry);
         },
@@ -1024,7 +1180,6 @@ function buildHeader(env, entry, dims) {
       px: 8,
       gap: 2,
       align: "center",
-      shrink: false,
       fill: "bg-strong",
       border: "border-weak",
       borderSides: [0, 0, 1, 0],
@@ -1050,16 +1205,33 @@ function buildTabs(env, entry) {
   ];
   if (apkCount > 0) items[1].badge = String(apkCount);
   if (entry.latestCrash) items[2].badge = "!";
-  return ui.tabs({
-    key: "android-tabs",
-    items,
-    value: entry.mode,
-    variant: "underline",
-    size: "small",
-    onChange: (event) => {
-      if (event.value) env.state.setMode(entry.sessionId, event.value);
+  // A fixed-height bar keeps the tabs visible however tall the active tab grows.
+  return ui.frame(
+    {
+      key: "android-tabs-bar",
+      direction: "row",
+      w: "full",
+      h: 32,
+      px: 8,
+      align: "center",
+      fill: "bg-base",
+      border: "border-weak",
+      borderSides: [0, 0, 1, 0],
     },
-  });
+    [
+      ui.tabs({
+        key: "android-tabs",
+        items,
+        value: entry.mode,
+        variant: "underline",
+        size: "small",
+        w: "full",
+        onChange: (event) => {
+          if (event.value) env.state.setMode(entry.sessionId, event.value);
+        },
+      }),
+    ],
+  );
 }
 
 /**
@@ -1101,7 +1273,6 @@ function buildCrashStrip(env, entry) {
       key: "android-crash-strip",
       direction: "col",
       w: "full",
-      shrink: false,
       px: 10,
       py: 8,
       gap: 6,
@@ -1165,6 +1336,117 @@ function buildBootingStage(env, entry) {
           void env.state.cancelBoot(entry);
         },
       }),
+    ],
+  );
+}
+
+/**
+ * The stage for an attached device that is not online: unauthorized, offline,
+ * still connecting, or in recovery/bootloader.
+ * @param {any} env
+ * @param {any} entry
+ */
+function buildDeviceStateStage(env, entry) {
+  const I18n = env.I18n;
+  const device = entry.device;
+  const state = String(device.state || "unknown");
+  const waiting = state === "authorizing" || state === "connecting";
+  const message =
+    state === "unauthorized"
+      ? I18n.T("screen.unauthorized")
+      : state === "offline" || state === "detached"
+        ? I18n.T("screen.offline")
+        : deviceStateLabel(env, device);
+  return ui.col(
+    {
+      key: "android-device-state-stage",
+      w: "full",
+      maxW: 340,
+      center: true,
+      gap: 10,
+      pad: 16,
+      role: "status",
+    },
+    [
+      waiting
+        ? ui.loader({ size: 22 })
+        : ui.icon("warning", { size: 30, color: state === "unauthorized" ? "status-warning" : "status-danger" }),
+      ui.text(device.name || device.serial || I18n.T("panel.title"), {
+        size: 14,
+        weight: "semibold",
+        color: "text-strong",
+        textAlign: "center",
+        wrap: true,
+      }),
+      ui.text(message, {
+        size: 12,
+        lineHeight: 18,
+        color: "text-muted",
+        textAlign: "center",
+        wrap: true,
+      }),
+      ui.button({
+        key: "device-state-refresh",
+        text: I18n.T("common.refresh"),
+        icon: "refresh",
+        variant: "neutral",
+        size: "small",
+        disabled: entry.loadingDevices === true,
+        onPress: () => {
+          void refreshNow(env, entry);
+        },
+      }),
+    ],
+  );
+}
+
+/**
+ * A non-blocking notice pinned over the bottom of the live screen while the display is
+ * off or locked. The screen underneath stays visible and interactive.
+ * @param {any} env
+ * @param {any} entry
+ * @param {ScreenCondition} condition
+ */
+function buildScreenNotice(env, entry, condition) {
+  const I18n = env.I18n;
+  const off = condition === "off";
+  const secure = condition === "lockedSecure";
+  const title = off ? I18n.T("screen.off") : secure ? I18n.T("screen.lockedSecure") : I18n.T("screen.locked");
+  const body = off ? I18n.T("screen.offBody") : secure ? "" : I18n.T("screen.lockedBody");
+  return ui.row(
+    {
+      key: "android-screen-notice",
+      pin: { left: 6, right: 6, bottom: 6 },
+      align: "center",
+      gap: 8,
+      pad: 8,
+      radius: 6,
+      fill: "surface-1",
+      border: "border-weak",
+      borderWidth: 0.5,
+      role: "status",
+    },
+    [
+      off
+        ? ui.icon("android-power", { size: 14, color: "icon-weak" })
+        : ui.icon("lock", { size: 14, color: "icon-weak" }),
+      ui.col({ grow: 1, shrink: true, minW: 0, gap: 1 }, [
+        ui.text(title, { size: 11, weight: "semibold", color: "text-strong", wrap: true }),
+        body ? ui.text(body, { size: 10, lineHeight: 14, color: "text-muted", wrap: true }) : null,
+      ]),
+      secure
+        ? null
+        : ui.button({
+            key: "android-wake",
+            text: I18n.T("screen.wake"),
+            icon: "android-power",
+            variant: "neutral",
+            size: "small",
+            disabled: !canInteract(entry),
+            onPress: () => {
+              void wakeScreen(env, entry);
+            },
+          }),
     ],
   );
 }
@@ -1275,15 +1557,17 @@ function buildEmptyStage(env, entry, dims) {
 /**
  * @param {any} env
  * @param {any} entry
- * @param {{ width: number, height: number, bezelW: number, bezelH: number, bezelPad: number, bezelRadius: number, screenRadius: number }} layout
+ * @param {{ width: number, height: number }} dims
  * @param {number} paneH
  */
-function buildLiveStage(env, entry, layout, paneH) {
+function buildLiveStage(env, entry, dims, paneH) {
   const I18n = env.I18n;
   const device = entry.device;
   const settings = env.state.getSettings();
-  const interactive = entry.attached && !entry.busy && !entry.booting;
+  const interactive = canInteract(entry);
+  const condition = entry.booting ? "" : screenCondition(device);
   const handlers = createSurfaceHandlers(env, entry);
+  const disp = env.state.displaySize(entry);
   /** @type {any[]} */
   const screenChildren = [];
 
@@ -1296,7 +1580,8 @@ function buildLiveStage(env, entry, layout, paneH) {
     placeholder: "bg-base",
     label: I18n.T("screen.label", { name: device ? device.name : I18n.T("panel.title") }),
     focusable: true,
-    captureKeys: true,
+    // Tab, Escape and app shortcuts keep working while the screen has focus.
+    captureKeys: false,
     onPointerDown: interactive ? handlers.down : undefined,
     onPointerMove: interactive ? handlers.move : undefined,
     onPointerUp: interactive ? handlers.up : undefined,
@@ -1309,6 +1594,60 @@ function buildLiveStage(env, entry, layout, paneH) {
   screenChildren.push(ui.surface(surfaceProps));
 
   if (!entry.surfaceImage) {
+    const failing = !!(entry.stream && Number(entry.stream.consecutiveFailures) >= 3);
+    /** @type {any[]} */
+    const placeholder = [];
+    if (entry.paused) {
+      placeholder.push(
+        ui.icon("android-pause", { size: 24, color: "icon-weaker" }),
+        ui.text(I18n.T("screen.stream.paused"), {
+          size: 12,
+          color: "text-muted",
+          textAlign: "center",
+          wrap: true,
+        }),
+      );
+    } else if (condition === "off") {
+      placeholder.push(
+        ui.icon("android-power", { size: 24, color: "icon-weaker" }),
+        ui.text(I18n.T("screen.off"), {
+          size: 12,
+          weight: "semibold",
+          color: "text-strong",
+          textAlign: "center",
+          wrap: true,
+        }),
+        ui.text(I18n.T("screen.offBody"), {
+          size: 11,
+          lineHeight: 16,
+          color: "text-muted",
+          textAlign: "center",
+          wrap: true,
+        }),
+        ui.button({
+          key: "android-wake-placeholder",
+          text: I18n.T("screen.wake"),
+          icon: "android-power",
+          variant: "neutral",
+          size: "small",
+          disabled: !interactive,
+          onPress: () => {
+            void wakeScreen(env, entry);
+          },
+        }),
+      );
+    } else {
+      placeholder.push(
+        failing ? ui.icon("outline-photo", { size: 22, color: "icon-weaker" }) : ui.loader({ size: 20 }),
+        ui.text(failing ? I18n.T("screen.noFrames") : I18n.T("screen.placeholder"), {
+          size: 12,
+          lineHeight: 18,
+          color: "text-muted",
+          textAlign: "center",
+          wrap: true,
+        }),
+      );
+    }
     screenChildren.push(
       ui.col(
         {
@@ -1318,17 +1657,7 @@ function buildLiveStage(env, entry, layout, paneH) {
           gap: 8,
           pad: 12,
         },
-        [
-          entry.paused
-            ? ui.icon("android-pause", { size: 24, color: "icon-weaker" })
-            : ui.loader({ size: 20 }),
-          ui.text(entry.paused ? I18n.T("screen.stream.paused") : I18n.T("screen.placeholder"), {
-            size: 12,
-            color: "text-muted",
-            textAlign: "center",
-            wrap: true,
-          }),
-        ],
+        placeholder,
       ),
     );
   }
@@ -1388,6 +1717,11 @@ function buildLiveStage(env, entry, layout, paneH) {
     );
   }
 
+  // With frames showing, the off or locked notice sits over the bottom of the screen.
+  if (condition && entry.surfaceImage) {
+    screenChildren.push(buildScreenNotice(env, entry, condition));
+  }
+
   if (entry.booting) {
     screenChildren.push(
       ui.col(
@@ -1426,42 +1760,20 @@ function buildLiveStage(env, entry, layout, paneH) {
     );
   }
 
-  const bezel = ui.frame(
-    {
-      key: "android-bezel",
-      w: layout.bezelW,
-      h: layout.bezelH,
-      pad: layout.bezelPad,
-      radius: layout.bezelRadius,
-      fill: "bg-strong",
-      border: "border-base",
-      borderWidth: 1,
-      shadow: "floating",
-      direction: "box",
-      shrink: false,
-    },
-    [
-      ui.box(
-        {
-          key: "android-screen",
-          w: "full",
-          h: "full",
-          radius: layout.screenRadius,
-          clip: layout.screenRadius,
-          fill: "bg-base",
-        },
-        screenChildren,
-      ),
-    ],
-  );
-
+  const rowW = Math.max(200, (dims.width || 440) - 16);
   const above = [];
+  // Rows above the bezel take height from it, so the bezel is never clipped.
+  let aboveH = 0;
   if (entry.error) {
+    const errorText = String(entry.error);
+    const perLine = Math.max(20, Math.floor((rowW - 40) / 5.5));
+    const lines = Math.min(4, Math.max(1, Math.ceil(errorText.length / perLine)));
+    aboveH += lines * 14 + 10 + 6;
     above.push(
       ui.row(
         {
           key: "android-stream-error",
-          maxW: Math.max(200, layout.bezelW),
+          maxW: rowW,
           align: "center",
           gap: 6,
           px: 8,
@@ -1473,11 +1785,12 @@ function buildLiveStage(env, entry, layout, paneH) {
         },
         [
           ui.icon("warning", { size: 12, color: "status-danger" }),
-          ui.text(entry.error, {
+          ui.text(errorText, {
             size: 10,
             lineHeight: 14,
             color: "status-danger",
             wrap: true,
+            maxLines: 4,
             shrink: true,
             minW: 0,
           }),
@@ -1486,6 +1799,7 @@ function buildLiveStage(env, entry, layout, paneH) {
     );
   }
   if (entry.paused && entry.surfaceImage) {
+    aboveH += 22 + 6;
     above.push(
       ui.row(
         {
@@ -1506,7 +1820,42 @@ function buildLiveStage(env, entry, layout, paneH) {
       ),
     );
   }
-  void paneH;
+
+  const layout = computeBezelLayout(
+    dims.width,
+    Math.max(140, paneH - aboveH),
+    disp.width,
+    disp.height,
+    entry.filmstripOpen,
+  );
+  const bezel = ui.frame(
+    {
+      key: "android-bezel",
+      w: layout.bezelW,
+      h: layout.bezelH,
+      pad: layout.bezelPad,
+      radius: layout.bezelRadius,
+      fill: "bg-strong",
+      border: "border-base",
+      borderWidth: 1,
+      shadow: "floating",
+      direction: "box",
+    },
+    [
+      ui.box(
+        {
+          key: "android-screen",
+          w: "full",
+          h: "full",
+          radius: layout.screenRadius,
+          clip: layout.screenRadius,
+          fill: "bg-base",
+        },
+        screenChildren,
+      ),
+    ],
+  );
+
   return ui.col(
     {
       key: "android-live-stage",
@@ -1530,8 +1879,13 @@ function buildLiveStage(env, entry, layout, paneH) {
  */
 function buildPreviewStage(env, entry, item, layout) {
   const I18n = env.I18n;
-  const image = env.state.previewImage(entry);
-  const status = image ? env.Images.State(image).status : "failed";
+  const image = env.state.peekPreviewImage(entry);
+  const fetchStatus = env.state.peekFilmstripStatus(entry, item.id);
+  const status = image
+    ? env.Images.State(image).status
+    : fetchStatus === "failed"
+      ? "failed"
+      : "loading";
   /** @type {any[]} */
   const screenChildren = [];
   if (image && status !== "failed") {
@@ -1573,7 +1927,6 @@ function buildPreviewStage(env, entry, item, layout) {
       borderWidth: 1,
       shadow: "floating",
       direction: "box",
-      shrink: false,
     },
     [
       ui.box(
@@ -1600,7 +1953,6 @@ function buildPreviewStage(env, entry, item, layout) {
       fill: "surface-1",
       border: "border-weak",
       borderWidth: 0.5,
-      shrink: false,
     },
     [
       ui.row({ w: "full", align: "center", gap: 6 }, [
@@ -1666,7 +2018,9 @@ function buildFilmstripTray(env, entry, dims) {
   const cards = [];
   const ordered = items.slice().reverse();
   for (const item of ordered) {
-    const image = env.state.filmstripImage(entry, item);
+    // Only already-decoded images: loading happens after the render (requestFilmstripImages).
+    const image = env.state.peekFilmstripImage(entry, item.id);
+    const fetchStatus = env.state.peekFilmstripStatus(entry, item.id);
     const selected = entry.selectedFilmstripId === item.id;
     const status = image ? env.Images.State(image).status : "failed";
     const label = item.label || actionLabel(env, item.action);
@@ -1683,14 +2037,15 @@ function buildFilmstripTray(env, entry, dims) {
             label,
           })
         : ui.row({ key: `film-${item.id}-ph`, w: "full", h: 58, center: true, radius: 4, fill: "surface-2" }, [
-            ui.icon("outline-photo", { size: 18, color: "icon-weaker" }),
+            fetchStatus === "loading"
+              ? ui.loader({ size: 14 })
+              : ui.icon("outline-photo", { size: 18, color: "icon-weaker" }),
           ]);
     cards.push(
       ui.col(
         {
           key: `film-${item.id}`,
           w: 128,
-          shrink: false,
           gap: 4,
           pad: 5,
           radius: 6,
@@ -1741,7 +2096,7 @@ function buildFilmstripTray(env, entry, dims) {
     );
   }
   const header = ui.row(
-    { key: "filmstrip-header", w: "full", align: "center", gap: 6, px: 10, py: 5, shrink: false },
+    { key: "filmstrip-header", w: "full", align: "center", gap: 6, px: 10, py: 5 },
     [
       ui.icon("android-filmstrip", { size: 14, color: "icon-weak" }),
       ui.text(I18n.T("filmstrip.title"), { size: 12, weight: "semibold", color: "text-strong" }),
@@ -1782,7 +2137,6 @@ function buildFilmstripTray(env, entry, dims) {
       key: "android-filmstrip-tray",
       direction: "col",
       w: "full",
-      shrink: false,
       fill: "bg-weak",
       border: "border-weak",
       borderSides: [1, 0, 0, 0],
@@ -1802,7 +2156,8 @@ function buildScreenTab(env, entry, dims) {
   if (crashVisible) children.push(buildCrashStrip(env, entry));
   const disp = env.state.displaySize(entry);
   const previewItem = env.state.selectedFilmstripEntry(entry);
-  const chromeH = 40 + 34 + 44 + (crashVisible ? 82 : 0);
+  // Header (40) + tab bar (32) + nav dock (44), plus the crash strip when shown.
+  const chromeH = 40 + 32 + 44 + (crashVisible ? 82 : 0);
   const paneH = Math.max(160, dims.height - chromeH);
   /** @type {any} */
   let stage;
@@ -1816,8 +2171,11 @@ function buildScreenTab(env, entry, dims) {
     );
     stage = buildPreviewStage(env, entry, previewItem, layout);
   } else if (entry.attached && entry.device) {
-    const layout = computeBezelLayout(dims.width, paneH, disp.width, disp.height, entry.filmstripOpen);
-    stage = buildLiveStage(env, entry, layout, paneH);
+    // A booting emulator reports `offline` first; keep the boot overlay for it.
+    stage =
+      entry.booting || entry.device.state === "device"
+        ? buildLiveStage(env, entry, dims, paneH)
+        : buildDeviceStateStage(env, entry);
   } else if (entry.booting) {
     stage = buildBootingStage(env, entry);
   } else {
@@ -1870,7 +2228,7 @@ function buildApkCard(env, entry, apk, nowMs) {
           ? "accent"
           : "neutral";
   const installing = entry.installingPath === relativePath;
-  const canInstall = entry.attached && !!entry.device && !entry.installingPath && !entry.busy;
+  const canInstall = deviceReady(entry) && !entry.installingPath && !entry.busy;
   const versionText = [
     apk.versionName ? I18n.T("apps.version", { version: apk.versionName }) : "",
     apk.versionCode ? `(${apk.versionCode})` : "",
@@ -1950,7 +2308,7 @@ function buildAppsTab(env, entry, dims) {
   const nowMs = env.System.Now();
   const children = [];
   children.push(
-    ui.row({ key: "apps-header", w: "full", align: "center", gap: 6, shrink: false }, [
+    ui.row({ key: "apps-header", w: "full", align: "center", gap: 6 }, [
       ui.icon("grid-plus", { size: 15, color: "icon-weak" }),
       ui.text(I18n.T("apps.title"), {
         size: 13,
@@ -2003,7 +2361,7 @@ function buildAppsTab(env, entry, dims) {
   } else {
     for (const apk of entry.apks) children.push(buildApkCard(env, entry, apk, nowMs));
   }
-  const canAct = entry.attached && !!entry.device;
+  const canAct = deviceReady(entry);
   children.push(
     ui.col(
       {
@@ -2072,7 +2430,14 @@ function buildAppsTab(env, entry, dims) {
           }),
         ]),
         !canAct
-          ? ui.text(I18n.T("apps.attachHint"), { size: 11, color: "text-muted", wrap: true })
+          ? ui.text(
+              !entry.attached || !entry.device
+                ? I18n.T("apps.attachHint")
+                : entry.device.state === "unauthorized"
+                  ? I18n.T("screen.unauthorized")
+                  : I18n.T("screen.offline"),
+              { size: 11, color: "text-muted", wrap: true },
+            )
           : null,
       ],
     ),
@@ -2187,7 +2552,6 @@ function buildCrashCard(env, entry) {
       fill: "status-danger-bg",
       border: "border-weak",
       borderWidth: 0.5,
-      shrink: false,
     },
     rows,
   );
@@ -2209,9 +2573,12 @@ function buildLogsTab(env, entry, dims) {
     { id: "warn", icon: "info", label: I18n.T("logs.level.warn") },
     { id: "info", icon: "info", label: I18n.T("logs.level.info") },
   ];
+  const ready = deviceReady(entry);
+  const logs = filteredLogs(env, entry);
+  const hasLogs = logs.length > 0;
   children.push(
     ui.row(
-      { key: "logs-toolbar-1", w: "full", gap: 6, align: "center", wrap: true, shrink: false },
+      { key: "logs-toolbar-1", w: "full", gap: 6, align: "center", wrap: true },
       [
         ui.segmented({
           key: "logs-level",
@@ -2235,14 +2602,13 @@ function buildLogsTab(env, entry, dims) {
   );
   children.push(
     ui.row(
-      { key: "logs-toolbar-2", w: "full", gap: 4, align: "center", wrap: true, shrink: false },
+      { key: "logs-toolbar-2", w: "full", gap: 4, align: "center", wrap: true },
       [
         ui.field({
           key: "logs-filter",
           editor: env.editors.logFilter,
           placeholder: I18n.T("logs.filterPlaceholder"),
           size: "small",
-          variant: "filter",
           icon: "magnifying-glass",
           clearable: true,
           grow: 1,
@@ -2255,6 +2621,7 @@ function buildLogsTab(env, entry, dims) {
           variant: "ghost-muted",
           label: I18n.T("common.refresh"),
           help: I18n.T("common.refresh"),
+          disabled: !ready || entry.loadingLogs === true,
           onPress: () => {
             void env.state.loadLogcat(entry);
           },
@@ -2266,6 +2633,7 @@ function buildLogsTab(env, entry, dims) {
           variant: "ghost-muted",
           label: I18n.T("logs.copy"),
           help: I18n.T("logs.copy"),
+          disabled: !hasLogs,
           onPress: () => copyLogs(env, entry),
         }),
         ui.iconButton({
@@ -2275,6 +2643,7 @@ function buildLogsTab(env, entry, dims) {
           variant: "ghost-muted",
           label: I18n.T("logs.clear"),
           help: I18n.T("logs.clear"),
+          disabled: !ready,
           onPress: () => {
             void clearLogsWithToast(env, entry);
           },
@@ -2285,14 +2654,14 @@ function buildLogsTab(env, entry, dims) {
           icon: "speech-bubble",
           variant: "neutral",
           size: "small",
+          disabled: !hasLogs,
           onPress: () => {
-            void env.state.sendLogsToChat(entry, filteredLogs(env, entry));
+            void env.state.sendLogsToChat(entry, filteredLogs(env, entry, entry.logs.length));
           },
         }),
       ],
     ),
   );
-  const logs = filteredLogs(env, entry);
   const rows = logs.map((item) =>
     ui.text(
       `${item.timestamp || ""} ${item.level || "I"} ${item.tag || ""}: ${item.message || ""}`.trim(),
@@ -2345,6 +2714,7 @@ function buildLogsTab(env, entry, dims) {
  */
 function buildFormFactorSection(env, entry) {
   const I18n = env.I18n;
+  const ready = deviceReady(entry);
   const rows = [];
   rows.push(
     ui.text(I18n.T("devices.formFactors.description"), {
@@ -2380,8 +2750,8 @@ function buildFormFactorSection(env, entry) {
           hover: "surface-hover",
           press: "surface-press",
           hoverTransition: "instant",
-          disabled: !entry.attached,
-          opacity: entry.attached ? undefined : 0.5,
+          disabled: !ready,
+          opacity: ready ? undefined : 0.5,
           onPress: () => {
             void applyFormFactorWithToast(env, entry, preset.id);
           },
@@ -2418,8 +2788,8 @@ function buildFormFactorSection(env, entry) {
         hover: "surface-hover",
         press: "surface-press",
         hoverTransition: "instant",
-        disabled: !entry.attached,
-        opacity: entry.attached ? undefined : 0.5,
+        disabled: !ready,
+        opacity: ready ? undefined : 0.5,
         onPress: () => openCustomFormFactorDialog(env, entry),
       },
       [
@@ -2495,7 +2865,7 @@ function buildAvdSection(env, entry) {
         },
         [
           ui.row({ w: "full", align: "center", gap: 8 }, [
-            ui.box({ w: 8, h: 8, radius: 4, fill: dotColor, shrink: false }),
+            ui.box({ w: 8, h: 8, radius: 4, fill: dotColor }),
             ui.col({ grow: 1, shrink: true, minW: 0, gap: 1 }, [
               ui.text(avd.name, {
                 size: 12,
@@ -2838,7 +3208,7 @@ function buildDevicesTab(env, entry, dims) {
  */
 function buildNavDock(env, entry, dims) {
   const I18n = env.I18n;
-  const canAct = entry.attached && !!entry.device && !entry.busy && !entry.booting;
+  const canAct = canInteract(entry);
   /** @param {string} key */
   const sendKey = (key) => {
     void sendHuman(env, entry, "key", { key });
@@ -2937,7 +3307,6 @@ function buildNavDock(env, entry, dims) {
       px: 8,
       gap: 1,
       align: "center",
-      shrink: false,
       fill: "bg-strong",
       border: "border-weak",
       borderSides: [1, 0, 0, 0],
@@ -2957,6 +3326,21 @@ function buildNavDock(env, entry, dims) {
 function buildPanel(env, view, props, entry, dims) {
   void view;
   void props;
+  // Header, tabs and dock render outside the guard so a failing tab can always be left.
+  /** @type {any} */
+  let body;
+  try {
+    body =
+      entry.mode === "apps"
+        ? buildAppsTab(env, entry, dims)
+        : entry.mode === "logs"
+          ? buildLogsTab(env, entry, dims)
+          : entry.mode === "devices"
+            ? buildDevicesTab(env, entry, dims)
+            : buildScreenTab(env, entry, dims);
+  } catch (err) {
+    body = buildTabErrorCard(env, entry, err);
+  }
   return ui.frame(
     {
       key: "android-panel-root",
@@ -2965,17 +3349,78 @@ function buildPanel(env, view, props, entry, dims) {
       h: "full",
       fill: "bg-base",
     },
+    [buildHeader(env, entry, dims), buildTabs(env, entry), body, buildNavDock(env, entry, dims)],
+  );
+}
+
+/**
+ * Shown in place of a tab whose render threw, with a way back to the live screen.
+ * @param {any} env
+ * @param {any} entry
+ * @param {unknown} err
+ */
+function buildTabErrorCard(env, entry, err) {
+  const I18n = env.I18n;
+  const message = errorMessage(err);
+  return ui.col(
+    {
+      key: "android-tab-error",
+      w: "full",
+      grow: 1,
+      minH: 0,
+      center: true,
+      gap: 10,
+      pad: 16,
+      role: "alert",
+    },
     [
-      buildHeader(env, entry, dims),
-      buildTabs(env, entry),
-      entry.mode === "apps"
-        ? buildAppsTab(env, entry, dims)
-        : entry.mode === "logs"
-          ? buildLogsTab(env, entry, dims)
-          : entry.mode === "devices"
-            ? buildDevicesTab(env, entry, dims)
-            : buildScreenTab(env, entry, dims),
-      buildNavDock(env, entry, dims),
+      ui.icon("warning", { size: 28, color: "status-danger" }),
+      ui.text(I18n.T("panel.tabError"), {
+        size: 13,
+        weight: "semibold",
+        color: "text-strong",
+        textAlign: "center",
+        wrap: true,
+      }),
+      message
+        ? ui.text(message, {
+            size: 11,
+            lineHeight: 16,
+            mono: true,
+            color: "text-muted",
+            textAlign: "center",
+            wrap: true,
+            maxLines: 4,
+            selectable: true,
+          })
+        : null,
+      ui.row({ gap: 6, wrap: true, justify: "center", align: "center" }, [
+        ui.button({
+          key: "tab-error-back",
+          text: I18n.T("panel.backToScreen"),
+          icon: "monitor",
+          variant: "contrast",
+          size: "small",
+          onPress: () => {
+            env.state.selectFilmstrip(entry, null);
+            env.state.setMode(entry.sessionId, "screen");
+            entry.uiVersion += 1;
+            env.redraw();
+          },
+        }),
+        ui.button({
+          key: "tab-error-retry",
+          text: I18n.T("common.retry"),
+          icon: "refresh",
+          variant: "neutral",
+          size: "small",
+          onPress: () => {
+            entry.uiVersion += 1;
+            env.redraw();
+            void env.state.activateEntry(entry);
+          },
+        }),
+      ]),
     ],
   );
 }
@@ -3005,6 +3450,8 @@ function renderPanel(env, view, props) {
     props.active === true && (placement === "mobile" || panelState === "visible");
   env.state.setEntryActive(sid, visible);
   const imageKey = collectImageStatusKey(env, entry);
+  // Fetching and decoding run after this render, two images at a time.
+  if (visible) env.state.requestFilmstripImages(entry, visibleFilmstripIds(entry, width));
   const version = [
     env.changed.Version(),
     entry.uiVersion,
@@ -3101,7 +3548,7 @@ function pickerDeviceRow(env, entry, device) {
           },
     },
     [
-      ui.box({ w: 8, h: 8, radius: 4, fill: dot, shrink: false }),
+      ui.box({ w: 8, h: 8, radius: 4, fill: dot }),
       ui.col({ grow: 1, shrink: true, minW: 0, gap: 1 }, [
         ui.text(device.name || device.serial || "", {
           size: 13,
@@ -3221,14 +3668,19 @@ function buildDevicePicker(env, entry) {
     (/** @type {any} */ d) =>
       !(d.source === "desktop" && (localSerials.has(d.serial) || (d.key && d.key.hostId === bridgeId))),
   );
+  // A server on this computer lists the same devices again: keep its entries only.
+  const serverSerials = env.isLocalServer()
+    ? new Set(serverDevices.map((/** @type {any} */ d) => d.serial))
+    : null;
   /** @type {any[]} */
-  const thisComputer =
+  const thisComputer = (
     local.length > 0
       ? local
       : entry.devices.filter(
           (/** @type {any} */ d) => d.source === "desktop" && d.key && d.key.hostId === bridgeId,
-        );
-  const stoppedAvds = mergeAvds(env, entry).filter((a) => a.state !== "running");
+        )
+  ).filter((/** @type {any} */ d) => !(serverSerials && serverSerials.has(d.serial)));
+  const stoppedAvds = mergeAvds(env, entry).filter((a) => a.state === "stopped");
   const children = [];
   if (serverDevices.length > 0) {
     children.push(pickerHeading(env, "picker-head-server", I18n.T("picker.serverDevices")));
@@ -3361,6 +3813,8 @@ function onClose(env, props) {
       // ignore
     }
   }
+  // A closed panel shows no filmstrip: free its decoded images.
+  env.state.releaseImages(entry);
   entry.uiVersion += 1;
   env.redraw();
 }
@@ -3429,9 +3883,20 @@ async function commandInstallLatest(env) {
 /**
  * @param {any} env
  */
-function commandRefresh(env) {
-  env.state.refreshAll(true);
-  env.Toast.Info(env.I18n.T("toast.refreshed"));
+async function commandRefresh(env) {
+  const ok = await env.state.refreshAll(true);
+  if (ok) {
+    env.Toast.Success(env.I18n.T("toast.refreshed"));
+    return;
+  }
+  let detail = "";
+  for (const entry of env.state.bySession.values()) {
+    if (entry.lastRefreshError) {
+      detail = entry.lastRefreshError;
+      break;
+    }
+  }
+  env.Toast.Error(env.I18n.T("toast.error.title"), detail || undefined);
 }
 
 module.exports = {

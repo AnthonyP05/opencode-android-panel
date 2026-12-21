@@ -78,19 +78,20 @@ function settingsEntries(I18n) {
  * @param {any} env
  */
 function createDialogs(env) {
-  /** @type {{ sessionId: string, busy: boolean, error: string, message: string, services: Array<{ name: string, type: string, address: string }> }} */
+  // Renders only read these; opening a dialog, its handlers and deferred tasks write them.
+  /** @type {{ busy: boolean, error: string, message: string, services: Array<{ name: string, type: string, address: string }> }} */
   const wirelessState = {
-    sessionId: "",
     busy: false,
     error: "",
     message: "",
     services: [],
   };
-  /** @type {{ sessionId: string, avdName: string, loadedFor: string, loading: boolean, busy: string, error: string, message: string, confirmDelete: string, snapshots: Array<{ name: string, detail: string }> }} */
+  /** @type {{ sessionId: string, avdName: string, loadedFor: string, pendingKey: string, loading: boolean, busy: string, error: string, message: string, confirmDelete: string, snapshots: Array<{ name: string, detail: string }> }} */
   const snapshotsState = {
     sessionId: "",
     avdName: "",
     loadedFor: "",
+    pendingKey: "",
     loading: false,
     busy: "",
     error: "",
@@ -98,17 +99,18 @@ function createDialogs(env) {
     confirmDelete: "",
     snapshots: [],
   };
-  /** @type {{ sessionId: string, busy: boolean, error: string }} */
+  /** @type {{ busy: boolean, error: string }} */
   const formState = {
-    sessionId: "",
     busy: false,
     error: "",
   };
+  /** The ADB path last copied from the settings store into its editor. */
+  let syncedAdbPath = env.state.getSettings().adbPath;
 
   /**
-   * @param {any} entry
+   * @param {string} sessionId
    */
-  function buildWireless(entry) {
+  function buildWireless(sessionId) {
     const I18n = env.I18n;
     const rows = [];
     rows.push(
@@ -221,7 +223,7 @@ function createDialogs(env) {
           loading: wirelessState.busy,
           disabled: wirelessState.busy,
           onPress: () => {
-            void runWireless(entry, "pair");
+            void runWireless(sessionId, "pair");
           },
         }),
         ui.button({
@@ -232,7 +234,7 @@ function createDialogs(env) {
           size: "small",
           disabled: wirelessState.busy,
           onPress: () => {
-            void runWireless(entry, "connect");
+            void runWireless(sessionId, "connect");
           },
         }),
         ui.button({
@@ -243,7 +245,7 @@ function createDialogs(env) {
           size: "small",
           disabled: wirelessState.busy,
           onPress: () => {
-            void runWireless(entry, "discover");
+            void runWireless(sessionId, "discover");
           },
         }),
       ]),
@@ -278,12 +280,13 @@ function createDialogs(env) {
   }
 
   /**
-   * @param {any} entry
+   * @param {string} sessionId
    * @param {"pair" | "connect" | "discover"} action
    */
-  async function runWireless(entry, action) {
+  async function runWireless(sessionId, action) {
     if (wirelessState.busy) return;
     const I18n = env.I18n;
+    const entry = env.state.ensureSession(sessionId);
     const address = String(env.editors.wirelessAddress.Text() || "").trim();
     const code = String(env.editors.wirelessCode.Text() || "").trim();
     if (action === "pair" && (!address || !code)) {
@@ -369,12 +372,11 @@ function createDialogs(env) {
   function renderWireless(view, props) {
     const data = props && props.data ? props.data : {};
     const sessionId = typeof data.sessionId === "string" ? data.sessionId : "";
-    wirelessState.sessionId = sessionId;
-    const entry = env.state.ensureSession(sessionId);
     const version = [
       env.changed.Version(),
       env.I18n.Locale().id,
       view.dark ? "d" : "l",
+      sessionId,
       env.editors.wirelessAddress.Version(),
       env.editors.wirelessCode.Version(),
       wirelessState.busy ? 1 : 0,
@@ -382,11 +384,32 @@ function createDialogs(env) {
       wirelessState.message,
       wirelessState.services.length,
     ].join("|");
-    return view.Memo("android-wireless-dialog", version, () => buildWireless(entry));
+    return view.Memo("android-wireless-dialog", version, () => buildWireless(sessionId));
+  }
+
+  /**
+   * Points the snapshots dialog at an AVD and starts listing its snapshots. Call it when
+   * opening the dialog; a render that finds no state for its AVD defers it here.
+   * @param {string} sessionId
+   * @param {string} avdName
+   */
+  function openSnapshots(sessionId, avdName) {
+    const key = `${sessionId}:${avdName}`;
+    snapshotsState.loadedFor = key;
+    snapshotsState.pendingKey = "";
+    snapshotsState.sessionId = sessionId;
+    snapshotsState.avdName = avdName;
+    snapshotsState.snapshots = [];
+    snapshotsState.error = "";
+    snapshotsState.message = "";
+    snapshotsState.confirmDelete = "";
+    snapshotsState.busy = "";
+    snapshotsState.loading = !!avdName;
+    env.redraw();
+    if (avdName) void loadSnapshots();
   }
 
   async function loadSnapshots() {
-    const I18n = env.I18n;
     const sessionId = snapshotsState.sessionId;
     const avdName = snapshotsState.avdName;
     if (!avdName) return;
@@ -494,8 +517,18 @@ function createDialogs(env) {
     }
   }
 
-  function buildSnapshots() {
+  /**
+   * @param {string} key
+   * @param {string} avdName
+   */
+  function buildSnapshots(key, avdName) {
     const I18n = env.I18n;
+    // Until the deferred open runs for this AVD, show it loading, never another AVD's list.
+    const current = snapshotsState.loadedFor === key;
+    const loading = !current || snapshotsState.loading;
+    const snapshots = current ? snapshotsState.snapshots : [];
+    const error = current ? snapshotsState.error : "";
+    const message = current ? snapshotsState.message : "";
     const rows = [];
     rows.push(
       ui.col({ w: "full", gap: 4 }, [
@@ -516,8 +549,8 @@ function createDialogs(env) {
             icon: "plus",
             variant: "contrast",
             size: "small",
-            loading: snapshotsState.busy === "save",
-            disabled: !!snapshotsState.busy,
+            loading: current && snapshotsState.busy === "save",
+            disabled: !current || !!snapshotsState.busy,
             onPress: () => {
               void runSnapshotAction("save");
             },
@@ -525,9 +558,9 @@ function createDialogs(env) {
         ]),
       ]),
     );
-    if (snapshotsState.error) {
+    if (error) {
       rows.push(
-        ui.text(snapshotsState.error, {
+        ui.text(error, {
           size: 12,
           lineHeight: 18,
           color: "status-danger",
@@ -535,21 +568,21 @@ function createDialogs(env) {
           wrap: true,
         }),
       );
-    } else if (snapshotsState.message) {
+    } else if (message) {
       rows.push(
-        ui.text(snapshotsState.message, { size: 12, color: "text-muted", wrap: true }),
+        ui.text(message, { size: 12, color: "text-muted", wrap: true }),
       );
     }
     /** @type {any[]} */
     const listRows = [];
-    if (snapshotsState.loading) {
+    if (loading) {
       listRows.push(
         ui.row({ key: "snapshots-loading", w: "full", align: "center", gap: 8, py: 8 }, [
           ui.loader({ size: 14 }),
           ui.text(I18n.T("common.loading"), { size: 12, color: "text-muted" }),
         ]),
       );
-    } else if (snapshotsState.snapshots.length === 0) {
+    } else if (snapshots.length === 0) {
       listRows.push(
         ui.text(I18n.T("snapshots.empty"), {
           key: "snapshots-empty",
@@ -561,7 +594,7 @@ function createDialogs(env) {
         }),
       );
     } else {
-      for (const snap of snapshotsState.snapshots) {
+      for (const snap of snapshots) {
         const confirming = snapshotsState.confirmDelete === snap.name;
         listRows.push(
           ui.col(
@@ -680,7 +713,7 @@ function createDialogs(env) {
       ui.dialogHeader({
         key: "snapshots-header",
         title: I18n.T("snapshots.title"),
-        description: I18n.T("snapshots.description", { name: snapshotsState.avdName }),
+        description: I18n.T("snapshots.description", { name: avdName }),
         closeLabel: I18n.T("common.close"),
       }),
       ...rows,
@@ -696,18 +729,14 @@ function createDialogs(env) {
     const sessionId = typeof data.sessionId === "string" ? data.sessionId : "";
     const avdName = typeof data.avdName === "string" ? data.avdName : "";
     const key = `${sessionId}:${avdName}`;
-    if (snapshotsState.loadedFor !== key) {
-      snapshotsState.loadedFor = key;
-      snapshotsState.sessionId = sessionId;
-      snapshotsState.avdName = avdName;
-      snapshotsState.snapshots = [];
-      snapshotsState.error = "";
-      snapshotsState.message = "";
-      snapshotsState.confirmDelete = "";
-      snapshotsState.busy = "";
-      snapshotsState.loading = true;
+    // Opened without openSnapshots (e.g. restored by the host): initialize after this
+    // render, once per AVD.
+    if (snapshotsState.loadedFor !== key && snapshotsState.pendingKey !== key) {
+      snapshotsState.pendingKey = key;
       task.defer(() => {
-        void loadSnapshots();
+        if (snapshotsState.pendingKey === key && snapshotsState.loadedFor !== key) {
+          openSnapshots(sessionId, avdName);
+        }
       });
     }
     const version = [
@@ -715,6 +744,7 @@ function createDialogs(env) {
       env.I18n.Locale().id,
       view.dark ? "d" : "l",
       env.editors.snapshotName.Version(),
+      key,
       snapshotsState.loadedFor,
       snapshotsState.loading ? 1 : 0,
       snapshotsState.busy,
@@ -723,10 +753,13 @@ function createDialogs(env) {
       snapshotsState.confirmDelete,
       snapshotsState.snapshots.length,
     ].join("|");
-    return view.Memo("android-snapshots-dialog", version, () => buildSnapshots());
+    return view.Memo("android-snapshots-dialog", version, () => buildSnapshots(key, avdName));
   }
 
-  function buildCustomFormFactor() {
+  /**
+   * @param {string} sessionId
+   */
+  function buildCustomFormFactor(sessionId) {
     const I18n = env.I18n;
     const fields = [
       { key: "custom-width-field", label: I18n.T("formFactor.width"), editor: env.editors.customWidth, placeholder: "1080" },
@@ -771,7 +804,7 @@ function createDialogs(env) {
           size: "small",
           disabled: formState.busy,
           onPress: () => {
-            void resetFormFactor();
+            void resetFormFactor(sessionId);
           },
         }),
         ui.spacer({ grow: 1 }),
@@ -793,14 +826,17 @@ function createDialogs(env) {
           loading: formState.busy,
           disabled: formState.busy,
           onPress: () => {
-            void applyCustomFormFactor();
+            void applyCustomFormFactor(sessionId);
           },
         }),
       ]),
     ]);
   }
 
-  async function applyCustomFormFactor() {
+  /**
+   * @param {string} sessionId
+   */
+  async function applyCustomFormFactor(sessionId) {
     const I18n = env.I18n;
     const width = Number.parseInt(String(env.editors.customWidth.Text() || ""), 10);
     const height = Number.parseInt(String(env.editors.customHeight.Text() || ""), 10);
@@ -820,7 +856,7 @@ function createDialogs(env) {
       env.redraw();
       return;
     }
-    const entry = env.state.ensureSession(formState.sessionId);
+    const entry = env.state.ensureSession(sessionId);
     formState.busy = true;
     formState.error = "";
     env.redraw();
@@ -836,9 +872,12 @@ function createDialogs(env) {
     }
   }
 
-  async function resetFormFactor() {
+  /**
+   * @param {string} sessionId
+   */
+  async function resetFormFactor(sessionId) {
     const I18n = env.I18n;
-    const entry = env.state.ensureSession(formState.sessionId);
+    const entry = env.state.ensureSession(sessionId);
     formState.busy = true;
     formState.error = "";
     env.redraw();
@@ -860,11 +899,12 @@ function createDialogs(env) {
    */
   function renderCustomFormFactor(view, props) {
     const data = props && props.data ? props.data : {};
-    formState.sessionId = typeof data.sessionId === "string" ? data.sessionId : "";
+    const sessionId = typeof data.sessionId === "string" ? data.sessionId : "";
     const version = [
       env.changed.Version(),
       env.I18n.Locale().id,
       view.dark ? "d" : "l",
+      sessionId,
       env.editors.customWidth.Version(),
       env.editors.customHeight.Version(),
       env.editors.customDensity.Version(),
@@ -872,7 +912,7 @@ function createDialogs(env) {
       formState.error,
     ].join("|");
     return view.Memo("android-custom-form-factor-dialog", version, () =>
-      buildCustomFormFactor(),
+      buildCustomFormFactor(sessionId),
     );
   }
 
@@ -1182,8 +1222,24 @@ function createDialogs(env) {
     wirelessState.services = [];
   }
 
+  /**
+   * Copies a changed ADB path from the settings store into its editor. Only a change of
+   * the stored path itself does, so unsaved typing survives other settings changes.
+   * @param {unknown} value
+   */
+  function syncSettings(value) {
+    const record = value && typeof value === "object" ? /** @type {Record<string, any>} */ (value) : {};
+    const next = typeof record.adbPath === "string" ? record.adbPath.trim() : "";
+    if (next === syncedAdbPath) return;
+    syncedAdbPath = next;
+    if (String(env.editors.adbPath.Text() || "").trim() !== next) {
+      env.editors.adbPath.SetText(next);
+    }
+  }
+
   function resetSnapshots() {
     snapshotsState.loadedFor = "";
+    snapshotsState.pendingKey = "";
     snapshotsState.loading = false;
     snapshotsState.busy = "";
     snapshotsState.error = "";
@@ -1211,6 +1267,8 @@ function createDialogs(env) {
     renderSnapshots,
     renderCustomFormFactor,
     renderSettings,
+    openSnapshots,
+    syncSettings,
     resetWireless,
     resetSnapshots,
     resetCustomFormFactor,

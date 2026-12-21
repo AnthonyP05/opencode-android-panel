@@ -18,8 +18,9 @@
  */
 
 const {
-  base64ToBytes,
-  bytesToBase64,
+  base64ToBytesAsync,
+  bytesToBase64Async,
+  bytesToUtf8,
   findPngBytes,
 } = require("./shared/encoding");
 const { errorCode, errorMessage, makeRpcError, mayHaveExecuted } = require("./rpc");
@@ -36,6 +37,13 @@ const { errorCode, errorMessage, makeRpcError, mayHaveExecuted } = require("./rp
  *   kill: () => void,
  * }} CaptureHandle
  * @typedef {{
+ *   bytes: Uint8Array,
+ *   width: number,
+ *   height: number,
+ *   mime: string,
+ *   capturedAt: number,
+ * }} LocalScreenshot
+ * @typedef {{
  *   running: boolean,
  *   registered: boolean,
  *   bridgeId: string,
@@ -47,6 +55,16 @@ const { errorCode, errorMessage, makeRpcError, mayHaveExecuted } = require("./rp
  *   result?: any,
  *   error?: { code: string, message: string, mayHaveExecuted: boolean },
  * }} CommandOutcome
+ * @typedef {{ serial: string, state: string, tokens: Record<string, string> }} AdbDeviceRow
+ * @typedef {{ kind: "text", text: string } | { kind: "key", keycode: string }} InputTextStep
+ * @typedef {"on" | "off" | "doze" | "dreaming"} LocalScreenState
+ * @typedef {{
+ *   screenOn?: boolean,
+ *   screenState?: LocalScreenState,
+ *   screenLocked?: boolean,
+ *   lockSecure?: boolean,
+ * }} ScreenStateInfo
+ * @typedef {DeviceMetadata & ScreenStateInfo} LocalDeviceMetadata
  */
 
 const PRESET_DIMENSIONS = Object.freeze({
@@ -110,7 +128,131 @@ const KEY_NAMES = Object.freeze({
 });
 
 const BRIDGE_BLOB_CHUNK = 512 * 1024;
-const BRIDGE_MAX_BLOB_BYTES = 256 * 1024 * 1024;
+/** Same cap as the server's bridge blob store. */
+const BRIDGE_MAX_BLOB_BYTES = 48 * 1024 * 1024;
+/**
+ * The server drops a bridge 20 s after its last heartbeat. Losing the registration
+ * within this window of registering means another window (or Desktop) with the same
+ * bridge id most likely took it over.
+ */
+const BRIDGE_DISPLACED_WINDOW_MS = 30000;
+/** Backoff after a displacement: longer than the server's 20 s bridge TTL. */
+const BRIDGE_DISPLACED_BACKOFF_MS = 22000;
+const BRIDGE_DISPLACED_BACKOFF_MAX_MS = 180000;
+/** Extra attempts for a bridge command result after a transient failure. */
+const BRIDGE_RESULT_RETRIES = 3;
+/** A missing adb is looked for again at most this often without a forced refresh. */
+const TOOL_REPROBE_MS = 10000;
+/** Screen power and keyguard state are re-read at most this often per device. */
+const SCREEN_STATE_TTL_MS = 8000;
+/** A failed AVD-name lookup is not retried for this long. */
+const AVD_NAME_RETRY_MS = 30000;
+/** Characters per `adb shell input text` call. */
+const INPUT_TEXT_CHUNK = 400;
+
+/** AVD names as the emulator and avdmanager accept them. */
+const AVD_NAME_RE = /^[A-Za-z0-9._-]+$/;
+/** `<sdk>/platform-tools/adb[.exe]`, capturing the SDK root. */
+const ADB_IN_SDK_RE = /^(.*)[\\/]platform-tools[\\/]adb(?:\.exe)?$/i;
+
+/** Connection states `adb devices` prints; any other second column is banner or error text. */
+const ADB_STATES = new Set([
+  "device",
+  "offline",
+  "unauthorized",
+  "authorizing",
+  "connecting",
+  "recovery",
+  "rescue",
+  "sideload",
+  "bootloader",
+  "host",
+  "detached",
+  "no permissions",
+]);
+
+/** Characters allowed in bridge shell arguments (the server's rule). */
+const BRIDGE_SHELL_ARG_RE = /^[A-Za-z0-9._:/@=+,% -]*$/;
+/** Words refused anywhere in a bridge shell command line (the server's list). */
+const BRIDGE_SHELL_BLOCKED = new Set([
+  "rm",
+  "rmdir",
+  "reboot",
+  "su",
+  "sudo",
+  "kill",
+  "killall",
+  "pkill",
+  "chmod",
+  "chown",
+  "mv",
+  "cp",
+  "dd",
+  "mkfs",
+  "format",
+  "wipe",
+  "sideload",
+  "remount",
+  "root",
+  "unroot",
+  "force-stop",
+  "force_stop",
+  "delete",
+  "uninstall",
+  "clear",
+  "disable",
+  "disable-user",
+  "enable",
+  "install",
+  "install-existing",
+  "uninstall-system-updates",
+  "delete-package",
+  "move-package",
+  "set-installer",
+  "remove-user",
+  "create-user",
+  "reset",
+  "put",
+]);
+/** Read-only `pm` subcommands. */
+const BRIDGE_PM_READ = new Set([
+  "list",
+  "path",
+  "dump",
+  "resolve-activity",
+  "query-activities",
+  "has-feature",
+]);
+/** `dumpsys` arguments that change device state or reveal redacted data. */
+const BRIDGE_DUMPSYS_BLOCKED = new Set([
+  "set",
+  "unplug",
+  "reset",
+  "force-idle",
+  "--noredact",
+  "--reset",
+  "--clear",
+  "--enable",
+  "--disable",
+  "--write",
+  "whitelist",
+  "tempwhitelist",
+  "except-idle-whitelist",
+  "sys-whitelist",
+  "unforce",
+  "step",
+  "light-step",
+]);
+/** `logcat` long options that clear, write, resize or block. */
+const BRIDGE_LOGCAT_BLOCKED_LONG = new Set([
+  "--clear",
+  "--file",
+  "--buffer-size",
+  "--prune",
+  "--rotate-kbytes",
+  "--rotate-count",
+  "--wrap",
+]);
 
 /**
  * @returns {ToolInfo}
@@ -146,6 +288,35 @@ function statusOf(err) {
     if (typeof status === "number" && Number.isFinite(status)) return status;
   }
   return 0;
+}
+
+/**
+ * The bridge token is no longer accepted (or the bridge RPC is gone).
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+function isBridgeAuthError(err) {
+  const code = errorCode(err);
+  const status = statusOf(err);
+  return (
+    code === "BRIDGE_UNAUTHORIZED" ||
+    code === "UNAUTHORIZED" ||
+    code === "FORBIDDEN" ||
+    status === 401 ||
+    status === 403 ||
+    status === 404
+  );
+}
+
+/**
+ * A failure worth retrying: no answer, a timeout, rate limiting or a server error.
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+function isTransientError(err) {
+  if (errorCode(err) === "INVALID_ARGUMENT") return false;
+  const status = statusOf(err);
+  return status === 0 || status === 408 || status === 429 || status >= 500;
 }
 
 /**
@@ -193,65 +364,107 @@ function guessHome(App) {
 }
 
 /**
+ * @param {string} root
+ * @returns {string}
+ */
+function trimDir(root) {
+  return String(root || "").trim().replace(/^"(.*)"$/, "$1").replace(/[\\/]+$/, "");
+}
+
+/**
+ * Candidate programs for one tool, in discovery order: the explicit ADB path setting,
+ * the given SDK roots (environment roots and the found adb's SDK), the standard
+ * per-user SDK folders, system install paths, and the bare name on PATH last, because
+ * PATH often holds a stale or unrelated copy.
  * @param {string} name
  * @param {string} platform
  * @param {{ adbPath?: string }} settings
  * @param {string} home
+ * @param {string[]} [sdkRoots]
  * @returns {string[]}
  */
-function candidatesFor(name, platform, settings, home) {
+function candidatesFor(name, platform, settings, home, sdkRoots) {
   const isWin = platform === "windows";
+  const sep = isWin ? "\\" : "/";
+  const exe = isWin ? ".exe" : "";
   /** @type {string[]} */
   const list = [];
+  /** @param {string} cand */
+  const add = (cand) => {
+    if (typeof cand === "string" && cand.length > 0 && !list.includes(cand)) list.push(cand);
+  };
+  /**
+   * @param {string} root
+   * @returns {string}
+   */
+  const inSdk = (root) => {
+    const clean = trimDir(root);
+    if (!clean) return "";
+    if (name === "adb") return `${clean}${sep}platform-tools${sep}adb${exe}`;
+    if (name === "emulator") return `${clean}${sep}emulator${sep}emulator${exe}`;
+    return "";
+  };
   if (name === "adb" && settings && typeof settings.adbPath === "string" && settings.adbPath.trim() !== "") {
-    list.push(settings.adbPath.trim());
+    add(settings.adbPath.trim());
   }
-  /** @type {string[]} */
-  const standard = [];
+  for (const root of Array.isArray(sdkRoots) ? sdkRoots : []) {
+    add(inSdk(root));
+  }
   if (home) {
-    if (name === "adb") {
-      if (isWin) standard.push(`${home}\\AppData\\Local\\Android\\Sdk\\platform-tools\\adb.exe`);
-      else if (platform === "macos") standard.push(`${home}/Library/Android/sdk/platform-tools/adb`);
-      else {
-        standard.push(`${home}/Android/Sdk/platform-tools/adb`);
-        standard.push(`${home}/Android/sdk/platform-tools/adb`);
-      }
-    } else if (name === "emulator") {
-      if (isWin) standard.push(`${home}\\AppData\\Local\\Android\\Sdk\\emulator\\emulator.exe`);
-      else if (platform === "macos") standard.push(`${home}/Library/Android/sdk/emulator/emulator`);
-      else {
-        standard.push(`${home}/Android/Sdk/emulator/emulator`);
-        standard.push(`${home}/Android/sdk/emulator/emulator`);
-      }
+    if (isWin) {
+      add(inSdk(`${home}\\AppData\\Local\\Android\\Sdk`));
+    } else if (platform === "macos") {
+      add(inSdk(`${home}/Library/Android/sdk`));
+    } else {
+      add(inSdk(`${home}/Android/Sdk`));
+      add(inSdk(`${home}/Android/sdk`));
     }
   }
-  if (name === "adb") {
-    list.push("adb");
-    if (!isWin) {
-      standard.push("/usr/bin/adb", "/usr/local/bin/adb", "/opt/android-sdk/platform-tools/adb");
-    }
-  } else if (name === "emulator") {
-    list.push("emulator");
+  if (name === "adb" && !isWin) {
+    add("/usr/bin/adb");
+    add("/usr/local/bin/adb");
+    add("/opt/android-sdk/platform-tools/adb");
+    if (platform === "macos") add("/opt/homebrew/bin/adb");
   } else if (name === "ffmpeg") {
-    list.push("ffmpeg");
-    if (platform === "macos") standard.push("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg");
-    else if (!isWin) standard.push("/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg");
+    if (platform === "macos") {
+      add("/opt/homebrew/bin/ffmpeg");
+      add("/usr/local/bin/ffmpeg");
+    } else if (!isWin) {
+      add("/usr/bin/ffmpeg");
+      add("/usr/local/bin/ffmpeg");
+    }
   }
-  for (const cand of standard) {
-    if (cand && !list.includes(cand)) list.push(cand);
+  if (name === "adb" || name === "emulator" || name === "ffmpeg") {
+    add(name);
   }
-  return list.filter((c) => typeof c === "string" && c.length > 0);
+  return list;
 }
 
 /**
  * @param {string} program
  * @param {string} [override]
- * @returns {"option" | "sdk" | "path"}
+ * @param {string[]} [envRoots]
+ * @returns {"option" | "env" | "sdk" | "path"}
  */
-function toolSource(program, override) {
-  if (override && program === override) return "option";
-  if (/[\\/](?:Android|android)[\\/](?:Sdk|sdk)[\\/]/.test(program)) return "sdk";
-  if (/^[A-Za-z]:\\/.test(program)) return "path";
+function toolSource(program, override, envRoots) {
+  if (typeof override === "string" && override.trim() !== "" && program === override.trim()) return "option";
+  const lower = program.toLowerCase();
+  if (
+    Array.isArray(envRoots) &&
+    envRoots.some((root) => {
+      const clean = trimDir(root).toLowerCase();
+      return clean !== "" && (lower.startsWith(`${clean}/`) || lower.startsWith(`${clean}\\`));
+    })
+  ) {
+    return "env";
+  }
+  if (
+    ADB_IN_SDK_RE.test(program) ||
+    /[\\/]emulator[\\/]emulator(?:\.exe)?$/i.test(program) ||
+    /[\\/](?:Android|android)[\\/](?:Sdk|sdk)[\\/]/.test(program)
+  ) {
+    return "sdk";
+  }
   return "path";
 }
 
@@ -272,30 +485,73 @@ function concatChunks(chunks) {
 }
 
 /**
- * @param {string} text
+ * Escapes one newline-free run of text for the device shell in
+ * `adb shell input text <arg>`: spaces become `%s`, other ASCII punctuation is
+ * backslash-escaped, and control characters are dropped.
+ * @param {string} segment
  * @returns {string}
  */
-function escapeInputText(text) {
+function escapeInputSegment(segment) {
   let out = "";
-  for (const ch of text) {
+  for (const ch of segment) {
     if (ch === " ") {
       out += "%s";
-      continue;
-    }
-    if (ch === "\n" || ch === "\r") {
       continue;
     }
     if (/[A-Za-z0-9_.:@+,=/-]/.test(ch)) {
       out += ch;
       continue;
     }
-    if (ch.charCodeAt(0) < 128) {
+    const code = ch.charCodeAt(0);
+    if (code < 0x20 || code === 0x7f) {
+      continue;
+    }
+    if (code < 128) {
       out += `\\${ch}`;
       continue;
     }
     out += ch;
   }
   return out;
+}
+
+/**
+ * Plans typing `text` through `adb shell input`: newlines become KEYCODE_ENTER and tabs
+ * KEYCODE_TAB, and the rest goes out as escaped `input text` arguments of at most 400
+ * characters. A literal "%s" is split across two calls, because `input text` would
+ * otherwise turn it into a space.
+ * @param {string} text
+ * @returns {InputTextStep[]}
+ */
+function escapeInputText(text) {
+  /** @type {InputTextStep[]} */
+  const steps = [];
+  let segment = "";
+  const flush = () => {
+    if (!segment) return;
+    for (const part of segment.split(/(?<=%)(?=s)/)) {
+      const chars = Array.from(part);
+      for (let i = 0; i < chars.length; i += INPUT_TEXT_CHUNK) {
+        const escaped = escapeInputSegment(chars.slice(i, i + INPUT_TEXT_CHUNK).join(""));
+        if (escaped) steps.push({ kind: "text", text: escaped });
+      }
+    }
+    segment = "";
+  };
+  const source = String(text === undefined || text === null ? "" : text).replace(/\r\n?/g, "\n");
+  for (const ch of source) {
+    if (ch === "\n") {
+      flush();
+      steps.push({ kind: "key", keycode: "KEYCODE_ENTER" });
+    } else if (ch === "\t") {
+      flush();
+      steps.push({ kind: "key", keycode: "KEYCODE_TAB" });
+    } else {
+      segment += ch;
+    }
+  }
+  flush();
+  return steps;
 }
 
 /**
@@ -336,27 +592,39 @@ function hashString(text) {
 }
 
 /**
+ * Parses `adb devices -l`. Only rows whose state is a real adb connection state are
+ * kept, so banner and error text ("adb server version ... killing", "error: ...",
+ * "* daemon started") never becomes a ghost device. Handles `no permissions` states.
  * @param {string} stdout
- * @returns {Array<{ serial: string, state: string, tokens: Record<string, string> }>}
+ * @returns {AdbDeviceRow[]}
  */
 function parseAdbDevices(stdout) {
-  /** @type {Array<{ serial: string, state: string, tokens: Record<string, string> }>} */
+  /** @type {AdbDeviceRow[]} */
   const out = [];
   const lines = String(stdout || "").split(/\r?\n/);
   for (const raw of lines) {
     const line = raw.trim();
-    if (!line || line.startsWith("List of devices") || line.startsWith("*")) continue;
+    if (!line || line.startsWith("*")) continue;
+    if (/^List of devices/i.test(line)) continue;
+    if (/^(?:adb:|error:|warning:|adb server\b|daemon (?:not|started|still)\b|cannot connect\b|failed to\b)/i.test(line)) {
+      continue;
+    }
     const parts = line.split(/\s+/);
     if (parts.length < 2) continue;
     const serial = parts[0];
-    const state = parts[1];
+    let state = parts[1].toLowerCase();
+    let rest = 2;
+    if (state === "no" && parts.length > 2 && /^permissions/i.test(parts[2])) {
+      state = "no permissions";
+      rest = 3;
+    }
+    if (!ADB_STATES.has(state)) continue;
+    if (!/^[\x21-\x7e]+$/.test(serial)) continue;
     /** @type {Record<string, string>} */
     const tokens = {};
-    for (let i = 2; i < parts.length; i += 1) {
-      const idx = parts[i].indexOf(":");
-      if (idx > 0) {
-        tokens[parts[i].slice(0, idx)] = parts[i].slice(idx + 1);
-      }
+    for (let i = rest; i < parts.length; i += 1) {
+      const m = /^([A-Za-z_][A-Za-z0-9_]*):(.+)$/.exec(parts[i]);
+      if (m) tokens[m[1].toLowerCase()] = m[2];
     }
     out.push({ serial, state, tokens });
   }
@@ -368,16 +636,34 @@ function parseAdbDevices(stdout) {
  * @returns {DeviceState}
  */
 function normalizeAdbState(raw) {
-  const s = String(raw || "").toLowerCase();
-  if (s === "device") return "device";
-  if (s === "offline") return "offline";
-  if (s === "unauthorized") return "unauthorized";
-  if (s === "authorizing") return "authorizing";
-  if (s === "recovery") return "recovery";
-  if (s === "sideload") return "sideload";
-  if (s === "bootloader") return "bootloader";
-  if (s === "connecting") return "connecting";
-  if (s.includes("no permissions") || s === "no-permissions") return "no-permissions";
+  const s = String(raw || "").trim().toLowerCase();
+  switch (s) {
+    case "device":
+      return "device";
+    case "offline":
+      return "offline";
+    case "unauthorized":
+      return "unauthorized";
+    case "authorizing":
+      return "authorizing";
+    case "connecting":
+      return "connecting";
+    case "recovery":
+      return "recovery";
+    case "rescue":
+      return "rescue";
+    case "sideload":
+      return "sideload";
+    case "bootloader":
+      return "bootloader";
+    case "host":
+      return "host";
+    case "detached":
+      return "detached";
+    default:
+      break;
+  }
+  if (s === "no-permissions" || s.startsWith("no permissions")) return "no-permissions";
   return "unknown";
 }
 
@@ -388,10 +674,29 @@ function normalizeAdbState(raw) {
  */
 function connectionFor(serial, tokens) {
   if (/^emulator-\d+$/.test(serial)) return "emulator";
-  if (serial.includes("_adb-tls-") || serial.includes("._tcp")) return "mdns";
+  if (serial.includes("._adb-tls-") || serial.includes("._tcp")) return "mdns";
+  if (/^\[[^\]]+\]:\d+$/.test(serial) || /^[^:\s]+:\d+$/.test(serial)) return "network";
   if (tokens.usb) return "usb";
-  if (/^[\w.-]+:\d+$/.test(serial)) return "network";
   return "unknown";
+}
+
+/**
+ * Picks the AVD name from `adb emu avd name` (or a `getprop` fallback), refusing
+ * console banners, "Authentication required" replies, "OK"/"KO:" lines and anything
+ * that is not a valid AVD name.
+ * @param {string} text
+ * @returns {string}
+ */
+function pickAvdName(text) {
+  const source = String(text || "");
+  if (/authentication required/i.test(source)) return "";
+  for (const raw of source.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line === "OK" || /^KO\b/i.test(line)) continue;
+    if (/android console/i.test(line)) continue;
+    if (AVD_NAME_RE.test(line)) return line;
+  }
+  return "";
 }
 
 /**
@@ -423,6 +728,56 @@ function parseWmDensity(text) {
   /** @type {{ physical: number, override?: number }} */
   const out = { physical: phys ? Number(phys[1]) : 0 };
   if (over) out.override = Number(over[1]);
+  return out;
+}
+
+/**
+ * Reads screen power and keyguard state from `dumpsys window policy`
+ * (KeyguardServiceDelegate `showing`/`secure`/`screenState`/`interactiveState`,
+ * with older `mAwake`/`mShowingLockscreen` fallbacks). Unknown fields stay unset.
+ * @param {string} text
+ * @returns {ScreenStateInfo}
+ */
+function parseScreenState(text) {
+  const src = String(text || "");
+  /** @type {ScreenStateInfo} */
+  const out = {};
+  const delegateAt = src.indexOf("KeyguardServiceDelegate");
+  const delegate = delegateAt >= 0 ? src.slice(delegateAt, delegateAt + 4000) : "";
+  const interactive = /\binteractiveState=(?:INTERACTIVE_STATE_)?([A-Z_]+|\d)/.exec(src);
+  const screen = /\bscreenState=(?:SCREEN_STATE_)?([A-Z_]+|\d)/.exec(src);
+  const awake = /\bmAwake=(true|false)\b/.exec(src);
+  const dreaming = delegate ? /\bdreaming=(true|false)\b/.exec(delegate) : null;
+  const screenLit = screen ? /^(?:ON|TURNING_ON|1|2)$/.test(screen[1]) : null;
+  /** @type {LocalScreenState | undefined} */
+  let state;
+  if (interactive) {
+    const awakeNow = /^(?:AWAKE|WAKING|1|2)$/.test(interactive[1]);
+    if (awakeNow) state = dreaming && dreaming[1] === "true" ? "dreaming" : "on";
+    else state = screenLit === true ? "doze" : "off";
+  } else if (screen) {
+    state = screenLit ? "on" : "off";
+  } else if (awake) {
+    state = awake[1] === "true" ? "on" : "off";
+  }
+  if (state) {
+    out.screenState = state;
+    out.screenOn = state === "on" || state === "dreaming";
+  }
+  const notOccluded = delegate ? /\bshowingAndNotOccluded=(true|false)\b/.exec(delegate) : null;
+  const showing =
+    (delegate ? /\bshowing=(true|false)\b/.exec(delegate) : null) ||
+    /\bmIsShowing=(true|false)\b/.exec(src) ||
+    /\bmShowingLockscreen=(true|false)\b/.exec(src) ||
+    /\bisStatusBarKeyguard=(true|false)\b/.exec(src);
+  const occluded = delegate ? /\boccluded=(true|false)\b/.exec(delegate) : null;
+  if (notOccluded) {
+    out.screenLocked = notOccluded[1] === "true";
+  } else if (showing) {
+    out.screenLocked = showing[1] === "true" && !(occluded && occluded[1] === "true");
+  }
+  const secure = delegate ? /\bsecure=(true|false)\b/.exec(delegate) : null;
+  if (secure) out.lockSecure = secure[1] === "true";
   return out;
 }
 
@@ -467,32 +822,23 @@ function parseLogcat(text) {
 }
 
 /**
+ * Builds the crash report that starts at `entries[start]`.
  * @param {LogcatEntry[]} entries
- * @returns {CrashReport | null}
+ * @param {number} start
+ * @returns {CrashReport}
  */
-function parseCrashReport(entries) {
-  let start = -1;
-  for (let i = 0; i < entries.length; i += 1) {
-    if (/FATAL EXCEPTION/i.test(entries[i].message)) {
-      start = i;
-      break;
-    }
-  }
-  if (start < 0) {
-    for (let i = 0; i < entries.length; i += 1) {
-      if (entries[i].level === "F" || (entries[i].tag === "AndroidRuntime" && entries[i].level === "E" && /Exception|Error/.test(entries[i].message))) {
-        start = i;
-        break;
-      }
-    }
-  }
-  if (start < 0) return null;
+function buildCrashReport(entries, start) {
+  /** @type {LogcatEntry[]} */
   const block = [];
-  const firstTag = entries[start].tag;
+  const first = entries[start];
   for (let i = start; i < entries.length && block.length < 80; i += 1) {
     const e = entries[i];
     if (i > start) {
-      const continuation = e.tag === firstTag || e.tag === "AndroidRuntime" || /^\s+at\s|^Caused by:|^\.\.\./.test(e.message);
+      if (/FATAL EXCEPTION/i.test(e.message)) break;
+      const sameProcess = e.pid === first.pid;
+      const continuation =
+        (sameProcess && (e.tag === first.tag || e.tag === "AndroidRuntime")) ||
+        /^\s+at\s|^Caused by:|^\.\.\./.test(e.message);
       if (!continuation) break;
     }
     block.push(e);
@@ -505,6 +851,12 @@ function parseCrashReport(entries) {
       processName = pm[1];
       pid = Number(pm[2]);
       break;
+    }
+    const native = />>>\s*(\S+)\s*<<</.exec(e.message) || /^Cmdline:\s*(\S+)/.exec(e.message.trim());
+    if (native && !processName) {
+      processName = native[1];
+      const np = /\bpid:\s*(\d+)/.exec(e.message);
+      if (np) pid = Number(np[1]);
     }
   }
   let exception = "";
@@ -536,20 +888,160 @@ function parseCrashReport(entries) {
 }
 
 /**
+ * @param {CrashReport} report
+ * @param {string} wanted
+ * @returns {boolean}
+ */
+function crashMatches(report, wanted) {
+  if (!wanted) return true;
+  const proc = report.processName || "";
+  if (proc) return proc === wanted || proc.startsWith(`${wanted}:`);
+  if (report.packageName) return report.packageName === wanted;
+  return report.stackTrace.includes(wanted);
+}
+
+/**
+ * Finds the newest crash in `entries` by scanning backwards: Java "FATAL EXCEPTION"
+ * blocks first, then fatal-level or AndroidRuntime error blocks. With `packageName`,
+ * crashes of other processes are skipped.
+ * @param {LogcatEntry[]} entries
+ * @param {string} [packageName]
+ * @returns {CrashReport | null}
+ */
+function parseCrashReport(entries, packageName) {
+  if (!Array.isArray(entries) || entries.length === 0) return null;
+  const wanted = typeof packageName === "string" ? packageName.trim() : "";
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    if (!/FATAL EXCEPTION/i.test(entries[i].message)) continue;
+    const report = buildCrashReport(entries, i);
+    if (crashMatches(report, wanted)) return report;
+  }
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const e = entries[i];
+    const fatal =
+      e.level === "F" ||
+      (e.tag === "AndroidRuntime" && e.level === "E" && /Exception|Error/.test(e.message));
+    if (!fatal) continue;
+    let start = i;
+    while (
+      start > 0 &&
+      entries[start - 1].tag === e.tag &&
+      entries[start - 1].pid === e.pid &&
+      (entries[start - 1].level === "F" || entries[start - 1].level === "E")
+    ) {
+      start -= 1;
+    }
+    const report = buildCrashReport(entries, start);
+    if (crashMatches(report, wanted)) return report;
+    i = start;
+  }
+  return null;
+}
+
+/**
+ * Parses `adb emu avd snapshot list`, both the plain `* name` form and the emulator's
+ * `ID TAG VM SIZE DATE VM CLOCK` table (whose ID column is often `--`).
  * @param {string} text
  * @returns {string[]}
  */
 function parseSnapshotList(text) {
   /** @type {string[]} */
   const names = [];
+  let table = false;
   const lines = String(text || "").split(/\r?\n/);
   for (const raw of lines) {
     const line = raw.trim();
-    if (!line || line === "OK" || /^KO:/i.test(line) || /^List of/i.test(line)) continue;
-    const token = line.split(/\s+/)[0];
-    if (token && !names.includes(token)) names.push(token);
+    if (!line || line === "OK" || /^KO\b/i.test(line) || /^List of/i.test(line) || line.endsWith(":")) continue;
+    if (/^ID\s+TAG\b/i.test(line)) {
+      table = true;
+      continue;
+    }
+    if (/^[-=\s]+$/.test(line)) continue;
+    let name = "";
+    const star = /^\*\s*(\S+)/.exec(line);
+    if (star) {
+      name = star[1];
+    } else {
+      const parts = line.split(/\s+/);
+      if (parts.length >= 2 && (table || /^(?:-+|\d+)$/.test(parts[0]))) {
+        name = parts[1];
+      } else {
+        name = parts[0];
+      }
+    }
+    if (!name || /^-+$/.test(name)) continue;
+    if (!names.includes(name)) names.push(name);
   }
   return names;
+}
+
+/**
+ * Checks a bridge `logcat` argument list: it must dump (`-d`, or `-t` which implies it)
+ * and must not clear, write files, resize buffers or change the prune list.
+ * @param {string[]} args
+ * @returns {string}
+ */
+function logcatRejection(args) {
+  let dump = false;
+  for (const raw of args) {
+    const arg = raw.trim();
+    if (arg.startsWith("--")) {
+      const name = arg.split("=")[0].toLowerCase();
+      if (BRIDGE_LOGCAT_BLOCKED_LONG.has(name)) return `logcat option is not allowed: ${name}`;
+      continue;
+    }
+    if (/^-[A-Za-z]+$/.test(arg)) {
+      const flags = arg.slice(1);
+      if (/[cfGPrn]/.test(flags)) return `logcat option is not allowed: ${arg}`;
+      if (/[dt]/.test(flags)) dump = true;
+    }
+  }
+  return dump ? "" : "logcat needs -d";
+}
+
+/**
+ * Checks a bridge `shell` request against the server's read-only allowlist: getprop,
+ * uname, pidof, df, ps, `settings get|list`, read-only `pm` subcommands, bare
+ * `wm size|density`, `logcat -d` without -c/-f/-G, and `dumpsys` without
+ * state-changing arguments.
+ * @param {string} command
+ * @param {string[]} args
+ * @returns {string} Why the request is refused, or "" when it is allowed.
+ */
+function bridgeShellRejection(command, args) {
+  const cmd = String(command || "").trim().toLowerCase();
+  if (!Array.isArray(args)) return "shell arguments must be a list";
+  for (const arg of args) {
+    if (typeof arg !== "string" || !BRIDGE_SHELL_ARG_RE.test(arg)) {
+      return "shell argument contains disallowed characters";
+    }
+  }
+  const lower = args.map((a) => a.trim().toLowerCase()).filter((a) => a.length > 0);
+  for (const token of lower) {
+    if (BRIDGE_SHELL_BLOCKED.has(token)) return `shell argument is blocked: ${token}`;
+  }
+  switch (cmd) {
+    case "getprop":
+    case "uname":
+    case "pidof":
+    case "df":
+    case "ps":
+      return "";
+    case "settings":
+      return lower[0] === "get" || lower[0] === "list" ? "" : "settings allows only get and list";
+    case "pm":
+      return lower.length > 0 && BRIDGE_PM_READ.has(lower[0]) ? "" : "pm allows only read-only subcommands";
+    case "wm":
+      return lower.length === 1 && (lower[0] === "size" || lower[0] === "density")
+        ? ""
+        : "wm allows only size and density";
+    case "logcat":
+      return logcatRejection(args);
+    case "dumpsys":
+      return lower.some((a) => BRIDGE_DUMPSYS_BLOCKED.has(a)) ? "dumpsys argument changes device state" : "";
+    default:
+      return "shell command is not allowlisted";
+  }
 }
 
 /**
@@ -634,6 +1126,12 @@ function createLocalAdb(env) {
   let version = 0;
   /** @type {Promise<LocalTools> | null} */
   let probing = null;
+  /** Bumped by every probe; a probe that finishes after a newer one started is discarded. */
+  let probeGeneration = 0;
+  let lastProbeAt = 0;
+  let lastAdbPathSetting = "";
+  /** @type {Promise<string[]> | null} */
+  let envRootsPromise = null;
   /** @type {LocalTools} */
   let tools = { adb: missingTool(), emulator: missingTool(), ffmpeg: missingTool(), sdkRoot: "" };
   let lastToolsKey = "";
@@ -641,13 +1139,25 @@ function createLocalAdb(env) {
   let cachedDevices = [];
   /** @type {AvdRecord[]} */
   let cachedAvds = [];
-  /** @type {Map<string, DeviceMetadata>} */
+  /** @type {Map<string, LocalDeviceMetadata>} */
   const metadataBySerial = new Map();
+  /** @type {Map<string, number>} */
+  const metadataMissAt = new Map();
+  /** @type {Map<string, number>} */
+  const screenStateAt = new Map();
   /** @type {Map<string, string>} */
   const avdNameBySerial = new Map();
+  /** @type {Map<string, number>} */
+  const avdNameMissAt = new Map();
+  /** @type {Map<string, string>} */
+  const transportBySerial = new Map();
+  /** Tail of each serial's mutating-input chain. @type {Map<string, Promise<void>>} */
+  const inputQueues = new Map();
   let lastRefreshAt = 0;
   /** @type {Promise<{ devices: DeviceRecord[], avds: AvdRecord[] }> | null} */
   let refreshPromise = null;
+  /** @type {Promise<{ devices: DeviceRecord[], avds: AvdRecord[] }> | null} */
+  let forcedRefresh = null;
   let bridgeIdCache = "";
   /** @type {Set<CaptureHandle>} */
   const activeCaptures = new Set();
@@ -662,6 +1172,9 @@ function createLocalAdb(env) {
    *   generation: number,
    *   pollHandle: TaskHandle | null,
    *   heartbeatHandle: TaskHandle | null,
+   *   registeredAt: number,
+   *   retryAt: number,
+   *   displacements: number,
    * }} BridgeState
    */
   /** @type {BridgeState} */
@@ -674,6 +1187,9 @@ function createLocalAdb(env) {
     generation: 0,
     pollHandle: null,
     heartbeatHandle: null,
+    registeredAt: 0,
+    retryAt: 0,
+    displacements: 0,
   };
 
   function bump() {
@@ -706,19 +1222,29 @@ function createLocalAdb(env) {
   getBridgeId();
 
   /**
+   * @returns {{ devices: DeviceRecord[], avds: AvdRecord[] }}
+   */
+  function snapshotLists() {
+    return { devices: cachedDevices.slice(), avds: cachedAvds.slice() };
+  }
+
+  /**
+   * Runs a candidate tool and accepts it only when its output proves it is the
+   * expected program (so an unrelated binary of the same name is never picked).
    * @param {string} program
    * @param {string[]} args
+   * @param {RegExp} signature
    * @param {RegExp} versionRe
-   * @returns {Promise<{ ok: boolean, version?: string, error?: string }>}
+   * @returns {Promise<{ ok: boolean, version?: string, text?: string, error?: string }>}
    */
-  async function probeTool(program, args, versionRe) {
+  async function probeTool(program, args, signature, versionRe) {
     try {
-      const out = await Process.RunAsync({ program, args, timeout: 4 });
-      if (out && out.ok) {
-        const text = `${out.stdout || ""}\n${out.stderr || ""}`;
+      const out = await Process.RunAsync({ program, args, timeout: 6 });
+      const text = `${(out && out.stdout) || ""}\n${(out && out.stderr) || ""}`;
+      if (out && !out.error && signature.test(text)) {
         const m = text.match(versionRe);
         const versionText = m ? m[1] || m[0] : (text.split(/\r?\n/).find((l) => l.trim() !== "") || "").trim();
-        return { ok: true, version: String(versionText).slice(0, 80) };
+        return { ok: true, version: String(versionText).slice(0, 80), text };
       }
       return { ok: false, error: out && out.error ? String(out.error) : "not runnable" };
     } catch (err) {
@@ -727,38 +1253,108 @@ function createLocalAdb(env) {
   }
 
   /**
+   * @param {string} platform
+   * @returns {Promise<string[]>}
+   */
+  async function readEnvSdkRoots(platform) {
+    const isWin = platform === "windows";
+    /** @type {Record<string, string>} */
+    const vars = {};
+    const out = await Process.RunAsync(
+      isWin
+        ? { program: "cmd.exe", args: ["/d", "/c", "set"], timeout: 5 }
+        : { program: "env", args: [], timeout: 5 },
+    );
+    if (out && out.ok) {
+      for (const line of String(out.stdout || "").split(/\r?\n/)) {
+        const eq = line.indexOf("=");
+        if (eq <= 0) continue;
+        const key = line.slice(0, eq).trim().toUpperCase();
+        if ((key === "ANDROID_HOME" || key === "ANDROID_SDK_ROOT" || key === "LOCALAPPDATA") && !vars[key]) {
+          vars[key] = line.slice(eq + 1).trim();
+        }
+      }
+    }
+    /** @type {string[]} */
+    const roots = [];
+    /** @param {string | undefined} value */
+    const add = (value) => {
+      const clean = trimDir(value || "");
+      if (clean && !roots.includes(clean)) roots.push(clean);
+    };
+    add(vars.ANDROID_HOME);
+    add(vars.ANDROID_SDK_ROOT);
+    if (isWin && vars.LOCALAPPDATA) add(`${trimDir(vars.LOCALAPPDATA)}\\Android\\Sdk`);
+    return roots;
+  }
+
+  /**
+   * SDK roots from the app's environment (ANDROID_HOME, ANDROID_SDK_ROOT and, on
+   * Windows, %LOCALAPPDATA%\Android\Sdk via `cmd.exe /d /c set`), read once.
+   * @param {string} platform
+   * @returns {Promise<string[]>}
+   */
+  function envSdkRoots(platform) {
+    if (!envRootsPromise) {
+      /** @type {Promise<string[]>} */
+      const read = readEnvSdkRoots(platform).catch(() => []);
+      envRootsPromise = read;
+    }
+    return envRootsPromise;
+  }
+
+  /**
+   * @param {number} gen
    * @returns {Promise<LocalTools>}
    */
-  async function probeAll() {
-    const settings = env.getSettings();
+  async function probeAll(gen) {
+    const settings = env.getSettings() || {};
     const platform = String(App.Platform || "linux");
     const home = guessHome(App);
-    const adbCandidates = candidatesFor("adb", platform, settings, home);
-    const emulatorCandidates = candidatesFor("emulator", platform, settings, home);
-    const ffmpegCandidates = candidatesFor("ffmpeg", platform, settings, home);
+    const envRoots = await envSdkRoots(platform);
+    const superseded = () => disposed || gen !== probeGeneration;
+    /** @returns {Promise<LocalTools> | LocalTools} */
+    const latest = () => (!disposed && gen !== probeGeneration && probing ? probing : tools);
+    if (superseded()) return latest();
 
     /** @type {ToolInfo} */
     let adb = missingTool();
-    for (const cand of adbCandidates) {
-      const r = await probeTool(cand, ["version"], /version\s+([0-9][0-9A-Za-z.+-]*)/i);
+    let adbText = "";
+    for (const cand of candidatesFor("adb", platform, settings, home, envRoots)) {
+      const r = await probeTool(cand, ["version"], /Android Debug Bridge/i, /version\s+([0-9][0-9A-Za-z.+-]*)/i);
+      if (superseded()) return latest();
       if (r.ok) {
         adb = {
           path: cand,
-          source: toolSource(cand, settings.adbPath),
+          source: toolSource(cand, settings.adbPath, envRoots),
           runnable: true,
           ...(r.version ? { version: r.version } : {}),
         };
+        adbText = r.text || "";
         break;
       }
     }
+    // The SDK holding adb; `adb version` names its own location when it came from PATH.
+    let sdkRoot = "";
+    const direct = adb.path ? ADB_IN_SDK_RE.exec(adb.path) : null;
+    if (direct && direct[1]) {
+      sdkRoot = direct[1];
+    } else {
+      const installed = /Installed as\s+(.+?)\s*$/im.exec(adbText);
+      const viaPath = installed ? ADB_IN_SDK_RE.exec(installed[1].trim()) : null;
+      if (viaPath && viaPath[1]) sdkRoot = viaPath[1];
+    }
+    const emulatorRoots = sdkRoot ? [sdkRoot, ...envRoots.filter((r) => r !== sdkRoot)] : envRoots;
+
     /** @type {ToolInfo} */
     let emulator = missingTool();
-    for (const cand of emulatorCandidates) {
-      const r = await probeTool(cand, ["-version"], /version\s+([0-9][0-9A-Za-z.+-]*)/i);
+    for (const cand of candidatesFor("emulator", platform, settings, home, emulatorRoots)) {
+      const r = await probeTool(cand, ["-version"], /emulator version/i, /version\s+([0-9][0-9A-Za-z.+-]*)/i);
+      if (superseded()) return latest();
       if (r.ok) {
         emulator = {
           path: cand,
-          source: toolSource(cand, ""),
+          source: toolSource(cand, "", envRoots),
           runnable: true,
           ...(r.version ? { version: r.version } : {}),
         };
@@ -767,27 +1363,22 @@ function createLocalAdb(env) {
     }
     /** @type {ToolInfo} */
     let ffmpeg = missingTool();
-    for (const cand of ffmpegCandidates) {
-      const r = await probeTool(cand, ["-version"], /ffmpeg version\s+([0-9][0-9A-Za-z.+-]*)/i);
+    for (const cand of candidatesFor("ffmpeg", platform, settings, home, [])) {
+      const r = await probeTool(cand, ["-version"], /ffmpeg version/i, /ffmpeg version\s+([0-9A-Za-z][0-9A-Za-z.+-]*)/i);
+      if (superseded()) return latest();
       if (r.ok) {
         ffmpeg = {
           path: cand,
-          source: toolSource(cand, ""),
+          source: toolSource(cand, "", envRoots),
           runnable: true,
           ...(r.version ? { version: r.version } : {}),
         };
         break;
       }
     }
-    /** @type {LocalTools} */
-    const next = {
-      adb,
-      emulator,
-      ffmpeg,
-      sdkRoot: adb.source === "sdk" && adb.path ? adb.path.replace(/[\\/]platform-tools[\\/].*$/, "") : "",
-    };
+    tools = { adb, emulator, ffmpeg, sdkRoot };
+    lastProbeAt = System.Now();
     const key = `${adb.runnable ? adb.path : ""}|${emulator.runnable ? emulator.path : ""}|${ffmpeg.runnable ? ffmpeg.path : ""}`;
-    tools = next;
     if (key !== lastToolsKey) {
       lastToolsKey = key;
       bump();
@@ -796,13 +1387,20 @@ function createLocalAdb(env) {
   }
 
   /**
+   * Probes for adb, the emulator and ffmpeg. A found adb is kept until a forced
+   * refresh; a missing one is looked for again at most every 10 seconds.
    * @param {boolean} [force]
    * @returns {Promise<LocalTools>}
    */
   function refreshTools(force) {
+    if (disposed) return Promise.resolve(tools);
     if (!force && probing) return probing;
-    if (!force && lastToolsKey !== "") return Promise.resolve(tools);
-    const p = probeAll().finally(() => {
+    if (!force && tools.adb.runnable) return Promise.resolve(tools);
+    if (!force && lastProbeAt > 0 && System.Now() - lastProbeAt < TOOL_REPROBE_MS) {
+      return Promise.resolve(tools);
+    }
+    const gen = ++probeGeneration;
+    const p = probeAll(gen).finally(() => {
       if (probing === p) probing = null;
     });
     probing = p;
@@ -863,22 +1461,76 @@ function createLocalAdb(env) {
   }
 
   /**
+   * @param {LocalDeviceMetadata} meta
+   * @param {ScreenStateInfo} screen
+   */
+  function applyScreenState(meta, screen) {
+    if (screen.screenState !== undefined) meta.screenState = screen.screenState;
+    if (screen.screenOn !== undefined) meta.screenOn = screen.screenOn;
+    if (screen.screenLocked !== undefined) meta.screenLocked = screen.screenLocked;
+    if (screen.lockSecure !== undefined) meta.lockSecure = screen.lockSecure;
+  }
+
+  /**
+   * Re-reads screen power and keyguard state into cached metadata.
+   * @param {string} serial
+   * @param {LocalDeviceMetadata} meta
+   * @returns {Promise<void>}
+   */
+  async function refreshScreenState(serial, meta) {
+    screenStateAt.set(serial, System.Now());
+    try {
+      const out = await Process.RunAsync({
+        program: requireAdb(),
+        args: ["-s", serial, "shell", "dumpsys", "window", "policy"],
+        timeout: 5,
+      });
+      if (out && out.ok) applyScreenState(meta, parseScreenState(out.stdout || ""));
+    } catch {
+      // keep the last known state
+    }
+  }
+
+  /**
+   * Reads display, build and screen state. Static facts are cached per serial (only
+   * when `wm size` answered, so a failed probe's 1080x2400 fallback is never kept);
+   * screen power and lock state are refreshed every few seconds.
    * @param {string} serial
    * @param {boolean} [force]
    * @returns {Promise<DeviceMetadata | null>}
    */
   async function probeMetadata(serial, force) {
-    if (!force && metadataBySerial.has(serial)) {
-      return metadataBySerial.get(serial) || null;
+    const cached = metadataBySerial.get(serial);
+    if (!force && cached) {
+      if (System.Now() - (screenStateAt.get(serial) || 0) > SCREEN_STATE_TTL_MS) {
+        await refreshScreenState(serial, cached);
+      }
+      return cached;
     }
     const adb = requireAdb();
     /**
      * @param {string[]} args
-     * @returns {Promise<ProcessOutput>}
+     * @returns {Promise<ProcessOutput | null>}
      */
-    const run = (args) => Process.RunAsync({ program: adb, args: ["-s", serial, "shell", ...args], timeout: 5 });
+    const run = async (args) => {
+      try {
+        return await Process.RunAsync({ program: adb, args: ["-s", serial, "shell", ...args], timeout: 5 });
+      } catch {
+        return null;
+      }
+    };
+    /**
+     * @param {ProcessOutput | null} out
+     * @returns {string}
+     */
+    const text = (out) => (out && out.ok ? String(out.stdout || "") : "");
+    /**
+     * @param {ProcessOutput | null} out
+     * @returns {string}
+     */
+    const prop = (out) => text(out).trim().split(/\r?\n/)[0].trim().slice(0, 120);
     try {
-      const [sizeOut, densityOut, rotOut, relOut, sdkOut, abiOut, modelOut] = await Promise.all([
+      const [sizeOut, densityOut, rotOut, relOut, sdkOut, abiOut, modelOut, makerOut, policyOut] = await Promise.all([
         run(["wm", "size"]),
         run(["wm", "density"]),
         run(["settings", "get", "system", "user_rotation"]),
@@ -886,14 +1538,17 @@ function createLocalAdb(env) {
         run(["getprop", "ro.build.version.sdk"]),
         run(["getprop", "ro.product.cpu.abi"]),
         run(["getprop", "ro.product.model"]),
+        run(["getprop", "ro.product.manufacturer"]),
+        run(["dumpsys", "window", "policy"]),
       ]);
-      const size = parseWmSize(sizeOut.stdout || "");
-      const densityInfo = parseWmDensity(densityOut.stdout || "");
+      const size = parseWmSize(text(sizeOut));
+      const sizeKnown = size.physicalWidth > 0 && size.physicalHeight > 0;
+      const densityInfo = parseWmDensity(text(densityOut));
       const physicalWidth = size.physicalWidth || 1080;
       const physicalHeight = size.physicalHeight || 2400;
       const baseWidth = size.overrideWidth || physicalWidth;
       const baseHeight = size.overrideHeight || physicalHeight;
-      const rotRaw = Number.parseInt((rotOut.stdout || "0").trim(), 10);
+      const rotRaw = Number.parseInt(text(rotOut).trim() || "0", 10);
       /** @type {Rotation} */
       const rotation = rotRaw === 1 || rotRaw === 2 || rotRaw === 3 ? rotRaw : 0;
       const landscape = rotation === 1 || rotation === 3;
@@ -912,17 +1567,25 @@ function createLocalAdb(env) {
       if (size.overrideWidth) display.overrideWidth = size.overrideWidth;
       if (size.overrideHeight) display.overrideHeight = size.overrideHeight;
       if (densityInfo.physical) display.physicalDensity = densityInfo.physical;
-      const sdkInt = Number.parseInt((sdkOut.stdout || "0").trim(), 10) || 0;
-      /** @type {DeviceMetadata} */
+      const sdkInt = Number.parseInt(prop(sdkOut) || "0", 10) || 0;
+      /** @type {LocalDeviceMetadata} */
       const metadata = {
-        model: (modelOut.stdout || "").trim() || serial,
-        manufacturer: "",
-        androidRelease: (relOut.stdout || "").trim() || "",
+        model: prop(modelOut) || serial,
+        manufacturer: prop(makerOut),
+        androidRelease: prop(relOut),
         sdkInt,
-        abi: (abiOut.stdout || "").trim() || "",
+        abi: prop(abiOut),
         display,
       };
-      metadataBySerial.set(serial, metadata);
+      applyScreenState(metadata, parseScreenState(text(policyOut)));
+      if (sizeKnown) {
+        metadataBySerial.set(serial, metadata);
+        metadataMissAt.delete(serial);
+        screenStateAt.set(serial, System.Now());
+      } else {
+        metadataMissAt.set(serial, System.Now());
+        if (cached) return cached;
+      }
       return metadata;
     } catch {
       return metadataBySerial.get(serial) || null;
@@ -930,23 +1593,105 @@ function createLocalAdb(env) {
   }
 
   /**
+   * Probes metadata for a serial that has none cached, at most every 10 seconds.
+   * @param {string} serial
+   * @returns {Promise<void>}
+   */
+  async function ensureMetadata(serial) {
+    if (metadataBySerial.has(serial)) return;
+    const missAt = metadataMissAt.get(serial) || 0;
+    if (missAt > 0 && System.Now() - missAt < 10000) return;
+    try {
+      await probeMetadata(serial, false);
+    } catch {
+      // fall back to the default display size
+    }
+  }
+
+  /**
+   * Resolves an emulator's AVD name: `adb emu avd name`, then the
+   * `ro.boot.qemu.avd_name` / `ro.kernel.qemu.avd_name` properties.
    * @param {string} serial
    * @returns {Promise<string>}
    */
   async function queryAvdName(serial) {
     if (!/^emulator-\d+$/.test(serial)) return "";
+    let adb = "";
     try {
-      const adb = requireAdb();
+      adb = requireAdb();
+    } catch {
+      return "";
+    }
+    try {
       const out = await Process.RunAsync({
         program: adb,
         args: ["-s", serial, "emu", "avd", "name"],
-        timeout: 3,
+        timeout: 8,
       });
-      if (!out || !out.ok) return "";
-      const lines = String(out.stdout || "").split(/\r?\n/).map((l) => l.trim()).filter((l) => l && l !== "OK");
-      return lines[0] || "";
+      if (out && out.ok) {
+        const name = pickAvdName(out.stdout || "");
+        if (name) return name;
+      }
     } catch {
-      return "";
+      // try the boot properties
+    }
+    for (const property of ["ro.boot.qemu.avd_name", "ro.kernel.qemu.avd_name"]) {
+      try {
+        const out = await Process.RunAsync({
+          program: adb,
+          args: ["-s", serial, "shell", "getprop", property],
+          timeout: 8,
+        });
+        if (out && out.ok) {
+          const name = pickAvdName(out.stdout || "");
+          if (name) return name;
+        }
+      } catch {
+        // next property
+      }
+    }
+    return "";
+  }
+
+  /**
+   * @param {string} serial
+   */
+  function forgetSerial(serial) {
+    metadataBySerial.delete(serial);
+    metadataMissAt.delete(serial);
+    screenStateAt.delete(serial);
+    avdNameBySerial.delete(serial);
+    avdNameMissAt.delete(serial);
+    transportBySerial.delete(serial);
+  }
+
+  /**
+   * Drops cached AVD names and metadata for serials that vanished or reconnected with
+   * a new `transport_id` (an emulator port reused by another AVD, a swapped device).
+   * @param {AdbDeviceRow[]} rows
+   */
+  function forgetStale(rows) {
+    /** @type {Set<string>} */
+    const present = new Set();
+    for (const row of rows) {
+      present.add(row.serial);
+      const transportId = row.tokens.transport_id || "";
+      const known = transportBySerial.get(row.serial);
+      if (known !== undefined && transportId && known !== transportId) {
+        forgetSerial(row.serial);
+      }
+      if (transportId) transportBySerial.set(row.serial, transportId);
+    }
+    /** @type {Set<string>} */
+    const cachedSerials = new Set([
+      ...metadataBySerial.keys(),
+      ...metadataMissAt.keys(),
+      ...avdNameBySerial.keys(),
+      ...avdNameMissAt.keys(),
+      ...transportBySerial.keys(),
+    ]);
+    for (const serial of cachedSerials) {
+      if (!present.has(serial)) forgetSerial(serial);
     }
   }
 
@@ -958,11 +1703,12 @@ function createLocalAdb(env) {
     if (!tools.adb.runnable) {
       await refreshTools();
     }
-    if (!tools.adb.runnable) return [];
+    if (!tools.adb.runnable || !tools.adb.path) return [];
     const adb = tools.adb.path;
     const out = await Process.RunAsync({ program: adb, args: ["devices", "-l"], timeout: 8 });
     if (!out || !out.ok) return [];
     const parsed = parseAdbDevices(out.stdout || "");
+    forgetStale(parsed);
     const hostId = getBridgeId();
     /** @type {DeviceRecord[]} */
     const records = [];
@@ -972,10 +1718,16 @@ function createLocalAdb(env) {
       const isEmulator = connection === "emulator";
       let avdName = avdNameBySerial.get(item.serial) || "";
       if (isEmulator && state === "device" && !avdName) {
-        const queried = await queryAvdName(item.serial);
-        if (queried) {
-          avdName = queried;
-          avdNameBySerial.set(item.serial, queried);
+        const missAt = avdNameMissAt.get(item.serial) || 0;
+        if (!missAt || System.Now() - missAt > AVD_NAME_RETRY_MS) {
+          const queried = await queryAvdName(item.serial);
+          if (queried) {
+            avdName = queried;
+            avdNameBySerial.set(item.serial, queried);
+            avdNameMissAt.delete(item.serial);
+          } else {
+            avdNameMissAt.set(item.serial, System.Now());
+          }
         }
       }
       /** @type {DeviceMetadata | undefined} */
@@ -985,7 +1737,9 @@ function createLocalAdb(env) {
         if (probed) metadata = probed;
       }
       const model = item.tokens.model ? item.tokens.model.replace(/_/g, " ") : "";
-      const name = model || avdName || item.serial;
+      const avdLabel = avdName ? avdName.replace(/_/g, " ") : "";
+      // Emulators report generic models ("sdk gphone64 x86 64"); their AVD name says more.
+      const name = isEmulator ? avdLabel || model || item.serial : model || avdLabel || item.serial;
       const id = `desktop:${hostId}:${item.serial}`;
       /** @type {DeviceRecord} */
       const record = {
@@ -1026,7 +1780,7 @@ function createLocalAdb(env) {
     if (!tools.emulator.runnable) {
       await refreshTools();
     }
-    if (!tools.emulator.runnable) return [];
+    if (!tools.emulator.runnable || !tools.emulator.path) return [];
     const emulator = tools.emulator.path;
     const out = await Process.RunAsync({ program: emulator, args: ["-list-avds"], timeout: 8 });
     if (!out || !out.ok) return [];
@@ -1043,7 +1797,9 @@ function createLocalAdb(env) {
     const lines = String(out.stdout || "").split(/\r?\n/);
     for (const raw of lines) {
       const name = raw.trim();
-      if (!name || name.startsWith("INFO") || name.startsWith("WARNING") || name.startsWith("*")) continue;
+      // Log lines ("INFO    | ...", "WARNING | ...") are never valid AVD names.
+      if (!name || !AVD_NAME_RE.test(name)) continue;
+      if (avds.some((a) => a.name === name)) continue;
       const serial = running.get(name);
       /** @type {AvdRecord} */
       const avd = {
@@ -1061,95 +1817,135 @@ function createLocalAdb(env) {
   }
 
   /**
-   * @param {boolean} [force]
    * @returns {Promise<{ devices: DeviceRecord[], avds: AvdRecord[] }>}
    */
-  async function refresh(force) {
-    if (disposed) return { devices: cachedDevices.slice(), avds: cachedAvds.slice() };
-    const now = System.Now();
-    if (!force && refreshPromise) return refreshPromise;
-    if (!force && now - lastRefreshAt < 1500) {
-      return { devices: cachedDevices.slice(), avds: cachedAvds.slice() };
-    }
+  function runRefresh() {
+    if (disposed) return Promise.resolve(snapshotLists());
     const p = (async () => {
       try {
         await refreshTools();
         const devices = await listDevicesRaw(true);
         const avds = await listAvdsRaw(devices);
+        if (disposed) return snapshotLists();
         cachedDevices = devices;
         cachedAvds = avds;
         lastRefreshAt = System.Now();
         bump();
-        return { devices: cachedDevices.slice(), avds: cachedAvds.slice() };
+        return snapshotLists();
       } catch {
-        return { devices: cachedDevices.slice(), avds: cachedAvds.slice() };
+        return snapshotLists();
       }
     })();
     refreshPromise = p;
-    try {
-      return await p;
-    } finally {
+    void p.then(() => {
       if (refreshPromise === p) refreshPromise = null;
-    }
+    });
+    return p;
   }
 
   /**
-   * Starts one `adb exec-out screencap -p` capture, returning its bytes and IHDR size.
+   * Lists local devices and AVDs. Concurrent calls share one pass; a forced call
+   * during a pass queues exactly one follow-up pass instead of racing it, so an older
+   * result can never overwrite a newer one.
+   * @param {boolean} [force]
+   * @returns {Promise<{ devices: DeviceRecord[], avds: AvdRecord[] }>}
+   */
+  function refresh(force) {
+    if (disposed) return Promise.resolve(snapshotLists());
+    if (forcedRefresh) return forcedRefresh;
+    if (refreshPromise) {
+      if (!force) return refreshPromise;
+      const running = refreshPromise;
+      /** @type {Promise<{ devices: DeviceRecord[], avds: AvdRecord[] }>} */
+      const queued = running
+        .then(
+          () => undefined,
+          () => undefined,
+        )
+        .then(() => {
+          if (forcedRefresh === queued) forcedRefresh = null;
+          return runRefresh();
+        });
+      forcedRefresh = queued;
+      return queued;
+    }
+    if (!force && System.Now() - lastRefreshAt < 1500) {
+      return Promise.resolve(snapshotLists());
+    }
+    return runRefresh();
+  }
+
+  /**
+   * @returns {Error}
+   */
+  function captureCancelled() {
+    return makeRpcError(tr("error.screencapFailed"), "OPERATION_CANCELLED", 0, false, undefined);
+  }
+
+  /**
+   * @param {ProcessOutput | null | undefined} out
+   * @returns {string}
+   */
+  function captureFailure(out) {
+    const base = tr("error.screencapFailed");
+    if (!out) return base;
+    let stderr = typeof out.stderr === "string" ? out.stderr.trim() : "";
+    if (!stderr && out.stderrBytes && out.stderrBytes.length > 0) {
+      stderr = bytesToUtf8(out.stderrBytes.subarray(0, 2000)).trim();
+    }
+    const parts = [stderr, typeof out.error === "string" ? out.error.trim() : "", out.timedOut ? "timed out" : ""];
+    const detail = parts.filter((p) => p).join(" ").replace(/\s+/g, " ").slice(0, 400);
+    return detail ? `${base} ${detail}` : base;
+  }
+
+  /**
+   * Captures one `adb exec-out screencap -p` frame with all of its output, returning
+   * the complete PNG and its IHDR size. A truncated PNG is rejected.
    * @param {string} serial
    * @param {number} [timeoutSec]
    * @returns {CaptureHandle}
    */
   function startCapture(serial, timeoutSec) {
     const adb = requireAdb();
-    /** @type {Uint8Array[]} */
-    const chunks = [];
-    const handle = Process.Spawn({
-      program: adb,
-      args: ["-s", serial, "exec-out", "screencap", "-p"],
-      encoding: "bytes",
-      timeout: typeof timeoutSec === "number" && timeoutSec > 0 ? timeoutSec : 12,
+    const timeout = typeof timeoutSec === "number" && timeoutSec > 0 ? timeoutSec : 12;
+    let cancelled = false;
+    /** @type {(err: unknown) => void} */
+    let cancel = () => {};
+    /** @type {Promise<never>} */
+    const cancelPromise = new Promise((_resolve, reject) => {
+      cancel = reject;
     });
-    const conn = handle.OutputBytes.Connect(
-      (/** @type {ProcessStream} */ stream, /** @type {Uint8Array} */ bytes) => {
-        if (stream === "stdout" && bytes && bytes.length > 0) {
-          chunks.push(bytes);
-        }
-      },
-    );
+    const run = (async () => {
+      const out = await Process.RunAsync({
+        program: adb,
+        args: ["-s", serial, "exec-out", "screencap", "-p"],
+        encoding: "bytes",
+        timeout,
+      });
+      if (cancelled) throw captureCancelled();
+      if (!out || !out.ok || out.timedOut || !out.stdoutBytes || out.stdoutBytes.length === 0) {
+        throw makeRpcError(captureFailure(out), "COMMAND_FAILED", 0, false, undefined);
+      }
+      const png = findPngBytes(out.stdoutBytes);
+      if (!png) {
+        throw makeRpcError(tr("error.screencapNoPng"), "COMMAND_FAILED", 0, false, undefined);
+      }
+      return { bytes: png.bytes, width: png.width, height: png.height };
+    })();
     /** @type {CaptureHandle | null} */
     let capture = null;
-    const promise = (async () => {
-      try {
-        const exit = await handle.WaitAsync();
-        if (!exit || exit.code !== 0) {
-          if (chunks.length === 0) {
-            const msg = exit && exit.error ? exit.error : tr("error.screencapFailed");
-            throw makeRpcError(msg, "COMMAND_FAILED", 0, false, undefined);
-          }
-        }
-        const all = concatChunks(chunks);
-        const png = findPngBytes(all);
-        if (!png) {
-          throw makeRpcError(tr("error.screencapNoPng"), "COMMAND_FAILED", 0, false, undefined);
-        }
-        return { bytes: png.bytes, width: png.width, height: png.height };
-      } finally {
-        try {
-          conn.Disconnect();
-        } catch {
-          // already disconnected
-        }
-        if (capture) activeCaptures.delete(capture);
-      }
-    })();
+    const promise = Promise.race([run, cancelPromise]).finally(() => {
+      if (capture) activeCaptures.delete(capture);
+    });
+    // Nobody may await a killed capture; keep its rejection from surfacing as unhandled.
+    run.catch(() => {});
+    promise.catch(() => {});
     capture = {
       promise,
       kill: () => {
-        try {
-          handle.Kill();
-        } catch {
-          // already exited
-        }
+        if (cancelled) return;
+        cancelled = true;
+        cancel(captureCancelled());
       },
     };
     activeCaptures.add(capture);
@@ -1163,6 +1959,30 @@ function createLocalAdb(env) {
    */
   async function captureFrame(serial, timeoutSec) {
     return startCapture(serial, timeoutSec).promise;
+  }
+
+  /**
+   * Runs `fn` after every earlier mutating input for `serial`, so fast typing and
+   * gestures reach the device in the order they were made.
+   * @template T
+   * @param {string} serial
+   * @param {() => Promise<T>} fn
+   * @returns {Promise<T>}
+   */
+  function serialized(serial, fn) {
+    const key = String(serial || "");
+    const previous = inputQueues.get(key) || Promise.resolve();
+    const run = previous.then(fn);
+    /** @type {Promise<void>} */
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    inputQueues.set(key, tail);
+    void tail.then(() => {
+      if (inputQueues.get(key) === tail) inputQueues.delete(key);
+    });
+    return run;
   }
 
   /**
@@ -1285,6 +2105,8 @@ function createLocalAdb(env) {
   }
 
   /**
+   * Starts a package's launcher activity, falling back to `monkey` when `am start`
+   * fails or cannot resolve the intent.
    * @param {string} serial
    * @param {string} pkg
    * @returns {Promise<{ ok: boolean, packageName: string }>}
@@ -1294,25 +2116,43 @@ function createLocalAdb(env) {
     if (!packageName) {
       throw makeRpcError(tr("error.packageRequired"), "INVALID_ARGUMENT", 0, false, undefined);
     }
-    const out = await adbShell(serial, [
-      "am",
-      "start",
-      "-a",
-      "android.intent.action.MAIN",
-      "-c",
-      "android.intent.category.LAUNCHER",
-      "-p",
-      packageName,
-    ]);
-    if (/Error:|does not exist|not found/i.test(out) && !/Starting:/i.test(out)) {
-      const monkey = await adbShell(serial, [
-        "monkey",
-        "-p",
-        packageName,
+    let out = "";
+    let failed = false;
+    try {
+      out = await adbShell(serial, [
+        "am",
+        "start",
+        "-a",
+        "android.intent.action.MAIN",
         "-c",
         "android.intent.category.LAUNCHER",
-        "1",
+        "-p",
+        packageName,
       ]);
+    } catch (err) {
+      failed = true;
+      out = errorMessage(err);
+    }
+    if (failed || (/Error:|does not exist|not found|unable to resolve/i.test(out) && !/Starting:/i.test(out))) {
+      let monkey = "";
+      try {
+        monkey = await adbShell(serial, [
+          "monkey",
+          "-p",
+          packageName,
+          "-c",
+          "android.intent.category.LAUNCHER",
+          "1",
+        ]);
+      } catch (err) {
+        throw makeRpcError(
+          errorMessage(err) || out.trim() || tr("error.launchFailed", { package: packageName }),
+          "COMMAND_FAILED",
+          0,
+          true,
+          undefined,
+        );
+      }
       if (/No activities found|monkey aborted|No activities/i.test(monkey)) {
         throw makeRpcError(monkey.trim() || tr("error.launchFailed", { package: packageName }), "COMMAND_FAILED", 0, true, undefined);
       }
@@ -1338,16 +2178,18 @@ function createLocalAdb(env) {
   }
 
   /**
+   * Captures a screenshot as PNG bytes. Local callers use the bytes directly; nothing
+   * here round-trips through base64.
    * @param {string} serial
-   * @returns {Promise<{ mime: string, dataBase64: string, width: number, height: number, capturedAt: number }>}
+   * @returns {Promise<LocalScreenshot>}
    */
   async function screenshot(serial) {
     const png = await captureFrame(serial, 12);
     return {
-      mime: "image/png",
-      dataBase64: bytesToBase64(png.bytes),
+      bytes: png.bytes,
       width: png.width,
       height: png.height,
+      mime: "image/png",
       capturedAt: System.Now(),
     };
   }
@@ -1384,8 +2226,29 @@ function createLocalAdb(env) {
   }
 
   /**
+   * Process ids currently running `packageName` (empty when it is not running).
    * @param {string} serial
-   * @param {{ tail?: number, buffer?: string, level?: string, filter?: string }} [opts]
+   * @param {string} packageName
+   * @returns {Promise<Set<number>>}
+   */
+  async function pidsFor(serial, packageName) {
+    /** @type {Set<number>} */
+    const pids = new Set();
+    try {
+      const out = await adbShell(serial, ["pidof", packageName], { timeout: 8 });
+      for (const token of out.split(/\s+/)) {
+        const pid = Number.parseInt(token, 10);
+        if (Number.isFinite(pid) && pid > 0) pids.add(pid);
+      }
+    } catch {
+      // pidof exits non-zero when nothing matches
+    }
+    return pids;
+  }
+
+  /**
+   * @param {string} serial
+   * @param {{ tail?: number, buffer?: string, level?: string, filter?: string, packageName?: string }} [opts]
    * @returns {Promise<{ entries: LogcatEntry[], text: string }>}
    */
   async function logcat(serial, opts) {
@@ -1397,36 +2260,47 @@ function createLocalAdb(env) {
     if (buffer === "crash") args.push("-b", "crash");
     else if (buffer === "all") args.push("-b", "all");
     const out = await Process.RunAsync({ program: adb, args, timeout: 15 });
-    const text = (out && out.stdout) || "";
-    let entries = parseLogcat(text);
+    const raw = (out && out.stdout) || "";
+    let entries = parseLogcat(raw);
+    let filtered = false;
     const level = String(options.level || "all").toLowerCase();
     if (level === "error" || level === "warn" || level === "info") {
       const allowed =
         level === "error" ? ["E", "F"] : level === "warn" ? ["W", "E", "F"] : ["I", "W", "E", "F"];
       entries = entries.filter((e) => allowed.includes(e.level));
+      filtered = true;
     }
     const filter = String(options.filter || "").trim().toLowerCase();
     if (filter) {
       entries = entries.filter((e) => `${e.tag} ${e.message}`.toLowerCase().includes(filter));
+      filtered = true;
     }
-    return { entries, text };
+    const packageName = typeof options.packageName === "string" ? options.packageName.trim() : "";
+    if (packageName) {
+      const pids = await pidsFor(serial, packageName);
+      entries = entries.filter((e) => pids.has(e.pid) || `${e.tag} ${e.message}`.includes(packageName));
+      filtered = true;
+    }
+    return { entries, text: filtered ? entries.map((e) => e.raw).join("\n") : raw };
   }
 
   /**
+   * Finds the newest crash, in the crash buffer first and then the main buffer,
+   * keeping only crashes of `packageName` when it is given.
    * @param {string} serial
    * @param {{ packageName?: string }} [opts]
    * @returns {Promise<{ crash: CrashReport | null, text: string }>}
    */
   async function detectCrash(serial, opts) {
     const adb = requireAdb();
+    const wanted = opts && typeof opts.packageName === "string" ? opts.packageName.trim() : "";
     let out = await Process.RunAsync({
       program: adb,
       args: ["-s", serial, "logcat", "-d", "-v", "threadtime", "-b", "crash", "-t", "120"],
       timeout: 15,
     });
     let text = (out && out.stdout) || "";
-    let entries = parseLogcat(text);
-    let crash = parseCrashReport(entries);
+    let crash = parseCrashReport(parseLogcat(text), wanted);
     if (!crash) {
       out = await Process.RunAsync({
         program: adb,
@@ -1434,19 +2308,14 @@ function createLocalAdb(env) {
         timeout: 15,
       });
       text = (out && out.stdout) || "";
-      entries = parseLogcat(text);
-      crash = parseCrashReport(entries);
-      if (crash && opts && opts.packageName) {
-        const wanted = String(opts.packageName);
-        if (crash.packageName && crash.packageName !== wanted && !crash.processName?.startsWith(wanted)) {
-          crash = null;
-        }
-      }
+      crash = parseCrashReport(parseLogcat(text), wanted);
     }
     return { crash, text };
   }
 
   /**
+   * Installs an APK, allowing test-only packages (`-t`, which Android Studio debug
+   * builds can need); retries without `-t` for a `pm` that does not know it.
    * @param {string} serial
    * @param {string} apkPath
    * @param {boolean} launch
@@ -1455,12 +2324,24 @@ function createLocalAdb(env) {
    */
   async function installApk(serial, apkPath, launch, packageName) {
     const adb = requireAdb();
-    const out = await Process.RunAsync({
-      program: adb,
-      args: ["-s", serial, "install", "-r", apkPath],
-      timeout: 180,
-    });
-    const text = `${(out && out.stdout) || ""}\n${(out && out.stderr) || ""}`.trim();
+    /**
+     * @param {string[]} flags
+     * @returns {Promise<{ out: ProcessOutput | null, text: string }>}
+     */
+    const attempt = async (flags) => {
+      const out = await Process.RunAsync({
+        program: adb,
+        args: ["-s", serial, "install", ...flags, apkPath],
+        timeout: 180,
+      });
+      return { out: out || null, text: `${(out && out.stdout) || ""}\n${(out && out.stderr) || ""}`.trim() };
+    };
+    let result = await attempt(["-r", "-t"]);
+    if (/Unknown option:?\s*-t\b|unrecognized option/i.test(result.text)) {
+      result = await attempt(["-r"]);
+    }
+    const out = result.out;
+    const text = result.text;
     if (!out || !out.ok || /Failure|Error:/i.test(text)) {
       throw makeRpcError(text || tr("error.installFailed"), "INSTALL_FAILED", 0, false, undefined);
     }
@@ -1494,13 +2375,61 @@ function createLocalAdb(env) {
   }
 
   /**
+   * Clears the focused text field: select-all + delete, or on Android before 12
+   * (no `input keycombination`) move-end + repeated deletes.
+   * @param {string} serial
+   * @returns {Promise<void>}
+   */
+  async function clearFocusedText(serial) {
+    try {
+      await adbShell(serial, ["input", "keycombination", "113", "29"]);
+      await adbShell(serial, ["input", "keyevent", "67"]);
+      return;
+    } catch {
+      // fall back below
+    }
+    await adbShell(serial, ["input", "keyevent", "KEYCODE_MOVE_END"]);
+    await adbShell(serial, ["input", "keyevent", ...Array.from({ length: 64 }, () => "67")]);
+  }
+
+  /**
+   * @param {string} serial
+   * @param {string} text
+   * @returns {Promise<void>}
+   */
+  async function typeText(serial, text) {
+    for (const step of escapeInputText(text)) {
+      if (step.kind === "key") {
+        await adbShell(serial, ["input", "keyevent", step.keycode]);
+      } else {
+        await adbShell(serial, ["input", "text", step.text], { raw: true });
+      }
+    }
+  }
+
+  /** Input kinds that change the device and must reach it in order. */
+  const MUTATING_INPUT = new Set([
+    "tap",
+    "swipe",
+    "longPress",
+    "long-press",
+    "longpress",
+    "type",
+    "key",
+    "rotate",
+    "appearance",
+    "formFactor",
+    "launch",
+    "openUrl",
+  ]);
+
+  /**
    * @param {string} serial
    * @param {string} kind
-   * @param {Record<string, any>} params
+   * @param {Record<string, any>} p
    * @returns {Promise<any>}
    */
-  async function input(serial, kind, params) {
-    const p = params || {};
+  async function runInput(serial, kind, p) {
     await ensureAdb();
     if (!serial) {
       throw makeRpcError(tr("error.noDeviceSerial"), "DEVICE_NOT_FOUND", 0, false, undefined);
@@ -1534,9 +2463,9 @@ function createLocalAdb(env) {
       return { ok: true };
     }
     if (kind === "type") {
-      const text = String(p.text === undefined ? "" : p.text);
-      if (text.length === 0) return { ok: true };
-      await adbShell(serial, ["input", "text", escapeInputText(text)], { raw: true });
+      const text = String(p.text === undefined || p.text === null ? "" : p.text);
+      if (p.clear === true) await clearFocusedText(serial);
+      if (text.length > 0) await typeText(serial, text);
       return { ok: true };
     }
     if (kind === "key") {
@@ -1580,6 +2509,20 @@ function createLocalAdb(env) {
   }
 
   /**
+   * Runs one local input. Mutating inputs are queued per serial so they reach the
+   * device in order; reads (screenshot, snapshot, logcat, crash) run at once.
+   * @param {string} serial
+   * @param {string} kind
+   * @param {Record<string, any>} params
+   * @returns {Promise<any>}
+   */
+  function input(serial, kind, params) {
+    const p = params || {};
+    if (!MUTATING_INPUT.has(kind)) return runInput(serial, kind, p);
+    return serialized(serial, () => runInput(serial, kind, p));
+  }
+
+  /**
    * @param {string} name
    * @param {{ headless?: boolean, wipeData?: boolean }} [opts]
    * @returns {Promise<{ ok: boolean, name: string }>}
@@ -1587,6 +2530,7 @@ function createLocalAdb(env) {
   async function startAvd(name, opts) {
     const avdName = String(name || "").trim();
     if (!avdName) throw makeRpcError(tr("error.avdNameRequired"), "INVALID_ARGUMENT", 0, false, undefined);
+    if (!AVD_NAME_RE.test(avdName)) throw makeRpcError(tr("error.avdNameRequired"), "INVALID_ARGUMENT", 0, false, undefined);
     const emulator = requireEmulator();
     const args = ["-avd", avdName, "-no-boot-anim", "-gpu", "auto"];
     if (opts && opts.headless === true) args.push("-no-window");
@@ -1637,6 +2581,7 @@ function createLocalAdb(env) {
       if (!devices.some((d) => d.serial === serial)) break;
     }
     cachedDevices = cachedDevices.filter((d) => d.serial !== serial);
+    forgetSerial(serial);
     await refresh(true);
     return { ok: true };
   }
@@ -1672,6 +2617,55 @@ function createLocalAdb(env) {
     }
     await startAvd(name, { headless: true, wipeData: true });
     return { ok: true };
+  }
+
+  /**
+   * Deletes an AVD with avdmanager from the SDK that holds adb or the emulator, then
+   * from PATH. Windows runs the `.bat` through `cmd.exe /d /c call`.
+   * @param {string} name
+   * @returns {Promise<{ ok: boolean, name: string }>}
+   */
+  async function deleteAvd(name) {
+    if (!AVD_NAME_RE.test(name)) {
+      throw makeRpcError(tr("error.avdNameRequired"), "INVALID_ARGUMENT", 0, false, undefined);
+    }
+    const isWin = String(App.Platform || "") === "windows";
+    /** @type {string[]} */
+    const roots = [];
+    if (tools.sdkRoot) roots.push(tools.sdkRoot);
+    const emulatorMatch = /^(.*?)[\\/]emulator[\\/]emulator(?:\.exe)?$/i.exec(tools.emulator.path || "");
+    if (emulatorMatch && emulatorMatch[1] && !roots.includes(emulatorMatch[1])) roots.push(emulatorMatch[1]);
+    /** @type {string[]} */
+    const scripts = [];
+    for (const root of roots) {
+      if (isWin) {
+        scripts.push(`${root}\\cmdline-tools\\latest\\bin\\avdmanager.bat`, `${root}\\tools\\bin\\avdmanager.bat`);
+      } else {
+        scripts.push(`${root}/cmdline-tools/latest/bin/avdmanager`, `${root}/tools/bin/avdmanager`);
+      }
+    }
+    scripts.push("avdmanager");
+    let lastError = "";
+    for (const script of scripts) {
+      let out = null;
+      try {
+        out = await Process.RunAsync(
+          isWin
+            ? { program: "cmd.exe", args: ["/d", "/c", "call", script, "delete", "avd", "-n", name], timeout: 60 }
+            : { program: script, args: ["delete", "avd", "-n", name], timeout: 60 },
+        );
+      } catch (err) {
+        lastError = errorMessage(err);
+        continue;
+      }
+      const text = `${(out && out.stderr) || ""}\n${(out && out.stdout) || ""}`.trim();
+      if (out && out.ok && !/^Error:/im.test(text)) {
+        await refresh(true);
+        return { ok: true, name };
+      }
+      lastError = text || (out && out.error ? String(out.error) : "") || lastError;
+    }
+    throw makeRpcError(lastError || tr("error.avdActionFailed"), "COMMAND_FAILED", 0, false, undefined);
   }
 
   /**
@@ -1843,9 +2837,10 @@ function createLocalAdb(env) {
 
   /**
    * @param {string} serial
+   * @param {{ width: number, height: number }} [fallback]
    * @returns {{ width: number, height: number, rotation: Rotation }}
    */
-  function displayInfo(serial) {
+  function displayInfo(serial, fallback) {
     const meta = metadataBySerial.get(serial);
     if (meta && meta.display) {
       return {
@@ -1853,6 +2848,9 @@ function createLocalAdb(env) {
         height: meta.display.height,
         rotation: meta.display.rotation,
       };
+    }
+    if (fallback && fallback.width > 0 && fallback.height > 0) {
+      return { width: fallback.width, height: fallback.height, rotation: 0 };
     }
     return { width: 1080, height: 2400, rotation: 0 };
   }
@@ -1978,28 +2976,27 @@ function createLocalAdb(env) {
   }
 
   /**
+   * The device a bridge command targets. Device commands must name their serial:
+   * guessing "the first device" could act on the wrong phone.
    * @param {BridgeCommand} cmd
    * @param {Record<string, any>} args
-   * @returns {Promise<string>}
+   * @returns {string}
    */
-  async function bridgeSerial(cmd, args) {
+  function bridgeSerial(cmd, args) {
     const direct =
-      (typeof cmd.deviceSerial === "string" && cmd.deviceSerial) ||
-      (typeof args.deviceSerial === "string" && args.deviceSerial) ||
-      (typeof args.serial === "string" && args.serial) ||
+      (typeof cmd.deviceSerial === "string" && cmd.deviceSerial.trim()) ||
+      (typeof args.deviceSerial === "string" && args.deviceSerial.trim()) ||
+      (typeof args.serial === "string" && args.serial.trim()) ||
       "";
-    if (direct) return direct;
-    if (cachedDevices.length === 0) {
-      await refresh(false);
+    if (!direct) {
+      throw makeRpcError(tr("error.noDeviceSerial"), "INVALID_ARGUMENT", 0, false, undefined);
     }
-    const first = cachedDevices.find((d) => d.state === "device") || cachedDevices[0];
-    if (!first) {
-      throw makeRpcError(tr("error.noLocalDevice"), "DEVICE_NOT_FOUND", 0, false, undefined);
-    }
-    return first.serial;
+    return direct;
   }
 
   /**
+   * Downloads a staged blob (an APK) in chunks, up to the server's 48 MiB cap. It
+   * stops only at `eof` or the declared total size, never on a short chunk.
    * @param {BridgeCommand} cmd
    * @returns {Promise<{ bytes: Uint8Array, filename: string }>}
    */
@@ -2008,17 +3005,17 @@ function createLocalAdb(env) {
     if (!blob || typeof blob.id !== "string" || !blob.id) {
       throw makeRpcError(tr("error.installNoBlob"), "INVALID_ARGUMENT", 0, false, undefined);
     }
-    const total = typeof blob.size === "number" && blob.size > 0 ? blob.size : 0;
-    if (total > BRIDGE_MAX_BLOB_BYTES) {
-      throw makeRpcError(tr("error.apkTooLarge"), "APK_TOO_LARGE_FOR_BRIDGE", 0, false, undefined);
-    }
+    const tooLarge = () => makeRpcError(tr("error.apkTooLarge"), "APK_TOO_LARGE_FOR_BRIDGE", 0, false, undefined);
+    let total = typeof blob.size === "number" && Number.isFinite(blob.size) && blob.size > 0 ? Math.floor(blob.size) : 0;
+    if (total > BRIDGE_MAX_BLOB_BYTES) throw tooLarge();
     /** @type {Uint8Array[]} */
     const chunks = [];
     let offset = 0;
-    for (let guard = 0; guard < 2048; guard += 1) {
-      const remaining = total > 0 ? total - offset : BRIDGE_BLOB_CHUNK;
-      if (total > 0 && remaining <= 0) break;
-      const length = Math.min(BRIDGE_BLOB_CHUNK, remaining);
+    let empty = 0;
+    let finished = false;
+    for (let guard = 0; guard < 4096 && !finished; guard += 1) {
+      if (total > 0 && offset >= total) break;
+      const length = total > 0 ? Math.min(BRIDGE_BLOB_CHUNK, total - offset) : BRIDGE_BLOB_CHUNK;
       const part = await env.rpc("bridgeBlobGet", {
         bridgeId: bridge.bridgeId,
         bridgeToken: bridge.token,
@@ -2027,21 +3024,33 @@ function createLocalAdb(env) {
         length,
       });
       let b64 = "";
+      let eof = false;
       if (part && typeof part === "object") {
         if (typeof part.dataBase64 === "string") b64 = part.dataBase64;
         else if (typeof part.bytesBase64 === "string") b64 = part.bytesBase64;
         else if (typeof part.chunk === "string") b64 = part.chunk;
         else if (typeof part.data === "string") b64 = part.data;
+        if (typeof part.totalSize === "number" && Number.isFinite(part.totalSize) && part.totalSize > 0) {
+          total = Math.floor(part.totalSize);
+          if (total > BRIDGE_MAX_BLOB_BYTES) throw tooLarge();
+        }
+        eof = part.eof === true;
       } else if (typeof part === "string") {
         b64 = part;
       }
-      const bytes = base64ToBytes(b64);
-      if (bytes.length === 0) break;
-      chunks.push(bytes);
-      offset += bytes.length;
-      if (total <= 0 && bytes.length < length) break;
-      if (part && part.eof === true) break;
-      if (bytes.length < length) break;
+      const bytes = b64 ? await base64ToBytesAsync(b64) : new Uint8Array(0);
+      if (bytes.length > 0) {
+        if (offset + bytes.length > BRIDGE_MAX_BLOB_BYTES) throw tooLarge();
+        chunks.push(bytes);
+        offset += bytes.length;
+        empty = 0;
+      } else if (!eof) {
+        // Without a known size an empty chunk is the end; with one it is a stall.
+        if (total <= 0) break;
+        empty += 1;
+        if (empty >= 3) break;
+      }
+      if (eof) finished = true;
     }
     if (chunks.length === 0) {
       throw makeRpcError(tr("error.blobDownloadFailed"), "INSTALL_FAILED", 0, false, undefined);
@@ -2063,7 +3072,7 @@ function createLocalAdb(env) {
     try {
       if (op === "avd.start" || op === "avd.stop" || op === "avd.restart" || op === "avd.wipe" || op === "avd.list" || op.startsWith("avd.")) {
         const sub = op.slice(4);
-        const name = String(args.name || args.avd || args.avdName || "");
+        const name = String(args.name || args.avd || args.avdName || "").trim();
         if (sub === "list" || sub === "avds") {
           const res = await refresh(true);
           return { ok: true, result: { avds: res.avds } };
@@ -2085,45 +3094,15 @@ function createLocalAdb(env) {
           return { ok: true, result: await wipeAvd(name, args.confirm === true) };
         }
         if (sub === "delete") {
-          const candidates = ["avdmanager"];
-          const emulatorPath = tools.emulator.path || "";
-          const sdkMatch = /^(.*?)[\\/]emulator[\\/]emulator(?:\.exe)?$/i.exec(emulatorPath);
-          if (sdkMatch && sdkMatch[1]) {
-            const isWin = String(App.Platform || "") === "windows";
-            candidates.push(
-              isWin
-                ? `${sdkMatch[1]}\\cmdline-tools\\latest\\bin\\avdmanager.bat`
-                : `${sdkMatch[1]}/cmdline-tools/latest/bin/avdmanager`,
-            );
-          }
-          let lastError = "";
-          for (const program of candidates) {
-            const out = await Process.RunAsync({
-              program,
-              args: ["delete", "avd", "-n", name],
-              timeout: 30,
-            });
-            if (out && out.ok) {
-              await refresh(true);
-              return { ok: true, result: { ok: true, name } };
-            }
-            lastError = `${(out && out.stderr) || ""}\n${(out && out.stdout) || ""}`.trim();
-          }
-          throw makeRpcError(
-            lastError || tr("error.avdActionFailed"),
-            "COMMAND_FAILED",
-            0,
-            false,
-            undefined,
-          );
+          return { ok: true, result: await deleteAvd(name) };
         }
         if (sub === "snapshots" || sub === "snapshotlist" || sub === "listsnapshots") {
           return { ok: true, result: { snapshots: await listSnapshots(name) } };
         }
         if (sub === "snapshotsave" || sub === "savesnapshot" || sub === "snapshotdelete" || sub === "deletesnapshot" || sub === "snapshotload" || sub === "loadsnapshot") {
-          const snapshot = String(args.snapshot || args.snapshotName || "");
+          const snapshotName = String(args.snapshot || args.snapshotName || "");
           const action = sub.includes("save") ? "save" : sub.includes("delete") ? "delete" : "load";
-          return { ok: true, result: await snapshotCommand(name, action, snapshot) };
+          return { ok: true, result: await snapshotCommand(name, action, snapshotName) };
         }
         throw makeRpcError(tr("error.unsupportedAvdOp", { op: cmd.op }), "INVALID_ARGUMENT", 0, false, undefined);
       }
@@ -2140,34 +3119,21 @@ function createLocalAdb(env) {
         throw makeRpcError(tr("error.unsupportedWirelessOp", { op: cmd.op }), "INVALID_ARGUMENT", 0, false, undefined);
       }
 
-      const serial = await bridgeSerial(cmd, args);
+      const serial = bridgeSerial(cmd, args);
       if (op === "shell") {
         const command = String(args.command || "").trim().toLowerCase();
-        const allowed = [
-          "getprop",
-          "dumpsys",
-          "wm",
-          "pm",
-          "cmd",
-          "settings",
-          "pidof",
-          "uname",
-          "date",
-          "logcat",
-          "df",
-          "ps",
-        ];
-        if (!allowed.includes(command)) {
+        const shellArgs = Array.isArray(args.args) ? args.args.map((/** @type {unknown} */ a) => String(a)) : [];
+        const rejection = bridgeShellRejection(command, shellArgs);
+        if (rejection) {
           throw makeRpcError(
-            tr("error.unsupportedBridgeOp", { op: cmd && cmd.op }),
+            `${tr("error.unsupportedBridgeOp", { op: `shell ${command}` })} (${rejection})`,
             "INVALID_ARGUMENT",
             0,
             false,
             undefined,
           );
         }
-        const shellArgs = Array.isArray(args.args) ? args.args.map((a) => String(a)) : [];
-        const output = await adbShell(serial, [command, ...shellArgs]);
+        const output = await adbShell(serial, [command, ...shellArgs], { timeout: 20 });
         return { ok: true, result: { output } };
       }
       if (op === "logcat.clear") {
@@ -2182,6 +3148,10 @@ function createLocalAdb(env) {
           throw makeRpcError(msg || tr("error.adbShellFailed"), "COMMAND_FAILED", 0, false, undefined);
         }
         return { ok: true, result: { ok: true } };
+      }
+      if (op === "tap" || op === "longpress" || op === "scroll" || op === "swipe") {
+        // Normalized and percent coordinates need the real display size.
+        await ensureMetadata(serial);
       }
       if (op === "tap") {
         const pt = bridgePoint(args, serial);
@@ -2219,11 +3189,13 @@ function createLocalAdb(env) {
         };
       }
       if (op === "type") {
-        if (args.clear === true) {
-          await adbShell(serial, ["input", "keycombination", "113", "29"]);
-          await adbShell(serial, ["input", "keyevent", "67"]);
-        }
-        return { ok: true, result: await input(serial, "type", { text: String(args.text === undefined ? "" : args.text) }) };
+        return {
+          ok: true,
+          result: await input(serial, "type", {
+            text: String(args.text === undefined || args.text === null ? "" : args.text),
+            clear: args.clear === true,
+          }),
+        };
       }
       if (op === "key") {
         return { ok: true, result: await input(serial, "key", { key: String(args.key || args.keycode || args.name || "") }) };
@@ -2233,20 +3205,22 @@ function createLocalAdb(env) {
           args.orientation === "landscape" || args.orientation === "portrait"
             ? args.orientation
             : "";
-        if (orientation === "landscape") {
-          await rotateTo(serial, 1);
-        } else if (orientation === "portrait") {
-          await rotateTo(serial, 0);
-        } else if (args.orientation === "auto") {
-          await adbShell(serial, ["wm", "fixed-to-user-rotation", "disabled"]);
-          await adbShell(serial, ["wm", "user-rotation", "free"]);
-          await adbShell(serial, ["settings", "put", "system", "accelerometer_rotation", "1"]);
-        } else if (typeof args.rotation === "number" && Number.isFinite(args.rotation)) {
-          await rotateTo(serial, args.rotation);
-        } else {
-          await rotate(serial, args.direction === "left" ? -1 : 1);
-        }
-        await probeMetadata(serial, true);
+        await serialized(serial, async () => {
+          if (orientation === "landscape") {
+            await rotateTo(serial, 1);
+          } else if (orientation === "portrait") {
+            await rotateTo(serial, 0);
+          } else if (args.orientation === "auto") {
+            await adbShell(serial, ["wm", "fixed-to-user-rotation", "disabled"]);
+            await adbShell(serial, ["wm", "user-rotation", "free"]);
+            await adbShell(serial, ["settings", "put", "system", "accelerometer_rotation", "1"]);
+          } else if (typeof args.rotation === "number" && Number.isFinite(args.rotation)) {
+            await rotateTo(serial, args.rotation);
+          } else {
+            await rotate(serial, args.direction === "left" ? -1 : 1);
+          }
+          await probeMetadata(serial, true);
+        });
         return { ok: true, result: { ok: true } };
       }
       if (op === "appearance") {
@@ -2255,7 +3229,7 @@ function createLocalAdb(env) {
       }
       if (op === "formfactor") {
         const preset = args.preset !== undefined ? String(args.preset) : undefined;
-        await applyFormFactor(serial, {
+        await input(serial, "formFactor", {
           preset,
           width: args.width !== undefined ? Number(args.width) : undefined,
           height: args.height !== undefined ? Number(args.height) : undefined,
@@ -2279,21 +3253,27 @@ function createLocalAdb(env) {
       }
       if (op === "screenshot") {
         const shot = await screenshot(serial);
-        const info = displayInfo(serial);
-        const frame = {
-          seq: 0,
-          etag: String(shot.capturedAt),
-          mime: shot.mime,
-          dataBase64: shot.dataBase64,
-          width: shot.width,
-          height: shot.height,
-          deviceWidth: info.width,
-          deviceHeight: info.height,
-          rotation: info.rotation,
-          capturedAt: shot.capturedAt,
-          backend: "screencap-png",
+        const info = displayInfo(serial, { width: shot.width, height: shot.height });
+        // One base64 copy, encoded without blocking the UI thread.
+        const dataBase64 = await bytesToBase64Async(shot.bytes);
+        return {
+          ok: true,
+          result: {
+            frame: {
+              seq: 0,
+              etag: String(shot.capturedAt),
+              mime: shot.mime,
+              dataBase64,
+              width: shot.width,
+              height: shot.height,
+              deviceWidth: info.width,
+              deviceHeight: info.height,
+              rotation: info.rotation,
+              capturedAt: shot.capturedAt,
+              backend: "screencap-png",
+            },
+          },
         };
-        return { ok: true, result: { ...frame, frame: { ...frame } } };
       }
       if (op === "snapshot") {
         return { ok: true, result: await snapshot(serial) };
@@ -2344,6 +3324,70 @@ function createLocalAdb(env) {
   }
 
   /**
+   * Forgets a bridge token the server no longer accepts and schedules re-registration.
+   * Losing it right after registering means another window (or Desktop) with this
+   * bridge id took over: re-registering at once would knock that one out and the two
+   * would ping-pong forever, so wait past the server's 20 s bridge TTL, with jitter,
+   * longer after each repeat.
+   * @param {unknown} err
+   */
+  function dropBridgeToken(err) {
+    const now = System.Now();
+    const heldMs = bridge.registeredAt > 0 ? now - bridge.registeredAt : Number.POSITIVE_INFINITY;
+    bridge.token = "";
+    bridge.registered = false;
+    bridge.registeredAt = 0;
+    bridge.error = errorMessage(err);
+    if (heldMs < BRIDGE_DISPLACED_WINDOW_MS) {
+      bridge.displacements = Math.min(bridge.displacements + 1, 4);
+      const base = Math.min(
+        BRIDGE_DISPLACED_BACKOFF_MAX_MS,
+        BRIDGE_DISPLACED_BACKOFF_MS * 2 ** (bridge.displacements - 1),
+      );
+      bridge.retryAt = now + base + Math.floor(Math.random() * 8000);
+    } else {
+      bridge.displacements = 0;
+      bridge.retryAt = now + 250 + Math.floor(Math.random() * 1500);
+    }
+    bump();
+  }
+
+  /**
+   * Reports a command result, retrying transient failures up to three times
+   * (0.5 s, 1 s, 1.5 s apart). Auth failures (and 404) drop the token instead.
+   * @param {number} generation
+   * @param {BridgeCommand} cmd
+   * @param {CommandOutcome} outcome
+   * @returns {Promise<void>}
+   */
+  async function submitBridgeResult(generation, cmd, outcome) {
+    const token = bridge.token;
+    const payload = {
+      bridgeId: bridge.bridgeId,
+      bridgeToken: token,
+      commandId: String(cmd.commandId || ""),
+      ok: outcome.ok === true,
+      result: outcome.result === undefined ? null : outcome.result,
+      ...(outcome.ok ? {} : { error: outcome.error }),
+    };
+    for (let attempt = 0; attempt <= BRIDGE_RESULT_RETRIES; attempt += 1) {
+      try {
+        await env.rpc("bridgeCommandResult", payload);
+        return;
+      } catch (err) {
+        if (!bridgeAlive(generation)) return;
+        if (isBridgeAuthError(err)) {
+          if (bridge.token === token) dropBridgeToken(err);
+          return;
+        }
+        if (attempt >= BRIDGE_RESULT_RETRIES || !isTransientError(err)) return;
+        await task.wait(0.5 * (attempt + 1));
+        if (!bridgeAlive(generation)) return;
+      }
+    }
+  }
+
+  /**
    * @param {number} generation
    */
   async function bridgePollLoop(generation) {
@@ -2354,6 +3398,11 @@ function createLocalAdb(env) {
         continue;
       }
       if (!bridge.token) {
+        const waitMs = bridge.retryAt - System.Now();
+        if (waitMs > 0) {
+          await task.wait(Math.min(2, waitMs / 1000));
+          continue;
+        }
         try {
           const fresh = await refresh(true);
           if (!bridgeAlive(generation)) return;
@@ -2372,6 +3421,8 @@ function createLocalAdb(env) {
           }
           bridge.token = token;
           bridge.registered = true;
+          bridge.registeredAt = System.Now();
+          bridge.retryAt = 0;
           bridge.error = "";
           backoff = 500;
           bump();
@@ -2380,18 +3431,20 @@ function createLocalAdb(env) {
           bridge.registered = false;
           bridge.error = errorMessage(err);
           bump();
-          await task.wait(Math.min(10, backoff / 1000));
+          const delay = Math.min(10000, backoff) * (0.75 + Math.random() * 0.5);
+          bridge.retryAt = System.Now() + delay;
           backoff = Math.min(10000, backoff * 2);
           continue;
         }
       }
+      const tokenUsed = bridge.token;
       const pollStartedAt = System.Now();
       try {
         const res = await env.rpc(
           "bridgeCommandPoll",
           {
             bridgeId: bridge.bridgeId,
-            bridgeToken: bridge.token,
+            bridgeToken: tokenUsed,
             waitMs: 15000,
           },
           { timeout: 25 },
@@ -2412,33 +3465,12 @@ function createLocalAdb(env) {
         }
         const outcome = await executeBridgeCommand(cmd);
         if (!bridgeAlive(generation)) return;
-        try {
-          await env.rpc("bridgeCommandResult", {
-            bridgeId: bridge.bridgeId,
-            bridgeToken: bridge.token,
-            commandId: String(cmd.commandId || ""),
-            ok: outcome.ok === true,
-            result: outcome.result === undefined ? null : outcome.result,
-            error: outcome.ok ? undefined : outcome.error,
-          });
-        } catch (err) {
-          if (!bridgeAlive(generation)) return;
-          const code = errorCode(err);
-          const status = statusOf(err);
-          if (code === "BRIDGE_UNAUTHORIZED" || code === "UNAUTHORIZED" || status === 401 || status === 403) {
-            bridge.token = "";
-            bridge.registered = false;
-            bridge.error = errorMessage(err);
-            bump();
-          }
-        }
+        await submitBridgeResult(generation, cmd, outcome);
       } catch (err) {
         if (!bridgeAlive(generation)) return;
-        const code = errorCode(err);
-        const status = statusOf(err);
-        if (code === "BRIDGE_UNAUTHORIZED" || code === "UNAUTHORIZED" || status === 401 || status === 403 || status === 404) {
-          bridge.token = "";
-          bridge.registered = false;
+        if (isBridgeAuthError(err) || errorCode(err) === "BRIDGE_OFFLINE") {
+          if (bridge.token === tokenUsed) dropBridgeToken(err);
+          continue;
         }
         bridge.error = errorMessage(err);
         bump();
@@ -2449,48 +3481,33 @@ function createLocalAdb(env) {
   }
 
   /**
+   * Heartbeats every 5 s with the cached device list first, then refreshes that list
+   * in the background, so a slow adb can never push a heartbeat past the 20 s TTL.
    * @param {number} generation
    */
   async function bridgeHeartbeatLoop(generation) {
-    /** @type {DeviceRecord[]} */
-    let devices = cachedDevices.slice();
-    /** @type {AvdRecord[]} */
-    let avds = cachedAvds.slice();
-    let lastRefresh = 0;
+    let lastRefreshKick = 0;
     while (bridgeAlive(generation)) {
       await task.wait(5);
       if (!bridgeAlive(generation)) return;
-      if (!bridge.token) continue;
-      const now = System.Now();
-      if (now - lastRefresh > 12000 || devices.length === 0) {
-        try {
-          const fresh = await refresh(false);
-          if (!bridgeAlive(generation)) return;
-          devices = fresh.devices;
-          avds = fresh.avds;
-          lastRefresh = now;
-        } catch {
-          // keep the last list
-        }
-      }
+      const token = bridge.token;
+      if (!token) continue;
       try {
         await env.rpc("bridgeHeartbeat", {
           bridgeId: bridge.bridgeId,
-          bridgeToken: bridge.token,
+          bridgeToken: token,
           sessionIDs: safeSessionIds(),
-          devices,
-          avds,
+          devices: cachedDevices.slice(),
+          avds: cachedAvds.slice(),
         });
       } catch (err) {
         if (!bridgeAlive(generation)) return;
-        const code = errorCode(err);
-        const status = statusOf(err);
-        if (code === "BRIDGE_UNAUTHORIZED" || code === "UNAUTHORIZED" || status === 401 || status === 403 || status === 404) {
-          bridge.token = "";
-          bridge.registered = false;
-          bridge.error = errorMessage(err);
-          bump();
-        }
+        if (isBridgeAuthError(err) && bridge.token === token) dropBridgeToken(err);
+      }
+      const now = System.Now();
+      if (now - lastRefreshKick > 12000 || cachedDevices.length === 0) {
+        lastRefreshKick = now;
+        void refresh(false).catch(() => {});
       }
     }
   }
@@ -2499,6 +3516,8 @@ function createLocalAdb(env) {
     if (disposed || bridge.running) return;
     bridge.running = true;
     bridge.error = "";
+    bridge.retryAt = 0;
+    bridge.displacements = 0;
     const generation = ++bridge.generation;
     const pollHandle = task.spawn(() => bridgePollLoop(generation));
     const heartbeatHandle = task.spawn(() => bridgeHeartbeatLoop(generation));
@@ -2534,6 +3553,9 @@ function createLocalAdb(env) {
     const bridgeId = bridge.bridgeId;
     bridge.token = "";
     bridge.registered = false;
+    bridge.registeredAt = 0;
+    bridge.retryAt = 0;
+    bridge.displacements = 0;
     if (token && unregister !== false) {
       void env.rpc("bridgeUnregister", { bridgeId, bridgeToken: token }).catch(() => {});
     }
@@ -2542,9 +3564,14 @@ function createLocalAdb(env) {
 
   async function configure() {
     if (disposed) return;
-    await refreshTools();
+    const current = env.getSettings() || {};
+    const adbPath = typeof current.adbPath === "string" ? current.adbPath.trim() : "";
+    // A changed ADB path setting must be probed now, even if an adb was found before.
+    const pathChanged = adbPath !== lastAdbPathSetting;
+    lastAdbPathSetting = adbPath;
+    await refreshTools(pathChanged && lastProbeAt > 0);
     if (disposed) return;
-    const settings = env.getSettings();
+    const settings = env.getSettings() || {};
     const shouldRun =
       !env.isLocalServer() && settings.hostMode !== "server" && tools.adb.runnable === true;
     if (shouldRun) startBridge();
@@ -2586,6 +3613,7 @@ function createLocalAdb(env) {
       }
     }
     activeCaptures.clear();
+    inputQueues.clear();
   }
 
   return {
@@ -2623,6 +3651,7 @@ function createLocalAdb(env) {
     stopAvd,
     restartAvd,
     wipeAvd,
+    deleteAvd,
     listSnapshots,
     snapshotCommand,
     wirelessPair,
@@ -2635,6 +3664,7 @@ function createLocalAdb(env) {
 }
 
 module.exports = {
+  bridgeShellRejection,
   candidatesFor,
   concatChunks,
   createLocalAdb,
@@ -2646,8 +3676,10 @@ module.exports = {
   parseAdbDevices,
   parseCrashReport,
   parseLogcat,
+  parseScreenState,
   parseSnapshotList,
   parseWmDensity,
   parseWmSize,
+  pickAvdName,
   shellQuote,
 };

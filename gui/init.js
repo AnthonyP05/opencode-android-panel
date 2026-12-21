@@ -160,6 +160,7 @@ module.exports = plugin.defineWindow((ctx) => {
     title: I18n.T("panel.title"),
     description: I18n.T("panel.description"),
     icon: "android-device",
+    launcher: false,
     order: 26,
     width: 440,
     mobile: {
@@ -237,7 +238,7 @@ module.exports = plugin.defineWindow((ctx) => {
     group: I18n.T("command.category"),
     keywords: "android refresh devices adb",
     run() {
-      panel.commandRefresh(env);
+      return panel.commandRefresh(env);
     },
   });
 
@@ -253,6 +254,8 @@ module.exports = plugin.defineWindow((ctx) => {
   });
 
   // --- Menus, titlebar, composer pill --------------------------------------------------------
+  // Matches OpenCode's built-in Browser/Terminal plugins: launcher: false on AddPanel + one
+  // session.panel menu item carrying keybind so the + menu & New tab show the shortcut chip.
 
   ctx.AddMenuItem({
     menu: "session.panel",
@@ -262,6 +265,13 @@ module.exports = plugin.defineWindow((ctx) => {
     icon: "android-device",
     order: 26,
     keybind: "android-panel.toggle",
+    opened: (sessionId) => {
+      try {
+        return Layout.PanelState("main", sessionId) !== "closed";
+      } catch {
+        return false;
+      }
+    },
     run(sessionId) {
       if (typeof sessionId === "string" && sessionId) {
         Layout.OpenPanel("main", { sessionId });
@@ -420,8 +430,18 @@ module.exports = plugin.defineWindow((ctx) => {
         } catch {
           panelState = "closed";
         }
-        if (panelState !== "visible") {
+        let routed = false;
+        try {
+          const current = Sessions.Routed();
+          routed = !!current && current.id === sessionID;
+        } catch {
+          routed = false;
+        }
+        if (routed && panelState !== "visible") {
           Layout.OpenPanel("main", { sessionId: sessionID });
+        } else if (!routed && panelState === "closed") {
+          // Another session's agent: add the tab there without taking the user's view.
+          Layout.OpenPanel("main", { sessionId: sessionID, background: true });
         }
       }
     }
@@ -446,9 +466,10 @@ module.exports = plugin.defineWindow((ctx) => {
     env.state.applyCrash(sessionID, crash);
     const entry = env.state.ensureSession(sessionID);
     const exception = String(crash.exception || "");
-    App.Announce(I18n.T("toast.crash.announce", { exception }), "assertive");
+    // Announce and toast each crash once, however often the server repeats it.
     if (entry.lastCrashToastId !== crash.id) {
       entry.lastCrashToastId = crash.id;
+      App.Announce(I18n.T("toast.crash.announce", { exception }), "assertive");
       Toast.Show({
         title: I18n.T("toast.crash.title"),
         description: I18n.T("toast.crash.description", {
@@ -491,6 +512,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
   settingsStore.Changed.Connect((value) => {
     env.state.onSettingsChanged(value);
+    dialogUi.syncSettings(value);
   });
 
   panelStateStore.Changed.Connect((sessionId, value) => {
@@ -525,7 +547,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
   Server.Connected.Connect((up) => {
     if (up) {
-      env.state.refreshAll(false);
+      void env.state.refreshAll(false);
       if (env.localAdb) void env.localAdb.configure();
     }
   });

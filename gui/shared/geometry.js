@@ -42,7 +42,27 @@ function clamp(value, min, max) {
 }
 
 /**
- * Converts a normalized surface pointer event into device pixel coordinates.
+ * Largest valid pixel index along an axis of `size` pixels.
+ * @param {number} size
+ * @returns {number}
+ */
+function lastPixel(size) {
+  return Math.max(0, Math.round(size) - 1);
+}
+
+/**
+ * Maps a normalized coordinate onto `[0, size - 1]` device pixels.
+ * @param {number} n
+ * @param {number} size
+ * @returns {number}
+ */
+function toPixel(n, size) {
+  return Math.round(clamp(n * size, 0, lastPixel(size)));
+}
+
+/**
+ * Converts a normalized surface pointer event into device pixel coordinates,
+ * clamped to `[0, W - 1]` x `[0, H - 1]` so the right and bottom edges stay on screen.
  * Returns null when the pointer is outside the fitted image content rect.
  * @param {Partial<SurfacePointerEvent> | null | undefined} ev
  * @param {number} deviceW
@@ -68,8 +88,8 @@ function surfacePointToDevice(ev, deviceW, deviceH) {
   const nx = clamp(ev.nx, 0, 1);
   const ny = clamp(ev.ny, 0, 1);
   return {
-    x: Math.round(nx * deviceW),
-    y: Math.round(ny * deviceH),
+    x: toPixel(nx, deviceW),
+    y: toPixel(ny, deviceH),
     nx,
     ny,
     inside: true,
@@ -96,15 +116,18 @@ function computeBezelLayout(paneW, paneH, frameW, frameH, filmstripOpen) {
   const tray = filmstripOpen ? 164 : 0;
   const availW = Math.max(120, width - 28);
   const availH = Math.max(140, height - 18 - tray);
-  let screenW = availW - pad * 2;
-  let screenH = screenW / ratio;
+  const maxScreenW = availW - pad * 2;
   const maxScreenH = availH - pad * 2;
+  // Fit the frame's aspect ratio inside the available box. Both sides scale together:
+  // clamping one side on its own would stretch the frame and skew the bezel.
+  let screenW = maxScreenW;
+  let screenH = screenW / ratio;
   if (screenH > maxScreenH) {
     screenH = maxScreenH;
     screenW = screenH * ratio;
   }
-  screenW = Math.max(64, Math.floor(screenW));
-  screenH = Math.max(64, Math.floor(screenH));
+  screenW = Math.max(1, Math.min(maxScreenW, Math.floor(screenW)));
+  screenH = Math.max(1, Math.min(maxScreenH, Math.floor(screenH)));
   const bezelW = screenW + pad * 2;
   const bezelH = screenH + pad * 2;
   const bezelRadius = Math.round(clamp(Math.min(bezelW, bezelH) * 0.07, 12, 28));
@@ -124,16 +147,46 @@ function computeBezelLayout(paneW, paneH, frameW, frameH, filmstripOpen) {
 }
 
 /**
+ * @param {unknown} value
+ * @returns {number}
+ */
+function finiteOr0(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+/**
  * Classifies a pointer press-and-release as a tap, long-press, or swipe.
- * @param {{ x: number, y: number, nx: number, ny: number }} down
- * @param {{ x: number, y: number, nx: number, ny: number }} up
+ * @overload
+ * @param {PointerPoint} down
+ * @param {PointerPoint} up
  * @param {number} elapsedMs
  * @returns {Gesture}
  */
+/**
+ * Returns null when either point is missing.
+ * @overload
+ * @param {PointerPoint | null | undefined} down
+ * @param {PointerPoint | null | undefined} up
+ * @param {number} elapsedMs
+ * @returns {Gesture | null}
+ */
+/**
+ * @param {PointerPoint | null | undefined} down
+ * @param {PointerPoint | null | undefined} up
+ * @param {number} elapsedMs
+ * @returns {Gesture | null}
+ */
 function classifyPointerGesture(down, up, elapsedMs) {
+  if (!down || typeof down !== "object" || !up || typeof up !== "object") {
+    return null;
+  }
   const durationMs = Number.isFinite(elapsedMs) && elapsedMs > 0 ? Math.round(elapsedMs) : 0;
-  const dnx = up.nx - down.nx;
-  const dny = up.ny - down.ny;
+  const nx1 = finiteOr0(down.nx);
+  const ny1 = finiteOr0(down.ny);
+  const nx2 = finiteOr0(up.nx);
+  const ny2 = finiteOr0(up.ny);
+  const dnx = nx2 - nx1;
+  const dny = ny2 - ny1;
   const normalizedDistance = Math.sqrt(dnx * dnx + dny * dny);
   const moved = normalizedDistance > SWIPE_THRESHOLD_NORMALIZED;
   /** @type {"tap" | "long-press" | "swipe"} */
@@ -145,14 +198,14 @@ function classifyPointerGesture(down, up, elapsedMs) {
   }
   return {
     kind,
-    x1: down.x,
-    y1: down.y,
-    x2: up.x,
-    y2: up.y,
-    nx1: down.nx,
-    ny1: down.ny,
-    nx2: up.nx,
-    ny2: up.ny,
+    x1: finiteOr0(down.x),
+    y1: finiteOr0(down.y),
+    x2: finiteOr0(up.x),
+    y2: finiteOr0(up.y),
+    nx1,
+    ny1,
+    nx2,
+    ny2,
     durationMs,
   };
 }
@@ -202,10 +255,12 @@ function scrollEventToSwipe(ev, deviceW, deviceH) {
     deltaX *= scale;
     deltaY *= scale;
   }
-  const x1 = Math.round(nx * deviceW);
-  const y1 = Math.round(ny * deviceH);
-  const x2 = Math.round(clamp(x1 - deltaX, 0, deviceW));
-  const y2 = Math.round(clamp(y1 - deltaY, 0, deviceH));
+  const maxX = lastPixel(deviceW);
+  const maxY = lastPixel(deviceH);
+  const x1 = toPixel(nx, deviceW);
+  const y1 = toPixel(ny, deviceH);
+  const x2 = Math.round(clamp(x1 - deltaX, 0, maxX));
+  const y2 = Math.round(clamp(y1 - deltaY, 0, maxY));
   if (x2 === x1 && y2 === y1) {
     return null;
   }
@@ -244,7 +299,7 @@ const NAMED_KEYS = Object.freeze({
 /**
  * Maps a `ui.surface` key event to a type or key command for the device.
  * Handles Enter, Backspace, Delete, Escape, Tab, arrows, Home/End, PageUp/Down,
- * Space, printable text, and mod+a/c/x/v edit shortcuts.
+ * Space, printable text (including Windows AltGr text), and mod+a/c/x/v/z edit shortcuts.
  * @param {Partial<SurfaceKeyEvent> | null | undefined} ev
  * @returns {MappedKey | null}
  */
@@ -255,6 +310,11 @@ function mapSurfaceKeyEvent(ev) {
   const key = typeof ev.key === "string" ? ev.key : "";
   if (!key) {
     return null;
+  }
+  // Windows reports AltGr as Ctrl+Alt. When it produced printable text (such as
+  // "@", "{" or "€" on many layouts), that is typing, not a shortcut.
+  if (ev.ctrl === true && ev.alt === true && typeof ev.text === "string" && isPrintableText(ev.text)) {
+    return { kind: "type", text: ev.text };
   }
   const mod = ev.mod === true || ev.meta === true || ev.ctrl === true;
   const alt = ev.alt === true;
@@ -271,6 +331,9 @@ function mapSurfaceKeyEvent(ev) {
     }
     if (letter === "v") {
       return { kind: "key", key: "paste" };
+    }
+    if (letter === "z" && ev.shift !== true) {
+      return { kind: "key", key: "undo" };
     }
     return null;
   }

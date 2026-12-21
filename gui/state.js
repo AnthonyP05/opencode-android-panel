@@ -3,7 +3,7 @@
 
 "use strict";
 
-const { base64ToBytes, bytesToBase64, bytesToUtf8 } = require("./shared/encoding");
+const { base64ToBytesAsync } = require("./shared/encoding");
 const { errorCode, errorMessage, makeRpcError } = require("./rpc");
 const { createStreamController } = require("./stream");
 
@@ -109,6 +109,18 @@ const FORM_FACTOR_PRESETS = [
 
 const PANEL_MODES = ["screen", "apps", "logs", "devices"];
 
+/** Server busy actions that mean an emulator is (re)booting. */
+const BOOT_ACTIONS = ["avd.start", "avd.restart", "attach.boot"];
+
+/** Filmstrip entries kept per session (newest last). */
+const FILMSTRIP_LIMIT = 30;
+/** Filmstrip images fetched and decoded at the same time. */
+const FILMSTRIP_IMAGE_CONCURRENCY = 2;
+/** Decoded filmstrip images kept before unwanted ones are released. */
+const FILMSTRIP_IMAGE_CACHE = 8;
+/** Human inputs that may wait behind the running one before new ones are dropped. */
+const INPUT_QUEUE_LIMIT = 32;
+
 /**
  * @param {unknown} value
  * @param {number} min
@@ -161,7 +173,10 @@ function normalizeSettings(value) {
  */
 function normalizePanelPrefs(value) {
   const record = value && typeof value === "object" ? /** @type {Record<string, any>} */ (value) : {};
-  const mode = PANEL_MODES.includes(record.mode) ? record.mode : "screen";
+  const mode =
+    typeof record.mode === "string" && PANEL_MODES.includes(record.mode)
+      ? /** @type {"screen" | "apps" | "logs" | "devices"} */ (record.mode)
+      : "screen";
   return {
     mode,
     filmstripOpen: record.filmstripOpen === true,
@@ -269,10 +284,11 @@ function findFrameObject(raw, depth) {
 }
 
 /**
+ * Decodes the image inside an RPC output without blocking the UI thread.
  * @param {any} out
- * @returns {{ bytes: Uint8Array, mime: string, width: number, height: number } | null}
+ * @returns {Promise<{ bytes: Uint8Array, mime: string, width: number, height: number } | null>}
  */
-function extractFramePayload(out) {
+async function extractFramePayloadAsync(out) {
   if (!out || typeof out !== "object") return null;
   const frame = findFrameObject(out, 0);
   if (!frame) return null;
@@ -283,7 +299,7 @@ function extractFramePayload(out) {
         ? frame.data
         : "";
   if (!b64) return null;
-  const bytes = base64ToBytes(b64);
+  const bytes = await base64ToBytesAsync(b64);
   if (bytes.length === 0) return null;
   return {
     bytes,
@@ -291,6 +307,23 @@ function extractFramePayload(out) {
     width: typeof frame.width === "number" ? frame.width : 0,
     height: typeof frame.height === "number" ? frame.height : 0,
   };
+}
+
+/**
+ * Finds the base64 image of a `filmstrip({ action: "get" })` output.
+ * @param {any} out
+ * @returns {{ data: string, mime: string }}
+ */
+function extractFilmstripData(out) {
+  /** @type {any} */
+  let raw = null;
+  if (out && typeof out === "object") {
+    raw = out.entry && typeof out.entry === "object" ? out.entry : findFrameObject(out, 0);
+  }
+  if (!raw) return { data: "", mime: "image/png" };
+  const data =
+    typeof raw.dataBase64 === "string" ? raw.dataBase64 : typeof raw.data === "string" ? raw.data : "";
+  return { data, mime: typeof raw.mime === "string" ? raw.mime : "image/png" };
 }
 
 /**
@@ -396,6 +429,12 @@ function createState(env) {
   let lastSettingsKey = "";
   /** @type {any} */
   let localAdbInstance = null;
+  /**
+   * Uncommitted values from a control that is still moving (the FPS slider), shown
+   * live but written to the settings store only once on commit.
+   * @type {Partial<Settings> | null}
+   */
+  let draftSettings = null;
 
   function redraw() {
     if (!disposed) {
@@ -408,10 +447,23 @@ function createState(env) {
   }
 
   /**
+   * @param {ImageId | null | undefined} image
+   */
+  function releaseImage(image) {
+    if (!image) return;
+    try {
+      env.Images.Release(image);
+    } catch {
+      // already released
+    }
+  }
+
+  /**
    * @returns {Settings}
    */
   function getSettings() {
-    return normalizeSettings(env.settingsStore.Get());
+    const stored = env.settingsStore.Get();
+    return normalizeSettings(draftSettings ? { ...(stored || {}), ...draftSettings } : stored);
   }
 
   /**
@@ -451,25 +503,35 @@ function createState(env) {
   }
 
   /**
+   * Applies a settings change. `commit: false` (a slider still being dragged) only
+   * previews the value in memory; the committing call writes the store once.
    * @param {Partial<Settings>} patch
    * @param {{ commit?: boolean }} [opts]
    */
   function updateSettings(patch, opts) {
-    const current = getSettings();
-    const next = normalizeSettings({ ...current, ...(patch || {}) });
-    env.settingsStore.Set(next);
-    const changed = JSON.stringify(next) !== JSON.stringify(current);
+    const commit = !opts || opts.commit !== false;
+    if (!commit) {
+      draftSettings = { ...(draftSettings || {}), ...(patch || {}) };
+      redraw();
+      return;
+    }
+    const draftKeys = draftSettings ? Object.keys(draftSettings) : [];
+    const stored = normalizeSettings(env.settingsStore.Get());
+    const next = normalizeSettings({ ...stored, ...(draftSettings || {}), ...(patch || {}) });
+    draftSettings = null;
+    const changed = JSON.stringify(next) !== JSON.stringify(stored);
+    if (changed) env.settingsStore.Set(next);
     const adb = localAdb();
-    if (changed && next.adbPath !== current.adbPath && adb) {
+    if (changed && next.adbPath !== stored.adbPath && adb) {
       void adb.refreshTools(true);
     }
     onSettingsChanged(next);
-    const commit = !opts || opts.commit !== false;
-    if (changed && commit) {
+    if (changed) {
       const serverKeys = ["fps", "maxWidth", "streamMode"];
-      const affectsServer = Object.keys(patch || {}).some((k) => serverKeys.includes(k));
-      if (affectsServer) pushServerStreamSettings(next);
+      const keys = Object.keys(patch || {}).concat(draftKeys);
+      if (keys.some((k) => serverKeys.includes(k))) pushServerStreamSettings(next);
     }
+    redraw();
   }
 
   /**
@@ -516,9 +578,10 @@ function createState(env) {
       logs: [],
       logLevel: "all",
       crashOnly: false,
-      logFilter: "",
       latestCrash: null,
       crashDismissed: false,
+      /** @type {string | null} Id of the shown crash while asking the server whether it was cleared. */
+      crashClearCheck: null,
       lastCrashToastId: "",
       filmstrip: [],
       filmstripCount: 0,
@@ -542,14 +605,25 @@ function createState(env) {
       streamSettings: null,
       settings,
       fetchingState: false,
+      /** @type {Promise<boolean> | null} */
+      statePromise: null,
       loadingDevices: false,
+      /** @type {Promise<boolean> | null} */
+      devicesPromise: null,
       lastDevicesAt: 0,
       loadingApks: false,
       loadingLogs: false,
       loadingFilmstrip: false,
+      /** @type {Map<string, { image: ImageId | null, status: "loading" | "ready" | "failed" }>} */
       filmstripImages: new Map(),
-      previewImage: null,
-      previewImageKey: "",
+      filmstripLoads: 0,
+      filmstripRequestQueued: false,
+      /** @type {Promise<void>} */
+      inputTail: Promise.resolve(),
+      inputDepth: 0,
+      /** @type {{ deviceId: string, text: string, started: boolean, promise: Promise<any> | null } | null} */
+      pendingType: null,
+      lastScrollAt: 0,
       trailTask: null,
       sentCrashIds: new Set(),
       installingPath: "",
@@ -700,6 +774,7 @@ function createState(env) {
     const entry = ensureSession(sessionId);
     if (!PANEL_MODES.includes(mode) || entry.mode === mode) return;
     entry.mode = mode;
+    if (mode !== "screen") clearFilmstripSelection(entry);
     savePanelPrefs(entry);
     entry.uiVersion += 1;
     if (mode === "apps") void loadApks(entry);
@@ -725,6 +800,8 @@ function createState(env) {
     savePanelPrefs(entry);
     entry.uiVersion += 1;
     if (next && entry.filmstrip.length === 0) void loadFilmstrip(entry);
+    // A closed tray shows no thumbnails: keep only the frame being previewed.
+    if (!next) releaseImages(entry, entry.selectedFilmstripId);
     redraw();
   }
 
@@ -752,6 +829,7 @@ function createState(env) {
     if (!state || typeof state !== "object") return;
     const prevDeviceId = entry.device ? entry.device.id : "";
     const nextDevice = state.device && typeof state.device === "object" ? state.device : null;
+    const deviceChanged = (nextDevice ? nextDevice.id : "") !== prevDeviceId;
     entry.attached = state.attached === true && !!nextDevice;
     entry.device = nextDevice;
     if (typeof state.activeFormFactor === "string" && state.activeFormFactor) {
@@ -767,12 +845,12 @@ function createState(env) {
     if (Object.prototype.hasOwnProperty.call(state, "latestCrash")) {
       const crash = state.latestCrash && typeof state.latestCrash === "object" ? state.latestCrash : null;
       if (crash) {
-        if (!entry.latestCrash || entry.latestCrash.id !== crash.id) {
-          entry.latestCrash = crash;
-          entry.crashDismissed = false;
-        }
-      } else if (!entry.latestCrash) {
-        entry.latestCrash = null;
+        setLatestCrash(entry, crash);
+      } else if (entry.latestCrash && !deviceChanged) {
+        // Maybe cleared on the server (logcat clear, new lease), or maybe this response
+        // was built before the crash reached us: confirm before hiding the banner.
+        // A device change clears it below without asking.
+        confirmCrashCleared(entry);
       }
     }
     if (typeof state.filmstripCount === "number") {
@@ -784,22 +862,24 @@ function createState(env) {
     if (state.streamSettings && typeof state.streamSettings === "object") {
       entry.streamSettings = state.streamSettings;
     }
-    const nextDeviceId = entry.device ? entry.device.id : "";
-    if (nextDeviceId !== prevDeviceId) {
+    if (deviceChanged) {
       entry.frameW = 0;
       entry.frameH = 0;
       entry.deviceWidth = 0;
       entry.deviceHeight = 0;
-      entry.selectedFilmstripId = null;
+      clearFilmstripSelection(entry);
       entry.pointerState = null;
+      // Typing queued for the old device must not continue on the new one.
+      entry.pendingType = null;
       entry.error = null;
       if (!state.latestCrash) {
         entry.latestCrash = null;
         entry.crashDismissed = false;
       }
     }
-    const action = entry.busy ? String(entry.busy.action || "") : "";
-    if (entry.busy && /boot|start|avd|launch/i.test(action)) {
+    // Only an explicit emulator boot counts; app launches and installs never do.
+    const action = entry.busy ? String(entry.busy.action || "").toLowerCase() : "";
+    if (entry.busy && BOOT_ACTIONS.includes(action)) {
       entry.booting = true;
     }
     const ready = entry.attached && entry.device && entry.device.state === "device";
@@ -817,36 +897,49 @@ function createState(env) {
   }
 
   /**
-   * @param {string} sessionId
-   * @returns {Promise<void>}
+   * @param {any} entry
+   * @returns {Promise<boolean>}
    */
-  async function refreshState(sessionId) {
-    const entry = ensureSession(sessionId);
-    if (entry.fetchingState) return;
-    entry.fetchingState = true;
+  async function fetchState(entry) {
     try {
-      const out = await env.rpc("state", { sessionID: sessionId });
-      applyPanelState(sessionId, extractPanel(out) || out);
+      const out = await env.rpc("state", { sessionID: entry.sessionId });
+      applyPanelState(entry.sessionId, extractPanel(out) || out);
+      return true;
     } catch (err) {
       entry.lastRefreshError = errorMessage(err);
+      return false;
     } finally {
       entry.fetchingState = false;
     }
   }
 
   /**
+   * Refreshes the session's panel state; concurrent calls share one request.
    * @param {string} sessionId
-   * @param {boolean} [force]
-   * @returns {Promise<void>}
+   * @returns {Promise<boolean>} Whether the state was fetched.
    */
-  async function refreshDevices(sessionId, force) {
+  function refreshState(sessionId) {
     const entry = ensureSession(sessionId);
-    if (entry.loadingDevices) return;
-    const now = env.System.Now();
-    if (force !== true && now - entry.lastDevicesAt < 1500) return;
-    entry.loadingDevices = true;
+    if (entry.statePromise) return entry.statePromise;
+    entry.fetchingState = true;
+    /** @type {Promise<boolean>} */
+    const promise = fetchState(entry).then((ok) => {
+      if (entry.statePromise === promise) entry.statePromise = null;
+      return ok;
+    });
+    entry.statePromise = promise;
+    return promise;
+  }
+
+  /**
+   * @param {any} entry
+   * @param {boolean} force
+   * @returns {Promise<boolean>}
+   */
+  async function fetchDevices(entry, force) {
+    const sessionId = entry.sessionId;
     try {
-      const out = await env.rpc("devices", { sessionID: sessionId, refresh: force === true });
+      const out = await env.rpc("devices", { sessionID: sessionId, refresh: force });
       if (Array.isArray(out)) {
         entry.devices = out;
       } else if (out && typeof out === "object") {
@@ -859,27 +952,107 @@ function createState(env) {
       }
       entry.lastDevicesAt = env.System.Now();
       entry.lastRefreshError = "";
+      return true;
     } catch (err) {
       entry.lastRefreshError = errorMessage(err);
+      return false;
     } finally {
       entry.loadingDevices = false;
       const adb = localAdb();
-      if (adb) void adb.refresh(force === true);
+      if (adb) void adb.refresh(force);
       entry.uiVersion += 1;
       redraw();
     }
   }
 
   /**
+   * Refreshes the device and AVD lists; concurrent calls share one request.
+   * @param {string} sessionId
    * @param {boolean} [force]
+   * @returns {Promise<boolean>} Whether the lists are fresh.
    */
-  function refreshAll(force) {
+  function refreshDevices(sessionId, force) {
+    const entry = ensureSession(sessionId);
+    if (entry.devicesPromise) return entry.devicesPromise;
+    const now = env.System.Now();
+    // lastDevicesAt only moves on success, so a throttled call reports fresh lists.
+    if (force !== true && now - entry.lastDevicesAt < 1500) return Promise.resolve(true);
+    entry.loadingDevices = true;
+    entry.uiVersion += 1;
+    redraw();
+    /** @type {Promise<boolean>} */
+    const promise = fetchDevices(entry, force === true).then((ok) => {
+      if (entry.devicesPromise === promise) entry.devicesPromise = null;
+      return ok;
+    });
+    entry.devicesPromise = promise;
+    return promise;
+  }
+
+  /**
+   * @param {boolean} [force]
+   * @returns {Promise<boolean>} Whether every refresh succeeded.
+   */
+  async function refreshAll(force) {
     const adb = localAdb();
     if (adb) void adb.refresh(force === true);
+    /** @type {Promise<boolean>[]} */
+    const jobs = [];
     for (const entry of bySession.values()) {
-      void refreshState(entry.sessionId);
-      if (entry.active || force === true) void refreshDevices(entry.sessionId, force === true);
+      jobs.push(refreshState(entry.sessionId));
+      if (entry.active || force === true) jobs.push(refreshDevices(entry.sessionId, force === true));
     }
+    const results = await Promise.all(jobs);
+    return results.every(Boolean);
+  }
+
+  /**
+   * @param {any} entry
+   * @param {string} id
+   * @returns {any | null}
+   */
+  function findFilmstripItem(entry, id) {
+    if (!entry || !id) return null;
+    for (const item of entry.filmstrip) {
+      if (item.id === id) return item;
+    }
+    return null;
+  }
+
+  /**
+   * @param {any} entry
+   * @param {string} id
+   */
+  function releaseFilmstripImage(entry, id) {
+    const slot = entry.filmstripImages.get(id);
+    if (!slot) return;
+    entry.filmstripImages.delete(id);
+    releaseImage(slot.image);
+  }
+
+  /**
+   * Releases every decoded filmstrip image of a session, except `keepId` when given.
+   * In-flight loads notice their slot is gone and release what they decode.
+   * @param {any} entry
+   * @param {string | null} [keepId]
+   */
+  function releaseImages(entry, keepId) {
+    if (!entry || !entry.filmstripImages) return;
+    for (const id of Array.from(entry.filmstripImages.keys())) {
+      if (keepId && id === keepId) continue;
+      releaseFilmstripImage(entry, id);
+    }
+  }
+
+  /**
+   * @param {any} entry
+   */
+  function clearFilmstripSelection(entry) {
+    const prev = entry.selectedFilmstripId;
+    if (!prev) return;
+    entry.selectedFilmstripId = null;
+    // Without the tray, nothing else shows the previewed frame.
+    if (!entry.filmstripOpen) releaseFilmstripImage(entry, prev);
   }
 
   /**
@@ -888,33 +1061,16 @@ function createState(env) {
   function pruneFilmstripImages(entry) {
     const aliveIds = new Set();
     for (const item of entry.filmstrip) aliveIds.add(item.id);
-    for (const [id, cached] of Array.from(entry.filmstripImages.entries())) {
-      if (!aliveIds.has(id)) {
-        if (cached && cached.image) {
-          try {
-            env.Images.Release(cached.image);
-          } catch {
-            // already released
-          }
-        }
-        entry.filmstripImages.delete(id);
-      }
+    for (const id of Array.from(entry.filmstripImages.keys())) {
+      if (!aliveIds.has(id)) releaseFilmstripImage(entry, id);
     }
     if (entry.selectedFilmstripId && !aliveIds.has(entry.selectedFilmstripId)) {
       entry.selectedFilmstripId = null;
     }
-    if (entry.previewImage && entry.selectedFilmstripId === null) {
-      try {
-        env.Images.Release(entry.previewImage);
-      } catch {
-        // already released
-      }
-      entry.previewImage = null;
-      entry.previewImageKey = "";
-    }
   }
 
   /**
+   * Loads the filmstrip metadata list. Images are fetched per entry on demand.
    * @param {any} entry
    * @returns {Promise<void>}
    */
@@ -925,7 +1081,7 @@ function createState(env) {
       const out = await env.rpc("filmstrip", {
         sessionID: entry.sessionId,
         action: "list",
-        includeData: true,
+        includeData: false,
       });
       const list = findArray(out, ["entries", "filmstrip", "items"]);
       let count;
@@ -935,15 +1091,18 @@ function createState(env) {
           count = out.filmstrip.count;
         }
       }
-      if (list) {
+      if (list && !disposed) {
         const now = env.System.Now();
         /** @type {any[]} */
         const normalized = [];
         for (const raw of list) {
           const item = normalizeFilmstripEntry(raw, entry.sessionId, now);
-          if (item) normalized.push(item);
+          if (!item) continue;
+          // Never keep encoded images on list items; the image cache holds what is shown.
+          item.dataBase64 = "";
+          normalized.push(item);
         }
-        entry.filmstrip = normalized.slice(-30);
+        entry.filmstrip = normalized.slice(-FILMSTRIP_LIMIT);
         entry.filmstripCount = typeof count === "number" ? count : entry.filmstrip.length;
         pruneFilmstripImages(entry);
         entry.uiVersion += 1;
@@ -957,38 +1116,155 @@ function createState(env) {
   }
 
   /**
+   * Fetches one filmstrip entry's encoded image from the server.
+   * @param {any} entry
+   * @param {string} id
+   * @returns {Promise<{ data: string, mime: string }>}
+   */
+  async function fetchFilmstripData(entry, id) {
+    const out = await env.rpc("filmstrip", { sessionID: entry.sessionId, action: "get", entryId: id });
+    return extractFilmstripData(out);
+  }
+
+  /**
+   * Fetches and decodes one filmstrip image off the render path. Concurrent calls for
+   * the same entry share the slot; a failed entry is retried only with `retry`.
    * @param {any} entry
    * @param {any} item
-   * @returns {ImageId | null}
+   * @param {{ data?: string, retry?: boolean }} [opts]
+   * @returns {Promise<ImageId | null>}
    */
-  function filmstripImage(entry, item) {
-    if (!item || !item.id) return null;
-    const stamp = `${item.dataBase64.length}:${item.capturedAt}:${item.width}x${item.height}`;
-    const cached = entry.filmstripImages.get(item.id);
-    if (cached && cached.stamp === stamp) {
-      return cached.image || null;
-    }
-    if (cached && cached.image) {
-      try {
-        env.Images.Release(cached.image);
-      } catch {
-        // already released
-      }
-    }
-    /** @type {ImageId | null} */
-    let image = null;
-    if (item.dataBase64) {
-      const bytes = base64ToBytes(item.dataBase64);
+  async function ensureFilmstripImage(entry, item, opts) {
+    if (!entry || !item || !item.id || disposed) return null;
+    const existing = entry.filmstripImages.get(item.id);
+    if (existing && existing.status !== "failed") return existing.image;
+    if (existing && !(opts && opts.retry)) return null;
+    /** @type {{ image: ImageId | null, status: "loading" | "ready" | "failed" }} */
+    const slot = { image: null, status: "loading" };
+    entry.filmstripImages.set(item.id, slot);
+    entry.filmstripLoads += 1;
+    const current = () => !disposed && entry.filmstripImages.get(item.id) === slot;
+    try {
+      let data = opts && typeof opts.data === "string" ? opts.data : "";
+      if (!data) data = (await fetchFilmstripData(entry, item.id)).data;
+      if (!current()) return null;
+      const bytes = data ? await base64ToBytesAsync(data) : new Uint8Array(0);
+      if (!current()) return null;
+      /** @type {ImageId | null} */
+      let image = null;
       if (bytes.length > 0) {
         try {
-          image = env.Images.FromEncoded(bytes);
+          image = env.Images.FromEncoded(bytes) || null;
         } catch {
           image = null;
         }
       }
+      if (!current()) {
+        releaseImage(image);
+        return null;
+      }
+      slot.image = image;
+      slot.status = image ? "ready" : "failed";
+      return image;
+    } catch {
+      if (current()) slot.status = "failed";
+      return null;
+    } finally {
+      entry.filmstripLoads = Math.max(0, entry.filmstripLoads - 1);
+      if (!disposed) {
+        entry.uiVersion += 1;
+        redraw();
+      }
     }
-    entry.filmstripImages.set(item.id, { image, stamp });
-    return image;
+  }
+
+  /**
+   * Whether any of `ids` still needs its image fetched. Side-effect free.
+   * @param {any} entry
+   * @param {string[]} ids
+   * @returns {boolean}
+   */
+  function needsFilmstripImages(entry, ids) {
+    if (!entry || disposed) return false;
+    for (const id of ids) {
+      if (!entry.filmstripImages.has(id) && findFilmstripItem(entry, id)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Starts fetching the images for `ids` (most wanted first), at most
+   * FILMSTRIP_IMAGE_CONCURRENCY at a time, and releases decoded images nobody shows.
+   * @param {any} entry
+   * @param {string[]} ids
+   */
+  function loadFilmstripImages(entry, ids) {
+    if (!entry || disposed) return;
+    const wanted = new Set(ids);
+    if (entry.selectedFilmstripId) wanted.add(entry.selectedFilmstripId);
+    if (entry.filmstripImages.size > FILMSTRIP_IMAGE_CACHE) {
+      for (const [id, slot] of Array.from(entry.filmstripImages.entries())) {
+        if (entry.filmstripImages.size <= FILMSTRIP_IMAGE_CACHE) break;
+        if (!wanted.has(id) && slot.status !== "loading") releaseFilmstripImage(entry, id);
+      }
+    }
+    for (const id of ids) {
+      if (entry.filmstripLoads >= FILMSTRIP_IMAGE_CONCURRENCY) break;
+      if (entry.filmstripImages.has(id)) continue;
+      const item = findFilmstripItem(entry, id);
+      if (item) void ensureFilmstripImage(entry, item);
+    }
+  }
+
+  /**
+   * Called from a render: schedules `loadFilmstripImages` after the render when any of
+   * `ids` lacks an image. It never fetches or decodes during the render itself.
+   * @param {any} entry
+   * @param {string[]} ids
+   */
+  function requestFilmstripImages(entry, ids) {
+    if (!entry || entry.filmstripRequestQueued || ids.length === 0) return;
+    if (entry.filmstripLoads >= FILMSTRIP_IMAGE_CONCURRENCY) return;
+    if (!needsFilmstripImages(entry, ids)) return;
+    entry.filmstripRequestQueued = true;
+    const wantedIds = ids.slice();
+    task.defer(() => {
+      entry.filmstripRequestQueued = false;
+      loadFilmstripImages(entry, wantedIds);
+    });
+  }
+
+  /**
+   * The decoded image of a filmstrip entry, if already loaded. Safe in a render.
+   * @param {any} entry
+   * @param {string | null} id
+   * @returns {ImageId | null}
+   */
+  function peekFilmstripImage(entry, id) {
+    if (!entry || !id) return null;
+    const slot = entry.filmstripImages.get(id);
+    return slot && slot.image ? slot.image : null;
+  }
+
+  /**
+   * Where a filmstrip entry's image stands. Safe in a render.
+   * @param {any} entry
+   * @param {string | null} id
+   * @returns {"idle" | "loading" | "ready" | "failed"}
+   */
+  function peekFilmstripStatus(entry, id) {
+    if (!entry || !id) return "idle";
+    const slot = entry.filmstripImages.get(id);
+    return slot ? slot.status : "idle";
+  }
+
+  /**
+   * The previewed frame's image, if already loaded. Safe in a render.
+   * @param {any} entry
+   * @returns {ImageId | null}
+   */
+  function peekPreviewImage(entry) {
+    return entry ? peekFilmstripImage(entry, entry.selectedFilmstripId) : null;
   }
 
   /**
@@ -997,43 +1273,7 @@ function createState(env) {
    */
   function selectedFilmstripEntry(entry) {
     if (!entry || !entry.selectedFilmstripId) return null;
-    for (const item of entry.filmstrip) {
-      if (item.id === entry.selectedFilmstripId) return item;
-    }
-    return null;
-  }
-
-  /**
-   * @param {any} entry
-   * @returns {ImageId | null}
-   */
-  function previewImage(entry) {
-    const item = selectedFilmstripEntry(entry);
-    if (!item) return null;
-    const key = `${item.id}:${item.dataBase64.length}:${item.capturedAt}`;
-    if (entry.previewImage && entry.previewImageKey === key) {
-      return entry.previewImage;
-    }
-    if (entry.previewImage) {
-      try {
-        env.Images.Release(entry.previewImage);
-      } catch {
-        // already released
-      }
-      entry.previewImage = null;
-    }
-    entry.previewImageKey = key;
-    if (item.dataBase64) {
-      const bytes = base64ToBytes(item.dataBase64);
-      if (bytes.length > 0) {
-        try {
-          entry.previewImage = env.Images.FromEncoded(bytes);
-        } catch {
-          entry.previewImage = null;
-        }
-      }
-    }
-    return entry.previewImage || null;
+    return findFilmstripItem(entry, entry.selectedFilmstripId);
   }
 
   /**
@@ -1043,15 +1283,12 @@ function createState(env) {
   function selectFilmstrip(entry, id) {
     const next = typeof id === "string" && id ? id : null;
     if (entry.selectedFilmstripId === next) return;
-    entry.selectedFilmstripId = next;
-    if (!next && entry.previewImage) {
-      try {
-        env.Images.Release(entry.previewImage);
-      } catch {
-        // already released
-      }
-      entry.previewImage = null;
-      entry.previewImageKey = "";
+    if (next) {
+      entry.selectedFilmstripId = next;
+      const item = findFilmstripItem(entry, next);
+      if (item) void ensureFilmstripImage(entry, item, { retry: true });
+    } else {
+      clearFilmstripSelection(entry);
     }
     entry.uiVersion += 1;
     syncStream(entry);
@@ -1069,28 +1306,10 @@ function createState(env) {
       env.Toast.Error(env.I18n.T("toast.error.title"), errorMessage(err));
       return false;
     }
-    for (const cached of entry.filmstripImages.values()) {
-      if (cached && cached.image) {
-        try {
-          env.Images.Release(cached.image);
-        } catch {
-          // already released
-        }
-      }
-    }
-    entry.filmstripImages.clear();
+    releaseImages(entry);
     entry.filmstrip = [];
     entry.filmstripCount = 0;
     entry.selectedFilmstripId = null;
-    if (entry.previewImage) {
-      try {
-        env.Images.Release(entry.previewImage);
-      } catch {
-        // already released
-      }
-      entry.previewImage = null;
-      entry.previewImageKey = "";
-    }
     entry.uiVersion += 1;
     syncStream(entry);
     redraw();
@@ -1110,16 +1329,25 @@ function createState(env) {
     const latest = data.latest && typeof data.latest === "object" ? data.latest : null;
     if (latest) {
       const item = normalizeFilmstripEntry(latest, sessionId, env.System.Now());
-      if (item && item.dataBase64) {
+      if (item) {
+        const encoded = item.dataBase64;
+        item.dataBase64 = "";
         entry.filmstrip = entry.filmstrip
           .filter((/** @type {any} */ f) => f.id !== item.id)
           .concat([item])
-          .slice(-30);
+          .slice(-FILMSTRIP_LIMIT);
         if (entry.filmstripCount < entry.filmstrip.length) entry.filmstripCount = entry.filmstrip.length;
         pruneFilmstripImages(entry);
-      } else if (item) {
-        void loadFilmstrip(entry);
+        // Older servers still send the image: decode it now only if the tray shows it.
+        if (encoded && entry.active && entry.mode === "screen" && entry.filmstripOpen) {
+          void ensureFilmstripImage(entry, item, { data: encoded });
+        }
       }
+    } else if (typeof data.count === "number" && data.count === 0 && entry.filmstrip.length > 0) {
+      releaseImages(entry);
+      entry.filmstrip = [];
+      entry.selectedFilmstripId = null;
+      syncStream(entry);
     }
     entry.uiVersion += 1;
     redraw();
@@ -1285,14 +1513,49 @@ function createState(env) {
   }
 
   /**
+   * Stores the latest crash. A dismissed banner comes back only for a different crash.
    * @param {any} entry
-   * @param {string} filter
+   * @param {any} crash
    */
-  function setLogFilter(entry, filter) {
-    if (entry.logFilter === filter) return;
-    entry.logFilter = filter;
-    entry.uiVersion += 1;
-    redraw();
+  function setLatestCrash(entry, crash) {
+    const isNew = !entry.latestCrash || entry.latestCrash.id !== crash.id;
+    entry.latestCrash = crash;
+    if (isNew) entry.crashDismissed = false;
+  }
+
+  /**
+   * A state response reported no crash while one is shown. A response the server built
+   * before the crash event reached us says the same, so ask again with a fresh request and
+   * clear the banner only if that answer agrees and the same crash is still shown.
+   * @param {any} entry
+   */
+  function confirmCrashCleared(entry) {
+    const id = String(entry.latestCrash.id || "");
+    if (entry.crashClearCheck === id) return;
+    entry.crashClearCheck = id;
+    void (async () => {
+      let cleared = false;
+      try {
+        // Not refreshState: an in-flight request may predate the crash too.
+        const out = await env.rpc("state", { sessionID: entry.sessionId });
+        const panel = extractPanel(out) || out;
+        cleared =
+          !!panel &&
+          typeof panel === "object" &&
+          Object.prototype.hasOwnProperty.call(panel, "latestCrash") &&
+          !panel.latestCrash;
+      } catch {
+        cleared = false;
+      }
+      if (disposed || entry.crashClearCheck !== id) return;
+      entry.crashClearCheck = null;
+      if (cleared && entry.latestCrash && String(entry.latestCrash.id || "") === id) {
+        entry.latestCrash = null;
+        entry.crashDismissed = false;
+        entry.uiVersion += 1;
+        redraw();
+      }
+    })();
   }
 
   /**
@@ -1302,8 +1565,7 @@ function createState(env) {
   function applyCrash(sessionId, crash) {
     const entry = ensureSession(sessionId);
     if (!crash || typeof crash !== "object") return;
-    entry.latestCrash = crash;
-    entry.crashDismissed = false;
+    setLatestCrash(entry, crash);
     entry.uiVersion += 1;
     redraw();
   }
@@ -1436,27 +1698,24 @@ function createState(env) {
   }
 
   /**
-   * Executes a human gesture or key: direct local ADB when possible, else the action RPC.
+   * Runs one human gesture or key now: direct local ADB when possible, else the action RPC.
+   * Skips quietly when the device it was queued for is gone.
    * @param {any} entry
+   * @param {string} deviceId
    * @param {string} kind
    * @param {Record<string, any>} params
+   * @param {any} trail
    * @returns {Promise<any>}
    */
-  async function performHumanInput(entry, kind, params) {
-    if (!entry || !entry.device || !entry.attached) {
-      throw makeRpcError(env.I18n.T("error.noDeviceAttached"), "DEVICE_NOT_ATTACHED", 0, false, undefined);
-    }
-    const inputParams = params || {};
-    let trail = null;
-    if (kind === "tap" || kind === "swipe" || kind === "longPress") {
-      trail = buildHumanTrail(entry, kind, inputParams);
-      pushTrail(entry.sessionId, trail);
+  async function executeHumanInput(entry, deviceId, kind, params, trail) {
+    if (disposed || !entry.attached || !entry.device || entry.device.id !== deviceId) {
+      return { ok: false, skipped: true };
     }
     if (canUseLocalInput(entry)) {
       const dev = entry.device;
       const serial = dev.serial || (dev.key && dev.key.serial) || "";
       const adb = localAdb();
-      await adb.input(serial, kind, inputParams);
+      await adb.input(serial, kind, params);
       if (trail && dev.source === "desktop" && adb.bridgeStatus().registered) {
         adb.postBridgeEvent({
           sessionID: entry.sessionId,
@@ -1467,8 +1726,83 @@ function createState(env) {
       }
       return { ok: true };
     }
-    const out = await runAction(entry, kind, inputParams);
-    return out;
+    return runAction(entry, kind, params);
+  }
+
+  /**
+   * Chains `job` behind the session's earlier human inputs so they reach the device in
+   * order. The chain itself never rejects; the returned promise carries the job's result.
+   * @param {any} entry
+   * @param {() => Promise<any>} job
+   * @returns {Promise<any>}
+   */
+  function enqueueHumanInput(entry, job) {
+    entry.inputDepth += 1;
+    const result = entry.inputTail.then(async () => {
+      try {
+        return await job();
+      } finally {
+        entry.inputDepth = Math.max(0, entry.inputDepth - 1);
+      }
+    });
+    entry.inputTail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  /**
+   * Queues a human gesture, key or text. Inputs run one at a time in the order they were
+   * made, and text typed while earlier input is still running is merged into one `type`
+   * call, so fast keystrokes never arrive out of order.
+   * @param {any} entry
+   * @param {string} kind
+   * @param {Record<string, any>} params
+   * @returns {Promise<any>}
+   */
+  function performHumanInput(entry, kind, params) {
+    if (!entry || !entry.device || !entry.attached) {
+      return Promise.reject(
+        makeRpcError(env.I18n.T("error.noDeviceAttached"), "DEVICE_NOT_ATTACHED", 0, false, undefined),
+      );
+    }
+    const inputParams = params || {};
+    const deviceId = String(entry.device.id || "");
+    const plainText =
+      kind === "type" &&
+      typeof inputParams.text === "string" &&
+      Object.keys(inputParams).every((key) => key === "text");
+    if (plainText) {
+      const pending = entry.pendingType;
+      if (pending && !pending.started && pending.deviceId === deviceId && pending.promise) {
+        pending.text += inputParams.text;
+        return pending.promise;
+      }
+    } else {
+      // Anything else ends the run of text that later keystrokes may join.
+      entry.pendingType = null;
+    }
+    if (entry.inputDepth >= INPUT_QUEUE_LIMIT) {
+      return Promise.resolve({ ok: false, dropped: true });
+    }
+    if (plainText) {
+      /** @type {{ deviceId: string, text: string, started: boolean, promise: Promise<any> | null }} */
+      const op = { deviceId, text: inputParams.text, started: false, promise: null };
+      entry.pendingType = op;
+      op.promise = enqueueHumanInput(entry, () => {
+        op.started = true;
+        if (entry.pendingType === op) entry.pendingType = null;
+        return executeHumanInput(entry, deviceId, "type", { text: op.text }, null);
+      });
+      return op.promise;
+    }
+    let trail = null;
+    if (kind === "tap" || kind === "swipe" || kind === "longPress") {
+      trail = buildHumanTrail(entry, kind, inputParams);
+      pushTrail(entry.sessionId, trail);
+    }
+    return enqueueHumanInput(entry, () => executeHumanInput(entry, deviceId, kind, inputParams, trail));
   }
 
   /**
@@ -1678,11 +2012,19 @@ function createState(env) {
       const dev = entry.device;
       const serial = dev.serial || (dev.key && dev.key.serial) || "";
       const shot = await adb.screenshot(serial);
+      // Local ADB hands over raw bytes; decode base64 only from older builds, in slices.
+      const bytes =
+        shot && shot.bytes instanceof Uint8Array && shot.bytes.length > 0
+          ? shot.bytes
+          : await base64ToBytesAsync(shot && typeof shot.dataBase64 === "string" ? shot.dataBase64 : "");
+      if (bytes.length === 0) {
+        throw makeRpcError(env.I18n.T("error.screenshotNoImage"), "COMMAND_FAILED", 0, false, undefined);
+      }
       return {
-        bytes: base64ToBytes(shot.dataBase64),
-        mime: shot.mime || "image/png",
-        width: shot.width || 0,
-        height: shot.height || 0,
+        bytes,
+        mime: (shot && shot.mime) || "image/png",
+        width: (shot && shot.width) || 0,
+        height: (shot && shot.height) || 0,
         label,
       };
     }
@@ -1691,7 +2033,7 @@ function createState(env) {
       recordFilmstrip: record,
       label,
     });
-    const payload = extractFramePayload(out);
+    const payload = await extractFramePayloadAsync(out);
     if (!payload) {
       throw makeRpcError(env.I18n.T("error.screenshotNoImage"), "COMMAND_FAILED", 0, false, undefined);
     }
@@ -1928,13 +2270,30 @@ function createState(env) {
    * @returns {Promise<boolean>}
    */
   async function attachFilmstripToChat(entry, item) {
-    if (!item || !item.dataBase64) return false;
-    const bytes = base64ToBytes(item.dataBase64);
+    if (!item || !item.id) return false;
+    if (!env.Composer.Active()) {
+      env.Toast.Error(env.I18n.T("toast.chatUnavailable"), env.I18n.T("toast.chatUnavailableDetail"));
+      return false;
+    }
+    /** @type {Uint8Array} */
+    let bytes;
+    let mime = item.mime || "image/png";
+    try {
+      const fetched =
+        typeof item.dataBase64 === "string" && item.dataBase64
+          ? { data: item.dataBase64, mime }
+          : await fetchFilmstripData(entry, item.id);
+      if (fetched.mime) mime = fetched.mime;
+      bytes = await base64ToBytesAsync(fetched.data);
+    } catch (err) {
+      env.Toast.Error(env.I18n.T("toast.error.title"), errorMessage(err));
+      return false;
+    }
     const label = `${env.I18n.T("filmstrip.title")} · ${item.label || item.action || ""}`;
     const id = await attachBytesToChat(
       entry,
       bytes,
-      item.mime || "image/png",
+      mime,
       label,
       env.I18n.T("chat.filmstripNote", { label: item.label || item.action || "" }),
     );
@@ -1971,10 +2330,12 @@ function createState(env) {
     let changed = false;
     if (entry.mode !== prefs.mode) {
       entry.mode = prefs.mode;
+      if (prefs.mode !== "screen") clearFilmstripSelection(entry);
       changed = true;
     }
     if (entry.filmstripOpen !== prefs.filmstripOpen) {
       entry.filmstripOpen = prefs.filmstripOpen;
+      if (!prefs.filmstripOpen) releaseImages(entry, entry.selectedFilmstripId);
       changed = true;
     }
     if (changed) {
@@ -1984,41 +2345,46 @@ function createState(env) {
     }
   }
 
+  /**
+   * Stops a session's stream and trail timer and releases its images.
+   * @param {any} entry
+   */
+  function teardownEntry(entry) {
+    if (entry.trailTask) {
+      try {
+        task.cancel(entry.trailTask);
+      } catch {
+        // already fired
+      }
+      entry.trailTask = null;
+    }
+    try {
+      entry.streamCtrl.dispose();
+    } catch {
+      // ignore
+    }
+    releaseImages(entry);
+    entry.pendingType = null;
+    entry.pointerState = null;
+  }
+
+  /**
+   * Forgets a session entirely (its stream, timers and images).
+   * @param {string} sessionId
+   */
+  function disposeSession(sessionId) {
+    const sid = String(sessionId || "");
+    const entry = bySession.get(sid);
+    if (!entry) return;
+    bySession.delete(sid);
+    teardownEntry(entry);
+  }
+
   function dispose() {
     if (disposed) return;
     disposed = true;
-    for (const entry of bySession.values()) {
-      if (entry.trailTask) {
-        try {
-          task.cancel(entry.trailTask);
-        } catch {
-          // already fired
-        }
-        entry.trailTask = null;
-      }
-      try {
-        entry.streamCtrl.dispose();
-      } catch {
-        // ignore
-      }
-      for (const cached of entry.filmstripImages.values()) {
-        if (cached && cached.image) {
-          try {
-            env.Images.Release(cached.image);
-          } catch {
-            // already released
-          }
-        }
-      }
-      entry.filmstripImages.clear();
-      if (entry.previewImage) {
-        try {
-          env.Images.Release(entry.previewImage);
-        } catch {
-          // already released
-        }
-        entry.previewImage = null;
-      }
+    for (const entry of Array.from(bySession.values())) {
+      teardownEntry(entry);
     }
     bySession.clear();
   }
@@ -2053,9 +2419,13 @@ function createState(env) {
     refreshDevices,
     refreshAll,
     loadFilmstrip,
-    filmstripImage,
+    ensureFilmstripImage,
+    requestFilmstripImages,
+    peekFilmstripImage,
+    peekFilmstripStatus,
+    peekPreviewImage,
+    releaseImages,
     selectedFilmstripEntry,
-    previewImage,
     selectFilmstrip,
     clearFilmstrip,
     pushFilmstripEvent,
@@ -2065,7 +2435,6 @@ function createState(env) {
     clearLogcat,
     setLogLevel,
     setCrashOnly,
-    setLogFilter,
     applyCrash,
     dismissCrash,
     pushTrail,
@@ -2091,6 +2460,7 @@ function createState(env) {
     applyActivity,
     syncStream,
     syncAllStreams,
+    disposeSession,
     dispose,
   };
 }
@@ -2100,7 +2470,8 @@ module.exports = {
   FORM_FACTOR_PRESETS,
   PANEL_MODES,
   createState,
-  extractFramePayload,
+  extractFilmstripData,
+  extractFramePayloadAsync,
   extractPanel,
   findArray,
   formatAge,

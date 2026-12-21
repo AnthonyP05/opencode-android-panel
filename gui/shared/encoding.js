@@ -5,15 +5,168 @@
 
 const B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/** @type {Int16Array} */
-const B64_LOOKUP = (() => {
-  const table = new Int16Array(128);
-  table.fill(-1);
+/** Value stored for padding, whitespace and every other non-alphabet code unit. */
+const B64_INVALID = 255;
+
+/**
+ * Maps every UTF-16 code unit straight to its 6-bit value (standard and URL-safe
+ * alphabets), so decoding needs no range checks. Everything else maps to 255.
+ * @type {Uint8Array}
+ */
+const B64_DECODE = (() => {
+  const table = new Uint8Array(65536);
+  table.fill(B64_INVALID);
   for (let i = 0; i < B64_ALPHABET.length; i += 1) {
     table[B64_ALPHABET.charCodeAt(i)] = i;
   }
+  table[45] = 62; // "-" (base64url)
+  table[95] = 63; // "_" (base64url)
   return table;
 })();
+
+/**
+ * Two output characters for every 12-bit value, so each 3-byte group costs two lookups.
+ * @type {string[]}
+ */
+const B64_PAIRS = (() => {
+  /** @type {string[]} */
+  const pairs = [];
+  for (let i = 0; i < 4096; i += 1) {
+    pairs.push(B64_ALPHABET[i >> 6] + B64_ALPHABET[i & 63]);
+  }
+  return pairs;
+})();
+
+/** Source characters decoded between time-budget checks. */
+const DECODE_STEP_CHARS = 16384;
+/** Input bytes (a multiple of 3) encoded between time-budget checks. */
+const ENCODE_STEP_BYTES = 12288;
+/** Default slice of work before the async helpers yield, in milliseconds. */
+const DEFAULT_BUDGET_MS = 40;
+
+/**
+ * Yields to the host's frame loop when the `task` global exists, else to the microtask queue.
+ * @returns {Promise<unknown>}
+ */
+function defaultYield() {
+  try {
+    return typeof task !== "undefined" && task && typeof task.wait === "function"
+      ? task.wait()
+      : Promise.resolve();
+  } catch {
+    return Promise.resolve();
+  }
+}
+
+/**
+ * @param {unknown} budgetMs
+ * @returns {number}
+ */
+function normalizeBudget(budgetMs) {
+  return typeof budgetMs === "number" && Number.isFinite(budgetMs) && budgetMs > 0
+    ? budgetMs
+    : DEFAULT_BUDGET_MS;
+}
+
+/**
+ * Index where the base64 payload starts, skipping a `data:...,` prefix.
+ * @param {string} source
+ * @returns {number}
+ */
+function payloadStart(source) {
+  if (source.length > 5 && source.slice(0, 5).toLowerCase() === "data:") {
+    const comma = source.indexOf(",");
+    if (comma >= 0) return comma + 1;
+  }
+  return 0;
+}
+
+/**
+ * @typedef {{
+ *   source: string,
+ *   i: number,
+ *   end: number,
+ *   out: Uint8Array,
+ *   o: number,
+ *   acc: number,
+ *   bits: number,
+ * }} DecodeState
+ */
+
+/**
+ * @param {string} source
+ * @returns {DecodeState}
+ */
+function createDecodeState(source) {
+  const start = payloadStart(source);
+  const end = source.length;
+  const capacity = Math.max(0, Math.ceil(((end - start) * 3) / 4) + 3);
+  return { source, i: start, end, out: new Uint8Array(capacity), o: 0, acc: 0, bits: 0 };
+}
+
+/**
+ * Decodes source characters up to index `limit`. Whole 4-character groups take a
+ * 3-byte fast path; groups with whitespace or junk fall back to a tolerant bit
+ * accumulator that skips unknown characters. Decoding stops at the first "=".
+ * @param {DecodeState} st
+ * @param {number} limit
+ */
+function decodeStep(st, limit) {
+  const src = st.source;
+  const out = st.out;
+  const lut = B64_DECODE;
+  const stop = Math.min(limit, st.end);
+  let i = st.i;
+  let o = st.o;
+  let acc = st.acc;
+  let bits = st.bits;
+  while (i < stop) {
+    if (bits === 0) {
+      while (i + 4 <= stop) {
+        const a = lut[src.charCodeAt(i)];
+        const b = lut[src.charCodeAt(i + 1)];
+        const c = lut[src.charCodeAt(i + 2)];
+        const d = lut[src.charCodeAt(i + 3)];
+        if ((a | b | c | d) > 63) break;
+        out[o] = (a << 2) | (b >> 4);
+        out[o + 1] = ((b & 15) << 4) | (c >> 2);
+        out[o + 2] = ((c & 3) << 6) | d;
+        o += 3;
+        i += 4;
+      }
+      if (i >= stop) break;
+    }
+    const code = src.charCodeAt(i);
+    i += 1;
+    if (code === 61) {
+      // Padding ends the data.
+      i = st.end;
+      break;
+    }
+    const value = lut[code];
+    if (value > 63) continue;
+    acc = (acc << 6) | value;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out[o] = (acc >> bits) & 0xff;
+      o += 1;
+      acc &= (1 << bits) - 1;
+    }
+  }
+  st.i = i;
+  st.o = o;
+  st.acc = acc;
+  st.bits = bits;
+}
+
+/**
+ * @param {DecodeState} st
+ * @returns {Uint8Array}
+ */
+function finishDecode(st) {
+  return st.o === st.out.length ? st.out : st.out.slice(0, st.o);
+}
 
 /**
  * Decodes a base64, base64url, or data-URL string into bytes.
@@ -25,42 +178,70 @@ function base64ToBytes(b64) {
   if (typeof b64 !== "string" || b64.length === 0) {
     return new Uint8Array(0);
   }
-  let source = b64;
-  if (source.length > 5 && source.slice(0, 5).toLowerCase() === "data:") {
-    const comma = source.indexOf(",");
-    if (comma >= 0) {
-      source = source.slice(comma + 1);
+  const st = createDecodeState(b64);
+  decodeStep(st, st.end);
+  return finishDecode(st);
+}
+
+/**
+ * Decodes like `base64ToBytes`, yielding whenever a slice of work runs longer than
+ * `budgetMs`, so multi-megabyte frames never block the UI thread.
+ * @param {string} b64
+ * @param {(() => unknown) | null} [yieldFn] Awaited between slices; defaults to `task.wait()`.
+ * @param {number} [budgetMs]
+ * @returns {Promise<Uint8Array>}
+ */
+async function base64ToBytesAsync(b64, yieldFn, budgetMs = DEFAULT_BUDGET_MS) {
+  if (typeof b64 !== "string" || b64.length === 0) {
+    return new Uint8Array(0);
+  }
+  const pause = typeof yieldFn === "function" ? yieldFn : defaultYield;
+  const budget = normalizeBudget(budgetMs);
+  const st = createDecodeState(b64);
+  let sliceStart = Date.now();
+  while (st.i < st.end) {
+    decodeStep(st, st.i + DECODE_STEP_CHARS);
+    if (st.i < st.end && Date.now() - sliceStart > budget) {
+      await pause();
+      sliceStart = Date.now();
     }
   }
-  /** @type {number[]} */
-  const out = [];
-  let buffer = 0;
-  let bits = 0;
-  for (let i = 0; i < source.length; i += 1) {
-    const code = source.charCodeAt(i);
-    if (code === 61) {
-      break;
-    }
-    let value = -1;
-    if (code === 45) {
-      value = 62;
-    } else if (code === 95) {
-      value = 63;
-    } else if (code >= 0 && code < 128) {
-      value = B64_LOOKUP[code];
-    }
-    if (value < 0) {
-      continue;
-    }
-    buffer = (buffer << 6) | value;
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      out.push((buffer >> bits) & 0xff);
-      buffer &= (1 << bits) - 1;
-    }
+  return finishDecode(st);
+}
+
+/**
+ * Encodes `bytes[start, end)`; `end - start` must be a multiple of 3.
+ * @param {Uint8Array | ArrayLike<number>} bytes
+ * @param {number} start
+ * @param {number} end
+ * @returns {string}
+ */
+function encodeTriples(bytes, start, end) {
+  const pairs = B64_PAIRS;
+  let part = "";
+  for (let i = start; i < end; i += 3) {
+    const triple = ((bytes[i] & 0xff) << 16) | ((bytes[i + 1] & 0xff) << 8) | (bytes[i + 2] & 0xff);
+    part += pairs[triple >> 12] + pairs[triple & 4095];
   }
-  return Uint8Array.from(out);
+  return part;
+}
+
+/**
+ * Encodes the final one or two bytes with padding.
+ * @param {Uint8Array | ArrayLike<number>} bytes
+ * @param {number} start
+ * @param {number} length
+ * @returns {string}
+ */
+function encodeTail(bytes, start, length) {
+  const rest = length - start;
+  if (rest <= 0) return "";
+  const b0 = bytes[start] & 0xff;
+  if (rest === 1) {
+    return `${B64_ALPHABET[b0 >> 2]}${B64_ALPHABET[(b0 & 3) << 4]}==`;
+  }
+  const b1 = bytes[start + 1] & 0xff;
+  return `${B64_ALPHABET[b0 >> 2]}${B64_ALPHABET[((b0 & 3) << 4) | (b1 >> 4)]}${B64_ALPHABET[(b1 & 15) << 2]}=`;
 }
 
 /**
@@ -72,31 +253,45 @@ function bytesToBase64(bytes) {
   if (!bytes || typeof bytes.length !== "number" || bytes.length === 0) {
     return "";
   }
-  /** @type {string[]} */
-  const chunks = [];
-  let part = "";
   const length = bytes.length;
-  for (let i = 0; i < length; i += 3) {
-    const b0 = bytes[i] & 0xff;
-    const has1 = i + 1 < length;
-    const has2 = i + 2 < length;
-    const b1 = has1 ? bytes[i + 1] & 0xff : 0;
-    const b2 = has2 ? bytes[i + 2] & 0xff : 0;
-    const triple = (b0 << 16) | (b1 << 8) | b2;
-    part +=
-      B64_ALPHABET[(triple >> 18) & 63] +
-      B64_ALPHABET[(triple >> 12) & 63] +
-      (has1 ? B64_ALPHABET[(triple >> 6) & 63] : "=") +
-      (has2 ? B64_ALPHABET[triple & 63] : "=");
-    if (part.length >= 8192) {
-      chunks.push(part);
-      part = "";
+  const whole = length - (length % 3);
+  /** @type {string[]} */
+  const parts = [];
+  for (let i = 0; i < whole; i += ENCODE_STEP_BYTES) {
+    parts.push(encodeTriples(bytes, i, Math.min(whole, i + ENCODE_STEP_BYTES)));
+  }
+  parts.push(encodeTail(bytes, whole, length));
+  return parts.join("");
+}
+
+/**
+ * Encodes like `bytesToBase64`, yielding whenever a slice of work runs longer than `budgetMs`.
+ * @param {Uint8Array | ArrayLike<number>} bytes
+ * @param {(() => unknown) | null} [yieldFn] Awaited between slices; defaults to `task.wait()`.
+ * @param {number} [budgetMs]
+ * @returns {Promise<string>}
+ */
+async function bytesToBase64Async(bytes, yieldFn, budgetMs = DEFAULT_BUDGET_MS) {
+  if (!bytes || typeof bytes.length !== "number" || bytes.length === 0) {
+    return "";
+  }
+  const pause = typeof yieldFn === "function" ? yieldFn : defaultYield;
+  const budget = normalizeBudget(budgetMs);
+  const length = bytes.length;
+  const whole = length - (length % 3);
+  /** @type {string[]} */
+  const parts = [];
+  let sliceStart = Date.now();
+  for (let i = 0; i < whole; i += ENCODE_STEP_BYTES) {
+    const end = Math.min(whole, i + ENCODE_STEP_BYTES);
+    parts.push(encodeTriples(bytes, i, end));
+    if (end < whole && Date.now() - sliceStart > budget) {
+      await pause();
+      sliceStart = Date.now();
     }
   }
-  if (part.length > 0) {
-    chunks.push(part);
-  }
-  return chunks.join("");
+  parts.push(encodeTail(bytes, whole, length));
+  return parts.join("");
 }
 
 /**
@@ -157,122 +352,183 @@ function bytesToUtf8(bytes) {
   return out.join("");
 }
 
-const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+const PNG_SIGNATURE = Object.freeze([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 // A PNG whose every 0x0A became 0x0D 0x0A through a CRLF-translating pipe.
-const PNG_SIGNATURE_CRLF = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0d, 0x0a, 0x1a, 0x0d, 0x0a];
-const PNG_IEND = [0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82];
+const PNG_SIGNATURE_CRLF = Object.freeze([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0d, 0x0a, 0x1a, 0x0d, 0x0a]);
+/** Signature, IHDR chunk and IEND chunk: the smallest possible complete PNG. */
+const PNG_MIN_BYTES = 8 + 25 + 12;
+const PNG_MAX_DIMENSION = 16384;
+const PNG_MAX_SIGNATURE_TRIES = 8;
 
 /**
- * @param {Uint8Array | ArrayLike<number>} bytes
- * @param {number} offset
- * @param {number[]} signature
+ * @param {Uint8Array | ArrayLike<number>} input
+ * @returns {Uint8Array}
+ */
+function asBytes(input) {
+  return input instanceof Uint8Array ? input : Uint8Array.from(input);
+}
+
+/**
+ * Finds `seq` in `bytes` from `from`, letting native `indexOf` skip to each candidate first byte.
+ * @param {Uint8Array} bytes
+ * @param {ReadonlyArray<number>} seq
+ * @param {number} from
+ * @returns {number}
+ */
+function indexOfSeq(bytes, seq, from) {
+  const first = seq[0];
+  const last = bytes.length - seq.length;
+  let i = bytes.indexOf(first, Math.max(0, from));
+  while (i >= 0 && i <= last) {
+    let j = 1;
+    while (j < seq.length && bytes[i + j] === seq[j]) j += 1;
+    if (j === seq.length) return i;
+    i = bytes.indexOf(first, i + 1);
+  }
+  return -1;
+}
+
+/**
+ * Reverses CRLF translation from `start`: drops each 0x0D directly before a 0x0A,
+ * copying the runs between line feeds with native `set`.
+ * @param {Uint8Array} bytes
+ * @param {number} start
+ * @returns {Uint8Array}
+ */
+function undoCrlf(bytes, start) {
+  const length = bytes.length;
+  const out = new Uint8Array(Math.max(0, length - start));
+  let o = 0;
+  let from = start;
+  while (from < length) {
+    const lf = bytes.indexOf(0x0a, from);
+    if (lf < 0) {
+      out.set(bytes.subarray(from), o);
+      o += length - from;
+      break;
+    }
+    const end = lf > from && bytes[lf - 1] === 0x0d ? lf - 1 : lf;
+    out.set(bytes.subarray(from, end), o);
+    o += end - from;
+    out[o] = 0x0a;
+    o += 1;
+    from = lf + 1;
+  }
+  return out.subarray(0, o);
+}
+
+/**
+ * @param {Uint8Array} b
+ * @param {number} at
+ * @returns {number}
+ */
+function readU32(b, at) {
+  return ((b[at] << 24) | (b[at + 1] << 16) | (b[at + 2] << 8) | b[at + 3]) >>> 0;
+}
+
+/**
+ * @param {Uint8Array} b
+ * @param {number} at
  * @returns {boolean}
  */
-function matchesAt(bytes, offset, signature) {
-  if (offset < 0 || offset + signature.length > bytes.length) {
-    return false;
-  }
-  for (let i = 0; i < signature.length; i += 1) {
-    if ((bytes[offset + i] & 0xff) !== signature[i]) {
-      return false;
-    }
+function isChunkType(b, at) {
+  for (let k = 0; k < 4; k += 1) {
+    const c = b[at + k];
+    if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122))) return false;
   }
   return true;
 }
 
 /**
- * Locates the PNG signature in raw output, repairs CRLF translation when present,
- * trims trailing data after IEND, and parses the IHDR dimensions.
+ * @param {Uint8Array} b
+ * @param {number} at
+ * @param {number} c0
+ * @param {number} c1
+ * @param {number} c2
+ * @param {number} c3
+ * @returns {boolean}
+ */
+function typeIs(b, at, c0, c1, c2, c3) {
+  return b[at] === c0 && b[at + 1] === c1 && b[at + 2] === c2 && b[at + 3] === c3;
+}
+
+/**
+ * Walks chunk headers from the signature at `start`, in O(chunks). Returns the
+ * offset just past a complete IEND chunk, or -1 when the data is truncated or malformed.
+ * @param {Uint8Array} b
+ * @param {number} start
+ * @returns {number}
+ */
+function pngEnd(b, start) {
+  const length = b.length;
+  let pos = start + 8;
+  let first = true;
+  while (pos + 12 <= length) {
+    const dataLength = readU32(b, pos);
+    if (dataLength > 0x7fffffff || !isChunkType(b, pos + 4)) return -1;
+    const next = pos + 12 + dataLength;
+    if (next > length) return -1;
+    if (first) {
+      // IHDR must come first and is always 13 bytes long.
+      if (dataLength !== 13 || !typeIs(b, pos + 4, 0x49, 0x48, 0x44, 0x52)) return -1;
+      first = false;
+    } else if (typeIs(b, pos + 4, 0x49, 0x45, 0x4e, 0x44)) {
+      // IEND carries no data and a fixed CRC.
+      if (dataLength !== 0 || !typeIs(b, pos + 8, 0xae, 0x42, 0x60, 0x82)) return -1;
+      return next;
+    }
+    pos = next;
+  }
+  return -1;
+}
+
+/**
+ * Locates a complete PNG in raw output: skips leading noise, repairs CRLF
+ * translation, trims trailing data after IEND and parses the IHDR dimensions.
+ * Truncated PNGs (no complete IEND chunk) return null.
  * @param {Uint8Array | ArrayLike<number>} input
  * @returns {{ bytes: Uint8Array, width: number, height: number } | null}
  */
 function findPngBytes(input) {
-  if (!input || typeof input.length !== "number" || input.length < 33) {
+  if (!input || typeof input.length !== "number" || input.length < PNG_MIN_BYTES) {
     return null;
   }
-  const length = input.length;
-  let start = -1;
-  let crlf = false;
-  for (let i = 0; i <= length - PNG_SIGNATURE.length; i += 1) {
-    if (matchesAt(input, i, PNG_SIGNATURE)) {
-      start = i;
-      crlf = false;
-      break;
-    }
-  }
-  if (start < 0) {
-    for (let i = 0; i <= length - PNG_SIGNATURE_CRLF.length; i += 1) {
-      if (matchesAt(input, i, PNG_SIGNATURE_CRLF)) {
-        start = i;
-        crlf = true;
-        break;
-      }
-    }
-  }
-  if (start < 0) {
-    return null;
-  }
-
+  const raw = asBytes(input);
   /** @type {Uint8Array} */
-  let normalized;
-  if (crlf) {
-    // Reverse CRLF translation: drop a 0x0D that was inserted before a 0x0A.
-    /** @type {number[]} */
-    const repaired = [];
-    for (let i = start; i < length; i += 1) {
-      const b = input[i] & 0xff;
-      if (b === 0x0d && i + 1 < length && (input[i + 1] & 0xff) === 0x0a) {
-        continue;
-      }
-      repaired.push(b);
-    }
-    normalized = Uint8Array.from(repaired);
-  } else if (input instanceof Uint8Array) {
-    normalized = input.subarray(start);
-  } else {
-    /** @type {number[]} */
-    const copy = [];
-    for (let i = start; i < length; i += 1) {
-      copy.push(input[i] & 0xff);
-    }
-    normalized = Uint8Array.from(copy);
-  }
-
-  if (normalized.length < 33) {
-    return null;
-  }
-  if (
-    normalized[12] !== 0x49 ||
-    normalized[13] !== 0x48 ||
-    normalized[14] !== 0x44 ||
-    normalized[15] !== 0x52
-  ) {
-    return null;
-  }
-  const width =
-    ((normalized[16] << 24) |
-      (normalized[17] << 16) |
-      (normalized[18] << 8) |
-      normalized[19]) >>>
-    0;
-  const height =
-    ((normalized[20] << 24) |
-      (normalized[21] << 16) |
-      (normalized[22] << 8) |
-      normalized[23]) >>>
-    0;
-  if (width <= 0 || height <= 0 || width > 16384 || height > 16384) {
-    return null;
-  }
-
-  let end = normalized.length;
-  for (let i = 33; i <= normalized.length - PNG_IEND.length; i += 1) {
-    if (matchesAt(normalized, i, PNG_IEND)) {
-      end = i + PNG_IEND.length;
+  let png = raw;
+  let start = -1;
+  let end = -1;
+  let from = 0;
+  for (let attempt = 0; attempt < PNG_MAX_SIGNATURE_TRIES; attempt += 1) {
+    const at = indexOfSeq(raw, PNG_SIGNATURE, from);
+    if (at < 0) break;
+    const candidateEnd = pngEnd(raw, at);
+    if (candidateEnd > 0) {
+      start = at;
+      end = candidateEnd;
       break;
     }
+    from = at + 1;
   }
-  return { bytes: normalized.slice(0, end), width, height };
+  if (start < 0) {
+    const at = indexOfSeq(raw, PNG_SIGNATURE_CRLF, 0);
+    if (at < 0) return null;
+    png = undoCrlf(raw, at);
+    start = 0;
+    end = pngEnd(png, 0);
+    if (end < 0) return null;
+  }
+  const width = readU32(png, start + 16);
+  const height = readU32(png, start + 20);
+  if (width <= 0 || height <= 0 || width > PNG_MAX_DIMENSION || height > PNG_MAX_DIMENSION) {
+    return null;
+  }
+  const whole =
+    start === 0 &&
+    end === png.length &&
+    png.byteOffset === 0 &&
+    png.byteLength === png.buffer.byteLength;
+  return { bytes: whole ? png : png.slice(start, end), width, height };
 }
 
 /**
@@ -332,28 +588,31 @@ function parseJpegSize(bytes) {
 }
 
 /**
- * Reads PNG or JPEG dimensions from encoded bytes.
+ * Reads PNG or JPEG dimensions from encoded bytes. A JPEG start-of-image marker is
+ * checked first, so JPEG frames never pay for a PNG signature scan.
  * @param {Uint8Array | ArrayLike<number>} bytes
  * @returns {{ width: number, height: number, mime: string, bytes?: Uint8Array } | null}
  */
 function detectImageSize(bytes) {
-  if (!bytes || typeof bytes.length !== "number") {
+  if (!bytes || typeof bytes.length !== "number" || bytes.length < 4) {
     return null;
+  }
+  if ((bytes[0] & 0xff) === 0xff && (bytes[1] & 0xff) === 0xd8) {
+    const jpeg = parseJpegSize(bytes);
+    return jpeg ? { width: jpeg.width, height: jpeg.height, mime: "image/jpeg" } : null;
   }
   const png = findPngBytes(bytes);
   if (png) {
     return { width: png.width, height: png.height, mime: "image/png", bytes: png.bytes };
-  }
-  const jpeg = parseJpegSize(bytes);
-  if (jpeg) {
-    return { width: jpeg.width, height: jpeg.height, mime: "image/jpeg" };
   }
   return null;
 }
 
 module.exports = {
   base64ToBytes,
+  base64ToBytesAsync,
   bytesToBase64,
+  bytesToBase64Async,
   bytesToUtf8,
   detectImageSize,
   findPngBytes,
