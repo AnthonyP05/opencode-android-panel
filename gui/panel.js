@@ -323,7 +323,12 @@ function agentControlState(env, entry) {
     return { attached, on, tone: "danger", help: I18n.T("panel.header.agentBlocked") };
   }
   if (policy === "protected") {
-    return { attached, on, tone: "warning", help: I18n.T("panel.header.agentProtected") };
+    return {
+      attached,
+      on,
+      tone: "warning",
+      help: on ? I18n.T("panel.header.agentProtectedOn") : I18n.T("panel.header.agentProtected"),
+    };
   }
   return {
     attached,
@@ -352,7 +357,7 @@ async function toggleAgentAccess(env, entry) {
   try {
     await env.state.setAgentAccess(entry, enable);
     if (enable && entry.device && entry.device.agentPolicy === "protected") {
-      env.Toast.Info(I18n.T("panel.header.agentProtected"));
+      env.Toast.Info(I18n.T("panel.header.agentProtectedOn"));
     }
   } catch (err) {
     env.Toast.Error(I18n.T("toast.action.failed"), errorMessage(err));
