@@ -41,8 +41,21 @@ function evenRound(value: number): number {
  * Intentionally avoids `-fflags nobuffer` (which discards probed SPS/PPS/IDR
  * packets on raw Annex-B `-f h264` in FFmpeg 6+) and `-vf fps=...` (which
  * buffers indefinitely waiting for a second frame timestamp on static screens;
- * FrameHub handles FPS throttling). Uses `-threads 1` so frame-threaded H.264
- * decoding never buffers 6-16 frames before emitting frame 0.
+ * FrameHub handles FPS throttling).
+ *
+ * Every stage that can hold a frame back is pinned down:
+ *  - decoder `-threads 1` (before `-i`): frame-threaded H.264 decoding buffers
+ *    6-16 frames before emitting frame 0;
+ *  - encoder `-threads 1` (after `-c:v mjpeg`): the frame-threaded MJPEG encoder
+ *    keeps the newest frame until the next one arrives, i.e. one frame of lag
+ *    and a missing last frame on a screen that stops changing;
+ *  - `-probesize 32`: stream probing otherwise blocks until that many bytes have
+ *    arrived, and the first IDR of a dark or mostly flat screen is only 2-3 KB,
+ *    so a larger probe size withholds every frame of a static screen.
+ *
+ * The H.264 parser itself still needs the start of the *next* access unit to
+ * release a frame; `ScreenrecordSource` injects an access unit delimiter after
+ * a short silence for that.
  */
 export function buildH264ToMjpegArgs(opts: H264ToMjpegOptions): string[] {
   const width = Math.max(2, evenRound(Number.isFinite(opts.width) && opts.width > 0 ? opts.width : 540));
@@ -64,7 +77,7 @@ export function buildH264ToMjpegArgs(opts: H264ToMjpegOptions): string[] {
     "-threads",
     "1",
     "-probesize",
-    "4096",
+    "32",
     "-analyzeduration",
     "0",
     "-f",
@@ -76,6 +89,8 @@ export function buildH264ToMjpegArgs(opts: H264ToMjpegOptions): string[] {
     `${cropFilter}scale=${width}:-2:flags=fast_bilinear`,
     "-c:v",
     "mjpeg",
+    "-threads",
+    "1",
     "-q:v",
     String(quality),
     "-flush_packets",
@@ -89,6 +104,10 @@ export function buildH264ToMjpegArgs(opts: H264ToMjpegOptions): string[] {
 /**
  * ffmpeg arguments for reading raw RGBA_8888 frames from stdin and emitting
  * MJPEG frames to stdout. Input dimensions must be exact (not rounded).
+ *
+ * The encoder runs with `-threads 1`: the frame-threaded MJPEG encoder only
+ * releases a frame when the next one is submitted, which made every screencap
+ * appear one poll interval (150-900 ms) late.
  */
 export function buildRawRgbaToMjpegArgs(opts: RawRgbaToMjpegOptions): string[] {
   const inWidth = clampInt(opts.inWidth, 1, 20000, 1080);
@@ -114,8 +133,12 @@ export function buildRawRgbaToMjpegArgs(opts: RawRgbaToMjpegOptions): string[] {
     `scale=${outWidth}:-2:flags=fast_bilinear`,
     "-c:v",
     "mjpeg",
+    "-threads",
+    "1",
     "-q:v",
     String(quality),
+    "-flush_packets",
+    "1",
     "-f",
     "image2pipe",
     "pipe:1",
@@ -217,6 +240,49 @@ export function computeEvenMirrorSize(
   const height = ensureEven((width * dh) / dw);
 
   return { width, height };
+}
+
+/** Upper bound for the long edge of a mirror frame, whatever the requested size. */
+export const MIRROR_MAX_LONG_EDGE = 1600;
+const MIRROR_MIN_EDGE = 240;
+const MIRROR_MAX_ASPECT = 2.5;
+
+/**
+ * Mirror size keyed on the display's SHORT edge, so a device keeps the same
+ * pixel density in portrait and landscape and across a fold/unfold. (A
+ * width-keyed size shrinks a landscape phone to ~540x244 and a square-ish
+ * inner foldable display to a fraction of its cover display.)
+ *
+ * `targetShortEdge` is the configured stream width. The long edge follows the
+ * display aspect ratio but never exceeds `targetShortEdge * 2.5` or
+ * `MIRROR_MAX_LONG_EDGE`; when it would, both edges shrink together. The
+ * display is never upscaled. Both dimensions are even and at least 240.
+ *
+ * For a portrait display this equals `computeEvenMirrorSize` except on very
+ * tall displays (aspect above 2.5:1), where the long edge is capped.
+ */
+export function computeMirrorSizeForDisplay(
+  deviceWidth: number,
+  deviceHeight: number,
+  targetShortEdge: number,
+): { width: number; height: number } {
+  const dw = Number.isFinite(deviceWidth) && deviceWidth > 0 ? deviceWidth : 1080;
+  const dh = Number.isFinite(deviceHeight) && deviceHeight > 0 ? deviceHeight : 1920;
+  const target = Number.isFinite(targetShortEdge) && targetShortEdge > 0 ? targetShortEdge : 540;
+
+  const shortDevice = Math.min(dw, dh);
+  const longDevice = Math.max(dw, dh);
+  const maxLong = Math.max(MIRROR_MIN_EDGE, Math.min(target * MIRROR_MAX_ASPECT, MIRROR_MAX_LONG_EDGE));
+
+  let scale = Math.min(1, target / shortDevice);
+  if (longDevice * scale > maxLong) scale = maxLong / longDevice;
+
+  const evenFloor = (value: number): number => Math.floor(value / 2) * 2;
+  const shortEdge = Math.max(MIRROR_MIN_EDGE, evenRound(shortDevice * scale));
+  // Rounding must never push the long edge back over its cap.
+  const longEdge = Math.max(MIRROR_MIN_EDGE, Math.min(evenFloor(maxLong), evenRound(longDevice * scale)));
+
+  return dw <= dh ? { width: shortEdge, height: longEdge } : { width: longEdge, height: shortEdge };
 }
 
 export const MJPEG_MAX_FRAME_BYTES = 8 * 1024 * 1024;

@@ -10,7 +10,7 @@ import type {
   Rotation,
 } from "../types.ts";
 import { AndroidPanelError } from "../util/errors.ts";
-import { computeEvenMirrorSize } from "./ffmpeg.ts";
+import { computeMirrorSizeForDisplay } from "./ffmpeg.ts";
 import {
   ScreenrecordSource,
   type FrameSource,
@@ -53,6 +53,14 @@ export interface FrameHubConfig {
   getDisplayId?: () => string | undefined;
   /** Called when no frame arrives within 5 s, to tell "screen off" from "locked". */
   checkScreenState?: () => Promise<ScreenStateProbe | null>;
+  /**
+   * Called when capture reports that its display is gone or powered down (a
+   * foldable switched panels, an external display was unplugged). It should
+   * refresh whatever `getDisplay` / `getDisplayId` read; the hub then calls
+   * `notifyDisplayChanged()` itself. Rate-limited to one call per second.
+   * Without it the hub falls back to `checkScreenState`.
+   */
+  onDisplayLost?: () => void | Promise<void>;
   /** Environment for adb/ffmpeg child processes (see `buildSdkEnv`). */
   env?: NodeJS.ProcessEnv;
 }
@@ -96,6 +104,16 @@ interface FrameWaiter {
   wake: () => void;
 }
 
+/** A screenrecord source being tried in the background while a screencap tier keeps the stream alive. */
+interface RecoveryCandidate {
+  source: FrameSource;
+  /** Display signature the candidate was created for. */
+  signature: string;
+  timer: NodeJS.Timeout | null;
+  /** Generation its callbacks forward to once it has been promoted; -1 before. */
+  boundGen: number;
+}
+
 const VIEWER_TTL_MS = 30_000;
 const ACTIVITY_HOLD_MS = 2000;
 const FPS_WINDOW_MS = 2000;
@@ -104,6 +122,30 @@ const MAX_WAIT_MS = 10_000;
 const FIRST_FRAME_TIMEOUT_MS = 5000;
 const POSTER_SEED_DELAY_MS = 400;
 const BLOCKED_RECHECK_MS = 2500;
+/** Coalesces bursts of display updates (rotation changes several fields) into one restart. */
+const DISPLAY_RESTART_DELAY_MS = 80;
+/** screenrecord delivers pictures but ffmpeg decodes none: give up after this many 5 s checks. */
+const DECODE_STALL_TICKS = 3;
+/** A "display lost" report triggers at most one display re-probe per interval. */
+const DISPLAY_REPROBE_MIN_INTERVAL_MS = 1000;
+/** Consecutive "display lost" reports before screenrecord gives way to screencap. */
+const DISPLAY_LOST_FALLBACK_COUNT = 3;
+
+// Recovery from a screencap fallback back to screenrecord.
+const RECOVERY_BASE_DELAY_MS = 30_000;
+const RECOVERY_MAX_DELAY_MS = 5 * 60_000;
+/** How long a background screenrecord probe may take to produce its first frame. */
+const RECOVERY_PROBE_TIMEOUT_MS = 8000;
+
+// Recovery of a frame budget shrink (see `triggerAdaptiveShrink`).
+/** Frames at or below this share of `maxFrameBytes` leave room for one step back up. */
+const ADAPTIVE_COMFORT_RATIO = 0.55;
+const ADAPTIVE_RECOVER_HOLD_MS = 10_000;
+const ADAPTIVE_RECOVER_HOLD_MAX_MS = 5 * 60_000;
+/** While the user is interacting a restart is visible, so wait this much longer. */
+const ADAPTIVE_RECOVER_ACTIVE_FACTOR = 6;
+/** A shrink this soon after a recovery means the recovery was wrong: back off. */
+const ADAPTIVE_RECOVER_UNDO_WINDOW_MS = 60_000;
 
 export const STREAM_BLOCKED_CODE = "STREAM_BLOCKED_SECURE_OR_SCREEN_OFF";
 export const SCREEN_OFF_MESSAGE = "Device screen is off — tap Wake";
@@ -132,6 +174,7 @@ export class FrameHub {
   private readonly getDisplayFn: () => { width: number; height: number; rotation: Rotation };
   private readonly getDisplayIdFn: (() => string | undefined) | undefined;
   private readonly checkScreenStateFn: (() => Promise<ScreenStateProbe | null>) | undefined;
+  private readonly onDisplayLostFn: (() => void | Promise<void>) | undefined;
   private readonly options: ResolvedPluginOptions;
   private readonly isNetwork: boolean;
   private readonly env: NodeJS.ProcessEnv | undefined;
@@ -139,10 +182,18 @@ export class FrameHub {
   private settings: FrameHubSettings;
   private adaptiveWidth: number;
   private adaptiveQuality: number;
+  /** Since when every frame has been comfortably inside the byte budget (null: not currently). */
+  private adaptiveComfortSince: number | null = null;
+  private adaptiveRecoverHoldMs = ADAPTIVE_RECOVER_HOLD_MS;
+  private adaptiveLastRecoveryAt = 0;
 
   private latest: EncodedFrame | null = null;
+  /** Display signature `latest` was captured for; a frame of another geometry is not "current". */
+  private latestSignature = "";
   private pendingFrame: SourceFrameData | null = null;
   private publishTimer: NodeJS.Timeout | null = null;
+  /** When `publishTimer` fires (ms epoch); lets a raised frame rate pull it forward. */
+  private publishTimerDueAt = 0;
   private lastPublishAt = 0;
   private frameTimes: number[] = [];
 
@@ -160,6 +211,26 @@ export class FrameHub {
   private consecutiveFailures = 0;
   private gotFrameOnBackend = false;
   private startedDisplaySignature = "";
+  /** 5 s checks in a row where screenrecord delivered pictures but nothing was decoded. */
+  private decodeStallTicks = 0;
+  /** First-frame checks that found screenrecord healthy but silent (static screen). */
+  private quietChecks = 0;
+  private displayLostCount = 0;
+  private displayReprobeInFlight = false;
+  private lastDisplayReprobeAt = 0;
+
+  /**
+   * The screencap tier capture fell back to while screenrecord is the preferred
+   * tier, or null. Falling back is never permanent: a background screenrecord
+   * probe (`recoveryCandidate`) runs next to the fallback and takes over on its
+   * first frame. Remembered across idle stops so the next start shows a frame
+   * from the fallback at once instead of waiting on screenrecord again.
+   */
+  private demotedTier: CaptureTier | null = null;
+  private recoveryDueAt = 0;
+  private recoveryDelayMs = RECOVERY_BASE_DELAY_MS;
+  private recoveryCandidate: RecoveryCandidate | null = null;
+  private recoveryTeardown: Promise<void> = Promise.resolve();
 
   private awaitingFirstFrame = false;
   private firstFrameTimer: NodeJS.Timeout | null = null;
@@ -191,6 +262,7 @@ export class FrameHub {
     this.getDisplayFn = config.getDisplay;
     this.getDisplayIdFn = config.getDisplayId;
     this.checkScreenStateFn = config.checkScreenState;
+    this.onDisplayLostFn = config.onDisplayLost;
     this.options = config.options;
     this.isNetwork = config.connection === "network" || config.connection === "mdns";
     this.env = config.env;
@@ -279,6 +351,8 @@ export class FrameHub {
     }
     this.ensureSweepTimer();
     this.ensureStarted();
+    // This poll made the hub "active": a frame parked for the idle frame rate is due now.
+    this.flushPendingIfAllowed();
 
     const latest = this.latest;
     const notBefore = this.rpcNotBefore(viewerId);
@@ -433,6 +507,9 @@ export class FrameHub {
     if (encoderChanged || modeChanged) {
       this.adaptiveWidth = next.width;
       this.adaptiveQuality = next.jpegQuality;
+      this.adaptiveComfortSince = null;
+      this.adaptiveRecoverHoldMs = ADAPTIVE_RECOVER_HOLD_MS;
+      this.adaptiveLastRecoveryAt = 0;
     }
     if (this.disposed) return;
     if (encoderChanged || modeChanged) {
@@ -448,6 +525,35 @@ export class FrameHub {
   async restart(): Promise<void> {
     if (this.disposed) return;
     await this.restartCapture(false);
+  }
+
+  /**
+   * Tells the hub that what `getDisplay` / `getDisplayId` return has changed:
+   * rotation, a size override, or a different active panel after a fold or
+   * unfold. Cheap and safe to call on every display poll.
+   *
+   * - A running capture whose geometry or display ID no longer matches is
+   *   restarted on its current tier (calls within ~80 ms coalesce).
+   * - If capture had fallen back from screenrecord, screenrecord is tried again
+   *   right away instead of at the next scheduled recovery.
+   *
+   * Unlike `restart()` it does nothing when the display is unchanged and
+   * screenrecord is already in use.
+   */
+  notifyDisplayChanged(): void {
+    if (this.disposed) return;
+    // Whatever broke screenrecord may have gone with the old display.
+    this.displayLostCount = 0;
+    if (this.demotedTier) {
+      this.recoveryDelayMs = RECOVERY_BASE_DELAY_MS;
+      this.recoveryDueAt = Date.now();
+    }
+    if (!this.active && !this.starting && !this.source) return;
+    if (this.displaySignature() !== this.startedDisplaySignature) {
+      this.scheduleDisplayRestart();
+      return;
+    }
+    this.maybeRecoverScreenrecord(Date.now());
   }
 
   /** Stops capture for good: later viewers/polls never restart this hub. */
@@ -500,9 +606,19 @@ export class FrameHub {
     }
   }
 
+  /**
+   * Output size for the current display. Keyed on the display's short edge so
+   * portrait, landscape and both panels of a foldable get the same pixel
+   * density (`adaptiveWidth` is the configured width after budget shrinking).
+   */
+  private mirrorSize(): { width: number; height: number } {
+    const display = this.getDisplayFn();
+    return computeMirrorSizeForDisplay(display.width, display.height, this.adaptiveWidth);
+  }
+
   private createSource(tier: CaptureTier): FrameSource {
     const display = this.getDisplayFn();
-    const mirror = computeEvenMirrorSize(display.width, display.height, this.adaptiveWidth);
+    const mirror = computeMirrorSizeForDisplay(display.width, display.height, this.adaptiveWidth);
     const displayId = this.currentDisplayId();
     const env = this.env ? { env: this.env } : {};
     const ffmpegPath = this.ffmpegPath ?? "ffmpeg";
@@ -565,7 +681,21 @@ export class FrameHub {
     this.lastActivityAt = Date.now();
     if (this.viewers.size === 0 && this.noViewersSince === null) this.noViewersSince = Date.now();
     this.armFirstFrameTimer();
-    await this.launchTier(gen, 0);
+    // screenrecord had given way to a screencap tier when capture last stopped:
+    // show a frame from that tier at once and try screenrecord next to it.
+    let tierIndex = 0;
+    if (this.demotedTier) {
+      const tiers = this.getTiers();
+      const index = tiers.indexOf(this.demotedTier);
+      if (tiers[0] === "screenrecord" && index > 0) {
+        tierIndex = index;
+        this.recoveryDueAt = Date.now();
+      } else {
+        this.clearDemotion();
+      }
+    }
+    await this.launchTier(gen, tierIndex);
+    if (gen === this.generation) this.maybeRecoverScreenrecord(Date.now());
   }
 
   private async launchTier(gen: number, tierIndex: number): Promise<void> {
@@ -578,6 +708,8 @@ export class FrameHub {
       return;
     }
     const tier = tiers[tierIndex]!;
+    // A background screenrecord probe belongs to the capture being replaced.
+    this.cancelRecoveryCandidate();
     const old = this.source;
     this.source = null;
     if (old) {
@@ -587,7 +719,22 @@ export class FrameHub {
         // Ignore source stop errors.
       }
     }
+    if (tier === "screenrecord") {
+      // Never run two screenrecord sessions at once: wait for a probe to exit.
+      await this.recoveryTeardown;
+    }
     if (gen !== this.generation || this.disposed) return;
+
+    if (tiers[0] === "screenrecord" && tier !== "screenrecord") {
+      if (!this.demotedTier) {
+        this.recoveryDelayMs = RECOVERY_BASE_DELAY_MS;
+        this.recoveryDueAt = Date.now() + this.recoveryDelayMs;
+      }
+      this.demotedTier = tier;
+    } else {
+      this.clearDemotion();
+    }
+    this.decodeStallTicks = 0;
 
     this.sourceTierIndex = tierIndex;
     let source: FrameSource;
@@ -641,9 +788,14 @@ export class FrameHub {
     }
     this.active = true;
     this.starting = false;
-    if (tier === "screenrecord" && !this.latest) {
+    if (tier === "screenrecord" && !this.hasCurrentFrame()) {
       this.schedulePosterSeed(gen);
     }
+  }
+
+  /** True when `latest` shows the display as it is now (not a pre-rotation / pre-fold frame). */
+  private hasCurrentFrame(): boolean {
+    return this.latest !== null && this.latestSignature === this.displaySignature();
   }
 
   private async restartCapture(keepBackend: boolean): Promise<void> {
@@ -654,11 +806,14 @@ export class FrameHub {
     this.starting = false;
     this.clearPublishTimer();
     this.cancelPosterSeed();
+    this.cancelRecoveryCandidate();
     this.pendingFrame = null;
     if (this.displayRestartTimer) {
       clearTimeout(this.displayRestartTimer);
       this.displayRestartTimer = null;
     }
+    // A full restart starts over from the preferred tier.
+    if (!keepBackend) this.clearDemotion();
     const old = this.source;
     this.source = null;
     if (old) {
@@ -670,6 +825,7 @@ export class FrameHub {
     }
     if (gen !== this.generation || this.disposed) return;
     this.consecutiveFailures = 0;
+    this.displayLostCount = 0;
     const tiers = this.getTiers();
     let tierIndex = 0;
     if (prevTier) {
@@ -682,6 +838,7 @@ export class FrameHub {
     this.ensureSweepTimer();
     this.armFirstFrameTimer();
     await this.launchTier(gen, tierIndex);
+    if (gen === this.generation) this.maybeRecoverScreenrecord(Date.now());
   }
 
   private async stopCaptureInternal(clearViewers: boolean, resolveWaiters: boolean): Promise<void> {
@@ -691,6 +848,7 @@ export class FrameHub {
     this.clearPublishTimer();
     this.clearFirstFrameTimer();
     this.cancelPosterSeed();
+    this.cancelRecoveryCandidate();
     this.pendingFrame = null;
     if (clearViewers) {
       this.viewers.clear();
@@ -710,6 +868,7 @@ export class FrameHub {
         // Ignore source stop errors.
       }
     }
+    await this.recoveryTeardown;
   }
 
   // ---------------------------------------------------------------------------
@@ -718,6 +877,7 @@ export class FrameHub {
 
   private armFirstFrameTimer(): void {
     this.awaitingFirstFrame = true;
+    this.quietChecks = 0;
     this.clearFirstFrameTimer();
     if (this.disposed) return;
     this.firstFrameTimer = setTimeout(() => {
@@ -734,12 +894,17 @@ export class FrameHub {
     }
   }
 
+  /**
+   * Seeds one screencap frame when screenrecord has not delivered its first
+   * frame after 400 ms. Also used after a rotation or fold, where the frame on
+   * screen still shows the old geometry.
+   */
   private schedulePosterSeed(gen: number): void {
     this.cancelPosterSeed();
-    if (this.disposed || this.latest) return;
+    if (this.disposed || this.hasCurrentFrame()) return;
     this.posterTimer = setTimeout(() => {
       this.posterTimer = null;
-      if (gen !== this.generation || this.disposed || this.gotFrameOnBackend || this.latest) return;
+      if (gen !== this.generation || this.disposed || this.gotFrameOnBackend || this.hasCurrentFrame()) return;
       if (this.sourceTier !== "screenrecord") return;
       void this.captureAndPublishPoster(gen);
     }, POSTER_SEED_DELAY_MS);
@@ -762,12 +927,12 @@ export class FrameHub {
   }
 
   private async captureAndPublishPoster(gen: number): Promise<void> {
-    if (gen !== this.generation || this.disposed || this.gotFrameOnBackend || this.latest) return;
+    if (gen !== this.generation || this.disposed || this.gotFrameOnBackend || this.hasCurrentFrame()) return;
     const controller = new AbortController();
     this.posterAbort = controller;
     try {
-      const display = this.getDisplayFn();
-      const mirror = computeEvenMirrorSize(display.width, display.height, this.adaptiveWidth);
+      const signature = this.displaySignature();
+      const mirror = this.mirrorSize();
       const displayId = this.currentDisplayId();
       const canJpeg = this.ffmpegPath !== undefined && this.ffmpegCaps.mjpegEncode;
       const frame = await captureScreencapPosterFrame({
@@ -781,7 +946,9 @@ export class FrameHub {
           ? { transcode: { ffmpegPath: this.ffmpegPath, outWidth: mirror.width, quality: this.adaptiveQuality } }
           : {}),
       });
-      if (!frame || gen !== this.generation || this.disposed || this.gotFrameOnBackend || this.latest) return;
+      if (!frame || gen !== this.generation || this.disposed || this.gotFrameOnBackend || this.hasCurrentFrame()) return;
+      // The display changed while the screenshot was taken: it shows neither geometry reliably.
+      if (signature !== this.displaySignature()) return;
       const now = Date.now();
       const latestDisplay = this.getDisplayFn();
       const etag = createHash("sha256").update(frame.bytes).digest("hex").slice(0, 16);
@@ -812,23 +979,33 @@ export class FrameHub {
     if (this.disposed || !this.awaitingFirstFrame || gen !== this.generation) return;
     if (!this.active && !this.starting && !this.source) return;
     const message = blockedMessage(probe);
+    let recheckMs = FIRST_FRAME_TIMEOUT_MS;
     if (message) {
+      // Screen off or locked: no frames are expected. Keep the source (it
+      // resumes by itself when the screen wakes) and explain the silence.
       this.setBlockedError(message);
+      this.decodeStallTicks = 0;
     } else {
-      if (
-        probe &&
-        this.lastErrorKind === "blocked" &&
-        (this.lastError === SCREEN_OFF_MESSAGE || this.lastError === SCREEN_LOCKED_MESSAGE)
-      ) {
+      if (probe && this.hasScreenStateHint()) {
         // The screen is usable again; keep waiting for frames without a stale hint.
         this.clearLastError();
+        this.nudgeScreenrecordRecovery();
       }
-      // If screenrecord produced zero frames while the screen is on and unlocked
-      // (static screen or device encoder quirk), fall back to screencap instead
-      // of waiting indefinitely.
       const tiers = this.getTiers();
       const nextIndex = this.sourceTierIndex + 1;
-      if (this.sourceTier === "screenrecord" && !this.gotFrameOnBackend && nextIndex < tiers.length) {
+      let stalled = false;
+      if (this.sourceTier === "screenrecord" && !this.gotFrameOnBackend) {
+        const silence = this.screenrecordSilence();
+        if (silence === "undecodable") this.decodeStallTicks++;
+        else this.decodeStallTicks = 0;
+        stalled = silence === "dead" || this.decodeStallTicks >= DECODE_STALL_TICKS;
+        if (silence === "quiet") {
+          // Healthy and waiting for the screen to change: check less and less often.
+          this.quietChecks++;
+          recheckMs = Math.min(30_000, FIRST_FRAME_TIMEOUT_MS * Math.pow(2, Math.min(this.quietChecks, 3)));
+        }
+      }
+      if (stalled && nextIndex < tiers.length) {
         this.cancelPosterSeed();
         const newGen = ++this.generation;
         this.consecutiveFailures = 0;
@@ -856,9 +1033,34 @@ export class FrameHub {
       this.firstFrameTimer = setTimeout(() => {
         this.firstFrameTimer = null;
         void this.onFirstFrameTimeout();
-      }, FIRST_FRAME_TIMEOUT_MS);
+      }, recheckMs);
       this.firstFrameTimer.unref?.();
     }
+  }
+
+  /**
+   * Why a screenrecord session has produced no frame, 5 s in with the screen on
+   * and unlocked. Silence alone is not a failure: a static screen legitimately
+   * produces nothing after the first picture.
+   *
+   * - `dead`: no encoded bytes at all, the recording never started. Fall back.
+   * - `quiet`: only codec configuration so far. The encoder is up and waits for
+   *   the screen to change (the poster frame covers the static screen). Keep it.
+   * - `undecodable`: pictures arrived but ffmpeg decoded none. Fall back once
+   *   that has held for three checks in a row.
+   */
+  private screenrecordSilence(): "dead" | "quiet" | "undecodable" {
+    const health = this.source?.health?.();
+    if (!health || health.videoBytes <= 0) return "dead";
+    if (health.pictures <= 0 || health.frames > 0) return "quiet";
+    return "undecodable";
+  }
+
+  private hasScreenStateHint(): boolean {
+    return (
+      this.lastErrorKind === "blocked" &&
+      (this.lastError === SCREEN_OFF_MESSAGE || this.lastError === SCREEN_LOCKED_MESSAGE)
+    );
   }
 
   private async probeScreenState(): Promise<ScreenStateProbe | null> {
@@ -902,8 +1104,14 @@ export class FrameHub {
       this.blockedCheckInFlight = false;
       if (this.disposed || this.lastErrorKind !== "blocked") return;
       const message = blockedMessage(probe);
-      if (message) this.setBlockedError(message);
-      else this.clearLastError();
+      if (message) {
+        this.setBlockedError(message);
+        return;
+      }
+      const screenWoke = this.hasScreenStateHint();
+      this.clearLastError();
+      // The screen came back on: screenrecord can work again.
+      if (screenWoke) this.nudgeScreenrecordRecovery();
     });
   }
 
@@ -915,8 +1123,21 @@ export class FrameHub {
     if (gen !== this.generation || this.disposed) return;
     if (this.sourceTier !== tier) return;
 
+    if (this.startedDisplaySignature && this.displaySignature() !== this.startedDisplaySignature) {
+      // The display rotated, resized or switched panel since this source
+      // started: restart it for the new geometry.
+      this.scheduleDisplayRestart();
+      // A screenrecord stream keeps its original size and letterboxes the new
+      // content inside it; published with the new geometry it would be shown
+      // distorted and map touches to the wrong place. (screencap frames always
+      // have the display's current shape, only at the old scale.)
+      if (tier === "screenrecord") return;
+    }
+
     this.gotFrameOnBackend = true;
     this.consecutiveFailures = 0;
+    this.displayLostCount = 0;
+    this.decodeStallTicks = 0;
     this.cancelPosterSeed();
     if (this.awaitingFirstFrame) {
       this.awaitingFirstFrame = false;
@@ -941,9 +1162,16 @@ export class FrameHub {
 
     // Frame budget: oversized JPEGs shrink the encoder; while a smaller encoder
     // restarts they are dropped (the first frame is always shown).
-    if (frame.bytes.length > this.options.stream.maxFrameBytes) {
+    const maxFrameBytes = this.options.stream.maxFrameBytes;
+    if (frame.bytes.length > maxFrameBytes) {
+      this.adaptiveComfortSince = null;
       const shrinking = this.triggerAdaptiveShrink(tier);
       if (shrinking && this.latest) return;
+    } else if (frame.bytes.length > maxFrameBytes * ADAPTIVE_COMFORT_RATIO) {
+      // Fits, but one step up in size or quality would not.
+      this.adaptiveComfortSince = null;
+    } else if (this.adaptiveComfortSince === null) {
+      this.adaptiveComfortSince = now;
     }
 
     const backend = TIER_BACKEND[tier];
@@ -959,11 +1187,6 @@ export class FrameHub {
       deviceHeight: display.height,
       rotation: display.rotation,
     };
-
-    const sig = this.displaySignature();
-    if (tier === "screenrecord" && this.startedDisplaySignature && sig !== this.startedDisplaySignature) {
-      this.scheduleDisplayRestart();
-    }
 
     const interval = this.publishIntervalMs(now);
     if (this.pendingFrame === null && now - this.lastPublishAt >= interval) {
@@ -990,10 +1213,16 @@ export class FrameHub {
       backend: data.backend,
     };
     this.latest = frame;
+    this.latestSignature = this.displaySignature();
     const now = Date.now();
     this.lastPublishAt = now;
     this.frameTimes.push(now);
     this.pruneFrameTimes(now);
+    // A pushed frame is a consumed frame. RPC viewers show interest by polling
+    // again; push (WebSocket) subscribers never poll, so without this the hub
+    // would drop to the idle frame rate two seconds after they connect and
+    // stay there, however much the screen changes.
+    if (this.subscribers.size > 0) this.lastViewerPollAt = now;
 
     for (const waiter of Array.from(this.waiters)) {
       if (waiter.cursor !== frame.seq) waiter.wake();
@@ -1044,9 +1273,15 @@ export class FrameHub {
     return { seq: latest.seq, etag: latest.etag, unchanged: false, frame, stream };
   }
 
+  /**
+   * Frame rate cap right now. The idle rate exists to keep screencap polling
+   * cheap while nobody interacts; it never applies to screenrecord, which only
+   * emits a frame when the screen actually changed (an idle cap there would
+   * just hold the first frames of new motion back by up to a second).
+   */
   private targetFpsNow(now: number): number {
     const maxFps = this.settings.maxFps;
-    if (this.isActiveNow(now)) return maxFps;
+    if (this.sourceTier === "screenrecord" || this.isActiveNow(now)) return maxFps;
     return Math.max(1, Math.min(maxFps, this.options.stream.idleFps));
   }
 
@@ -1055,11 +1290,20 @@ export class FrameHub {
   }
 
   private schedulePublish(now: number): void {
-    if (this.publishTimer) return;
     const interval = this.publishIntervalMs(now);
     const wait = Math.max(1, Math.ceil(interval - (now - this.lastPublishAt)));
+    const dueAt = now + wait;
+    if (this.publishTimer) {
+      // A timer armed under the idle rate would hold the pending frame for up
+      // to a second after the rate went back up: pull it forward.
+      if (this.publishTimerDueAt <= dueAt + 1) return;
+      clearTimeout(this.publishTimer);
+      this.publishTimer = null;
+    }
+    this.publishTimerDueAt = dueAt;
     this.publishTimer = setTimeout(() => {
       this.publishTimer = null;
+      this.publishTimerDueAt = 0;
       if (!this.pendingFrame) return;
       const now2 = Date.now();
       const interval2 = this.publishIntervalMs(now2);
@@ -1083,7 +1327,8 @@ export class FrameHub {
       this.pendingFrame = null;
       this.clearPublishTimer();
       this.publishFrame(frame);
-    } else if (!this.publishTimer) {
+    } else {
+      // Arms the timer, or pulls an existing one forward if the rate went up.
       this.schedulePublish(now);
     }
   }
@@ -1093,6 +1338,7 @@ export class FrameHub {
       clearTimeout(this.publishTimer);
       this.publishTimer = null;
     }
+    this.publishTimerDueAt = 0;
   }
 
   private pruneFrameTimes(now: number): void {
@@ -1132,6 +1378,21 @@ export class FrameHub {
       }
     }
     if (!changed) return false;
+    // A shrink right after a recovery undoes it: this content does not fit the
+    // larger settings, so wait twice as long before trying again.
+    const now = Date.now();
+    if (this.adaptiveLastRecoveryAt > 0 && now - this.adaptiveLastRecoveryAt < ADAPTIVE_RECOVER_UNDO_WINDOW_MS) {
+      this.adaptiveRecoverHoldMs = Math.min(ADAPTIVE_RECOVER_HOLD_MAX_MS, this.adaptiveRecoverHoldMs * 2);
+    } else {
+      this.adaptiveRecoverHoldMs = ADAPTIVE_RECOVER_HOLD_MS;
+    }
+    this.adaptiveComfortSince = null;
+    this.scheduleAdaptiveRestart();
+    return true;
+  }
+
+  private scheduleAdaptiveRestart(): void {
+    if (this.adaptiveTimer) return;
     const gen = this.generation;
     this.adaptiveTimer = setTimeout(() => {
       this.adaptiveTimer = null;
@@ -1140,7 +1401,42 @@ export class FrameHub {
       void this.restartCapture(true).catch(() => {});
     }, 300);
     this.adaptiveTimer.unref?.();
-    return true;
+  }
+
+  /**
+   * Undoes frame budget shrinking one step at a time once frames have stayed
+   * comfortably small: width first (it costs the most legibility), then JPEG
+   * quality. Without this a single busy screen would leave the stream small
+   * and blurry for the rest of the session.
+   *
+   * Every step restarts the encoder, so it waits for a quiet moment: frames at
+   * or below 55 % of the budget for 10 s while idle (60 s during interaction).
+   * A step that is undone by a new shrink doubles that wait, up to 5 minutes.
+   */
+  private maybeRecoverAdaptive(now: number): void {
+    if (this.disposed || this.adaptiveTimer || this.displayRestartTimer) return;
+    if (!this.active || !this.source || !this.gotFrameOnBackend) return;
+    if (this.sourceTier === "screencap-png") return;
+    const widthShrunk = this.adaptiveWidth < this.settings.width;
+    const qualityShrunk = this.adaptiveQuality > this.settings.jpegQuality;
+    if (!widthShrunk && !qualityShrunk) return;
+    if (this.adaptiveComfortSince === null) return;
+    const hold = this.isActiveNow(now)
+      ? this.adaptiveRecoverHoldMs * ADAPTIVE_RECOVER_ACTIVE_FACTOR
+      : this.adaptiveRecoverHoldMs;
+    if (now - this.adaptiveComfortSince < hold) return;
+
+    if (widthShrunk) {
+      // Inverse of the 0.85 shrink step, never past the configured width.
+      const next = Math.ceil(this.adaptiveWidth / 0.85 / 2) * 2;
+      this.adaptiveWidth = Math.min(this.settings.width, Math.max(this.adaptiveWidth + 2, next));
+    } else {
+      this.adaptiveQuality = Math.max(this.settings.jpegQuality, this.adaptiveQuality - 2);
+    }
+    this.adaptiveLastRecoveryAt = now;
+    // Frames of the larger encoder have to prove themselves again.
+    this.adaptiveComfortSince = null;
+    this.scheduleAdaptiveRestart();
   }
 
   // ---------------------------------------------------------------------------
@@ -1157,16 +1453,46 @@ export class FrameHub {
     }
   }
 
+  /** Restarts capture on its current tier once the display has settled (calls coalesce). */
   private scheduleDisplayRestart(): void {
     if (this.displayRestartTimer || this.disposed) return;
-    const gen = this.generation;
     this.displayRestartTimer = setTimeout(() => {
       this.displayRestartTimer = null;
-      if (gen !== this.generation || this.disposed) return;
+      if (this.disposed) return;
       if (!this.active && !this.starting) return;
+      // A launch in the meantime may already have picked the new geometry up.
+      if (this.displaySignature() === this.startedDisplaySignature) return;
       void this.restartCapture(true).catch(() => {});
-    }, 150);
+    }, DISPLAY_RESTART_DELAY_MS);
     this.displayRestartTimer.unref?.();
+  }
+
+  /**
+   * The source lost its display. Find out which display is active now (and
+   * whether the screen is simply off, which looks the same to screenrecord),
+   * then restart capture if the answer differs from what the source was given.
+   */
+  private reprobeDisplay(): void {
+    if (this.displayReprobeInFlight || this.disposed) return;
+    if (!this.onDisplayLostFn && !this.checkScreenStateFn) return;
+    const now = Date.now();
+    if (now - this.lastDisplayReprobeAt < DISPLAY_REPROBE_MIN_INTERVAL_MS) return;
+    this.displayReprobeInFlight = true;
+    this.lastDisplayReprobeAt = now;
+    void (async () => {
+      try {
+        if (this.onDisplayLostFn) await this.onDisplayLostFn();
+        const message = blockedMessage(await this.probeScreenState());
+        if (message && !this.disposed) this.setBlockedError(message);
+      } catch {
+        // Best effort: the source keeps retrying on its own.
+      } finally {
+        this.displayReprobeInFlight = false;
+      }
+      if (this.disposed) return;
+      if (!this.active && !this.starting && !this.source) return;
+      if (this.displaySignature() !== this.startedDisplaySignature) this.scheduleDisplayRestart();
+    })();
   }
 
   private handleSourceError(
@@ -1180,6 +1506,7 @@ export class FrameHub {
     if (source && this.source !== source) return;
 
     const blocked = meta?.secureBlocked === true || meta?.degraded === true;
+    const displayLost = meta?.displayLost === true;
     const beforeFirst = meta?.beforeFirstFrame ?? !this.gotFrameOnBackend;
     const message = meta?.secureBlocked ? SECURE_BLOCKED_MESSAGE : err.message || `Frame source error (${tier})`;
     if (blocked) {
@@ -1190,13 +1517,29 @@ export class FrameHub {
       this.lastErrorKind = "error";
       this.lastErrorCode = undefined;
     }
+
+    if (displayLost) {
+      // Usually a stale display ID (fold/unfold) that a re-probe fixes, or a
+      // screen that is off. Neither is a reason to give up on this tier: only
+      // fall back when the same display keeps failing with the screen on.
+      this.displayLostCount++;
+      this.reprobeDisplay();
+      if (
+        this.displayReprobeInFlight ||
+        this.hasScreenStateHint() ||
+        this.displayLostCount < DISPLAY_LOST_FALLBACK_COUNT
+      ) {
+        return;
+      }
+      this.displayLostCount = 0;
+    }
     this.consecutiveFailures++;
 
     const tiers = this.getTiers();
     const currentIndex = this.sourceTierIndex;
     const nextIndex = currentIndex + 1;
     let shouldFallback = false;
-    if (blocked) shouldFallback = true;
+    if (blocked || displayLost) shouldFallback = true;
     else if (!this.gotFrameOnBackend && beforeFirst) shouldFallback = true;
     else if (this.consecutiveFailures >= 3) shouldFallback = true;
 
@@ -1221,6 +1564,149 @@ export class FrameHub {
         await this.launchTier(newGen, nextIndex);
       })();
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Recovery: from a screencap fallback back to screenrecord
+  // ---------------------------------------------------------------------------
+
+  private clearDemotion(): void {
+    this.demotedTier = null;
+    this.recoveryDueAt = 0;
+    this.recoveryDelayMs = RECOVERY_BASE_DELAY_MS;
+  }
+
+  /** Something changed that may have fixed screenrecord (screen woke, display changed): try now. */
+  private nudgeScreenrecordRecovery(): void {
+    if (!this.demotedTier) return;
+    const now = Date.now();
+    this.recoveryDelayMs = RECOVERY_BASE_DELAY_MS;
+    this.recoveryDueAt = now;
+    this.maybeRecoverScreenrecord(now);
+  }
+
+  /**
+   * Starts a background screenrecord probe when one is due. The fallback tier
+   * keeps running and publishing meanwhile (make-before-break), so a failed
+   * probe costs nothing visible. Attempts are spaced 30 s apart, doubling up to
+   * 5 minutes while they keep failing.
+   */
+  private maybeRecoverScreenrecord(now: number): void {
+    if (this.disposed || !this.demotedTier || this.recoveryCandidate) return;
+    if (now < this.recoveryDueAt) return;
+    if (!this.active || !this.source || this.sourceTier === null || this.sourceTier === "screenrecord") return;
+    if (this.getTiers()[0] !== "screenrecord") {
+      this.clearDemotion();
+      return;
+    }
+    // Nobody is watching: capture is about to idle-stop anyway.
+    if (this.viewers.size === 0 && this.subscribers.size === 0) return;
+    // A screen that is off or locked produces no video; wait until it wakes.
+    if (this.hasScreenStateHint()) return;
+    // A restart of the fallback is pending; probe after it.
+    if (this.adaptiveTimer || this.displayRestartTimer) return;
+    this.startRecoveryCandidate();
+  }
+
+  private startRecoveryCandidate(): void {
+    let source: FrameSource;
+    try {
+      source = this.createSource("screenrecord");
+    } catch {
+      this.recoveryDelayMs = Math.min(RECOVERY_MAX_DELAY_MS, this.recoveryDelayMs * 2);
+      this.recoveryDueAt = Date.now() + this.recoveryDelayMs;
+      return;
+    }
+    const candidate: RecoveryCandidate = {
+      source,
+      signature: this.displaySignature(),
+      timer: null,
+      boundGen: -1,
+    };
+    this.recoveryCandidate = candidate;
+
+    const emit = (frame: SourceFrame) => {
+      if (candidate.boundGen >= 0) {
+        this.handleSourceFrame(candidate.boundGen, "screenrecord", frame);
+        return;
+      }
+      if (this.recoveryCandidate !== candidate || this.disposed) return;
+      this.promoteRecoveryCandidate(candidate, frame);
+    };
+    const onError = (err: Error, meta?: FrameSourceErrorMeta) => {
+      if (candidate.boundGen >= 0) {
+        this.handleSourceError(candidate.boundGen, "screenrecord", source, err, meta);
+        return;
+      }
+      // Quietly: the fallback is serving frames and its state is what viewers see.
+      this.failRecoveryCandidate(candidate);
+    };
+    candidate.timer = setTimeout(() => {
+      candidate.timer = null;
+      this.failRecoveryCandidate(candidate);
+    }, RECOVERY_PROBE_TIMEOUT_MS);
+    candidate.timer.unref?.();
+    source.start(emit, onError).catch(() => {
+      this.failRecoveryCandidate(candidate);
+    });
+  }
+
+  /** The probe produced a frame: it becomes the capture source and the fallback is retired. */
+  private promoteRecoveryCandidate(candidate: RecoveryCandidate, frame: SourceFrame): void {
+    if (candidate.signature !== this.displaySignature()) {
+      // The display changed while probing, so this recording has the wrong
+      // size. Drop it; the display restart that is on its way probes again.
+      this.cancelRecoveryCandidate();
+      this.recoveryDueAt = Date.now();
+      return;
+    }
+    if (candidate.timer) {
+      clearTimeout(candidate.timer);
+      candidate.timer = null;
+    }
+    this.recoveryCandidate = null;
+
+    const gen = ++this.generation;
+    const old = this.source;
+    this.cancelPosterSeed();
+    this.clearPublishTimer();
+    this.pendingFrame = null;
+    this.source = candidate.source;
+    this.sourceTier = "screenrecord";
+    this.sourceTierIndex = 0;
+    this.sourceBackend = TIER_BACKEND.screenrecord;
+    this.gotFrameOnBackend = false;
+    this.startedDisplaySignature = candidate.signature;
+    this.active = true;
+    this.starting = false;
+    this.consecutiveFailures = 0;
+    this.decodeStallTicks = 0;
+    this.displayLostCount = 0;
+    this.clearDemotion();
+    candidate.boundGen = gen;
+    if (old) void old.stop().catch(() => {});
+    this.handleSourceFrame(gen, "screenrecord", frame);
+  }
+
+  private failRecoveryCandidate(candidate: RecoveryCandidate): void {
+    if (this.recoveryCandidate !== candidate) return;
+    this.cancelRecoveryCandidate();
+    // Still not working: try again later, less and less often.
+    this.recoveryDelayMs = Math.min(RECOVERY_MAX_DELAY_MS, this.recoveryDelayMs * 2);
+    this.recoveryDueAt = Date.now() + this.recoveryDelayMs;
+  }
+
+  /** Stops a probe in flight without counting it as a failure. */
+  private cancelRecoveryCandidate(): void {
+    const candidate = this.recoveryCandidate;
+    if (!candidate) return;
+    this.recoveryCandidate = null;
+    if (candidate.timer) {
+      clearTimeout(candidate.timer);
+      candidate.timer = null;
+    }
+    const stopped = candidate.source.stop().catch(() => {});
+    this.recoveryTeardown = Promise.all([this.recoveryTeardown, stopped]).then(() => undefined);
   }
 
   // ---------------------------------------------------------------------------
@@ -1257,6 +1743,8 @@ export class FrameHub {
     }
 
     this.flushPendingIfAllowed();
+    this.maybeRecoverAdaptive(now);
+    this.maybeRecoverScreenrecord(now);
 
     if (!this.active && !this.starting && !this.source && this.waiters.size === 0 && this.viewers.size === 0) {
       if (this.sweepTimer) {

@@ -40,6 +40,58 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+/**
+ * `screencap` messages meaning the display named with `-d` does not exist (any
+ * more): a foldable switched panels or an external display was unplugged.
+ */
+const SCREENCAP_DISPLAY_LOST_RE =
+  /display\s+id\s+'?\d+'?\s+is\s+not\s+valid|invalid\s+(?:physical\s+)?display\s+id|\b(?:UNASSIGNED|INVALID)_LAYER_STACK\b/i;
+
+/**
+ * A failed capture. `displayLost` is set when the device said the requested
+ * display is gone, so the hub re-resolves the display instead of falling back.
+ */
+class ScreencapCaptureError extends Error {
+  readonly displayLost: boolean;
+
+  constructor(message: string, displayLost: boolean) {
+    super(message);
+    this.name = "ScreencapCaptureError";
+    this.displayLost = displayLost;
+  }
+}
+
+/**
+ * The text `screencap` printed instead of an image (`adb exec-out` merges the
+ * device's stderr into stdout), as one short line. Binary output (an image,
+ * even a truncated one) contributes nothing.
+ */
+function screencapOutputText(stdout: Buffer, stderr: string): string {
+  const parts: string[] = [];
+  if (stderr.trim()) parts.push(stderr);
+  const head = stdout.subarray(0, 4096);
+  if (head.length > 0 && !head.includes(0x00)) parts.push(head.toString("utf8"));
+  const single = parts.join(" ").replace(/\s+/g, " ").trim();
+  return single.length > 240 ? `${single.slice(0, 240)}...` : single;
+}
+
+function screencapFailure(
+  reason: string,
+  result: { stdout: Buffer; stderr: string },
+  displayId: string | undefined,
+): ScreencapCaptureError {
+  const text = screencapOutputText(result.stdout, result.stderr);
+  const displayLost = displayId !== undefined && SCREENCAP_DISPLAY_LOST_RE.test(text);
+  return new ScreencapCaptureError(text ? `${reason}: ${text}` : reason, displayLost);
+}
+
+function errorMeta(err: Error, emittedAny: boolean): FrameSourceErrorMeta {
+  return {
+    beforeFirstFrame: !emittedAny,
+    ...(err instanceof ScreencapCaptureError && err.displayLost ? { displayLost: true } : {}),
+  };
+}
+
 /** Normalizes a SurfaceFlinger physical display ID (decimal, may exceed 2^53). */
 export function normalizeDisplayId(id: unknown): string | undefined {
   if (typeof id === "number" && Number.isSafeInteger(id) && id >= 0) return String(id);
@@ -314,10 +366,10 @@ export class ScreencapFfmpegSource implements FrameSource {
         const result = await runExecOut(this.adbPath, args, this.frameTimeoutMs, signal, this.env);
         if (!this.running || signal.aborted) break;
         if (result.code !== 0) {
-          throw new Error(result.stderr.trim() || `adb screencap exited with code ${result.code}`);
+          throw screencapFailure(`adb screencap exited with code ${result.code}`, result, this.displayId);
         }
         const parsed = parseRawScreencap(result.stdout);
-        if (!parsed) throw new Error("Invalid raw screencap output");
+        if (!parsed) throw screencapFailure("Invalid raw screencap output", result, this.displayId);
         await this.ensureFfmpeg(parsed.width, parsed.height, parsed.pixelFormat);
         if (!this.running || signal.aborted) break;
         await this.writeFrame(parsed.rgba, signal);
@@ -328,7 +380,7 @@ export class ScreencapFfmpegSource implements FrameSource {
         consecutiveErrors++;
         const error = err instanceof Error ? err : new Error(String(err));
         try {
-          this.onErrorFn?.(error, { beforeFirstFrame: !this.emittedAny });
+          this.onErrorFn?.(error, errorMeta(error, this.emittedAny));
         } catch {
           // Ignore listener errors.
         }
@@ -733,10 +785,10 @@ export class ScreencapPngSource implements FrameSource {
         const result = await runExecOut(this.adbPath, args, this.frameTimeoutMs, signal, this.env);
         if (!this.running || signal.aborted) break;
         if (result.code !== 0) {
-          throw new Error(result.stderr.trim() || `adb screencap exited with code ${result.code}`);
+          throw screencapFailure(`adb screencap exited with code ${result.code}`, result, this.displayId);
         }
         const parsed = parsePngScreencap(result.stdout);
-        if (!parsed) throw new Error("Invalid PNG screencap output");
+        if (!parsed) throw screencapFailure("Invalid PNG screencap output", result, this.displayId);
         const frame = await this.toFrame(parsed, signal);
         if (!this.running || signal.aborted) break;
         this.emittedAny = true;
@@ -754,7 +806,7 @@ export class ScreencapPngSource implements FrameSource {
         if (!this.running || signal.aborted) break;
         const error = err instanceof Error ? err : new Error(String(err));
         try {
-          this.onErrorFn?.(error, { beforeFirstFrame: !this.emittedAny });
+          this.onErrorFn?.(error, errorMeta(error, this.emittedAny));
         } catch {
           // Ignore listener errors.
         }

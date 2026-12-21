@@ -4,7 +4,7 @@ import { extractPng } from "../../util/binary";
 import { AndroidPanelError } from "../../util/errors";
 import type { AdbClient } from "./client";
 import { quotePosixArg } from "./client";
-import { parseDisplayRotation, parseWindowRotation } from "./metadata";
+import { parseDisplayRotation, parseWindowRotation, probeDisplayQuick } from "./metadata";
 
 export const NAMED_KEYCODES: Readonly<Record<string, number>> = Object.freeze({
   back: 4,
@@ -849,19 +849,43 @@ function isWmCommandOk(result: { ok: boolean; stdout: string; stderr: string }):
 }
 
 /**
- * Read the current rotation of the default display: `mRotation=` from the
- * window manager, then the display manager's DisplayInfo, defaulting to 0.
- * (There is no `wm rotation` command on stock Android.)
+ * Read the rotation the default display (logical display 0, the one `wm
+ * user-rotation` turns) has right now, straight from the device. (There is no
+ * `wm rotation` command on stock Android.) Sources, most reliable first:
+ *
+ * 1. `cmd display get-displays` (Android 13+): display 0's DisplayInfo, one
+ *    cheap command.
+ * 2. `dumpsys display`: the DisplayInfo of `displayId 0` only, so an inactive
+ *    panel of a foldable or a virtual display is never read.
+ * 3. `dumpsys window displays`: a `mRotation=` that starts a line inside display
+ *    0's block. Never the one inside a `TaskSnapshot{…}` line: that is the
+ *    rotation a recents thumbnail was taken at.
+ *
+ * Undefined when none of them answers.
  */
-async function readCurrentRotation(adb: AdbClient, serial: string, signal?: AbortSignal): Promise<Rotation> {
+async function readCurrentRotation(
+  adb: AdbClient,
+  serial: string,
+  signal?: AbortSignal,
+): Promise<Rotation | undefined> {
+  const quick = await probeDisplayQuick(adb, serial, {
+    logicalDisplayId: 0,
+    keyguard: false,
+    ...(signal ? { signal } : {}),
+  });
+  // The probe resolves to null instead of rejecting when it is aborted.
+  if (signal?.aborted) throw new AndroidPanelError("OPERATION_CANCELLED", "Operation cancelled");
+  if (quick?.rotation !== undefined) return quick.rotation;
+
   const dumpOpts = { timeoutMs: 10_000, maxOutputBytes: 4 * 1024 * 1024, signal };
-  const windows = await adb.shell(serial, ["dumpsys", "window", "displays"], dumpOpts);
-  throwIfAborted(windows);
-  const fromWindows = windows.ok ? parseWindowRotation(windows.stdout) : undefined;
-  if (fromWindows !== undefined) return fromWindows;
   const display = await adb.shell(serial, ["dumpsys", "display"], dumpOpts);
   throwIfAborted(display);
-  return (display.ok ? parseDisplayRotation(display.stdout) : undefined) ?? 0;
+  const fromDisplay = display.ok ? parseDisplayRotation(display.stdout) : undefined;
+  if (fromDisplay !== undefined) return fromDisplay;
+
+  const windows = await adb.shell(serial, ["dumpsys", "window", "displays"], dumpOpts);
+  throwIfAborted(windows);
+  return windows.ok ? parseWindowRotation(windows.stdout, 0) : undefined;
 }
 
 export async function setRotation(
@@ -870,6 +894,11 @@ export async function setRotation(
   input: {
     direction?: "left" | "right";
     orientation?: "portrait" | "landscape" | "auto";
+    /**
+     * Rotation last known for the device. A `direction` turn steps from the
+     * rotation read from the device itself; this is used only when the device
+     * reports none.
+     */
     currentRotation?: Rotation;
   },
   signal?: AbortSignal,
@@ -922,7 +951,13 @@ export async function setRotation(
 
   let target: Rotation;
   if (input.direction !== undefined) {
-    const current: Rotation = input.currentRotation ?? (await readCurrentRotation(adb, serial, signal));
+    // Always step from what the device shows right now. A remembered rotation
+    // can be a turn behind (read before the last turn had reached the display,
+    // or the device was turned by hand); stepping from it re-requests the
+    // rotation the device already has, and the Rotate button appears stuck.
+    // `currentRotation` is only the fallback for a device that reports nothing.
+    const current: Rotation =
+      (await readCurrentRotation(adb, serial, signal)) ?? input.currentRotation ?? 0;
     // "left" rotates counter-clockwise (-90 degrees = +3), "right" clockwise (+1).
     target = ((current + (input.direction === "left" ? 3 : 1)) % 4) as Rotation;
   } else if (input.orientation === "portrait") {

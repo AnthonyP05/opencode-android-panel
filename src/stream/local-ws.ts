@@ -18,6 +18,20 @@ export interface LocalWsServerOptions {
   maxBufferedBytes?: number;
   /** WebSocket ping interval; a client that misses one pong is terminated. */
   pingIntervalMs?: number;
+  /**
+   * Interface to listen on. Defaults to `127.0.0.1` (loopback only). Any other
+   * value (`0.0.0.0`, `::`, a LAN or VPN address) makes the frame socket
+   * reachable from that network; every connection still needs a single-use
+   * ticket, but frames then travel unencrypted, so only use it on a trusted
+   * network.
+   */
+  host?: string;
+  /**
+   * Host name or address written into ticket URLs. Defaults to `host`, or to
+   * loopback when `host` is a wildcard address. Set it when clients reach this
+   * machine under another name than the one it listens on.
+   */
+  publicHost?: string;
 }
 
 interface TicketRecord {
@@ -36,19 +50,48 @@ interface ConnectionRecord {
   unsubscribe: () => void;
   heartbeatTimer: NodeJS.Timeout | null;
   pingTimer: NodeJS.Timeout | null;
+  /** Sequence number of the last frame written to this socket (0: none yet). */
+  lastSentSeq: number;
+  /** Runs while a frame was skipped for backpressure and the newest one is still owed. */
+  catchUpTimer: NodeJS.Timeout | null;
   /** Set by every pong; cleared when a ping is sent. */
   alive: boolean;
   cleanup: () => void;
   closeSocket: (code: number, reason: string) => void;
 }
 
+const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_TICKET_TTL_MS = 60_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000;
 const DEFAULT_MAX_BUFFERED_BYTES = 1_048_576;
 const DEFAULT_PING_INTERVAL_MS = 15_000;
 const TICKET_SWEEP_INTERVAL_MS = 10_000;
+/** How often a congested connection is checked for room to send the newest frame. */
+const CATCH_UP_INTERVAL_MS = 40;
 /** Clients only send control frames; cap inbound messages. */
 const MAX_INBOUND_PAYLOAD_BYTES = 64 * 1024;
+
+/** A bare host name or IP literal: nothing that could smuggle a path, port or credentials into a URL. */
+function normalizeHost(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  let host = value.trim();
+  if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+  if (host.length === 0 || host.length > 255) return undefined;
+  if (!/^[A-Za-z0-9._:%-]+$/.test(host)) return undefined;
+  return host;
+}
+
+/** Host part of a URL: IPv6 literals are bracketed (and a zone ID's `%` escaped). */
+function formatUrlHost(host: string): string {
+  return host.includes(":") ? `[${host.replace(/%/g, "%25")}]` : host;
+}
+
+/** The address clients should dial for a listen address (wildcards map to loopback). */
+function defaultPublicHost(host: string): string {
+  if (host === "0.0.0.0") return "127.0.0.1";
+  if (host === "::" || host === "::0") return "::1";
+  return host;
+}
 
 function safeEqualToken(expected: string, candidate: string): boolean {
   const a = Buffer.from(expected, "utf8");
@@ -72,10 +115,15 @@ function extractToken(req: IncomingMessage): string | null {
 }
 
 /**
- * Loopback WebSocket frame server bound strictly to 127.0.0.1 on an ephemeral
- * port. Clients authenticate with a short-lived, single-use random ticket token
- * supplied as `?token=` or the `x-android-panel-token` header. Connections are
- * pinged every 15 s and terminated when a pong is missed.
+ * WebSocket frame server on an ephemeral port, bound to 127.0.0.1 unless a
+ * `host` is given. Clients authenticate with a short-lived, single-use random
+ * ticket token supplied as `?token=` or the `x-android-panel-token` header.
+ * Connections are pinged every 15 s and terminated when a pong is missed.
+ *
+ * Every published frame is pushed as it arrives. A connection that cannot keep
+ * up skips frames instead of queueing them, and always receives the newest
+ * frame as soon as it has room again, so a slow client lags by at most one
+ * frame rather than by its backlog.
  */
 export class LocalWsServer {
   private readonly httpServer: Server;
@@ -87,12 +135,16 @@ export class LocalWsServer {
   private readonly heartbeatIntervalMs: number;
   private readonly maxBufferedBytes: number;
   private readonly pingIntervalMs: number;
+  private readonly host: string;
+  private readonly urlHost: string;
   private readonly readyPromise: Promise<number>;
   private readonly cleanupTimer: NodeJS.Timeout;
   private port: number | null = null;
   private closed = false;
 
   constructor(options: LocalWsServerOptions = {}) {
+    this.host = normalizeHost(options.host) ?? DEFAULT_HOST;
+    this.urlHost = formatUrlHost(normalizeHost(options.publicHost) ?? defaultPublicHost(this.host));
     this.ticketTtlMs =
       typeof options.ticketTtlMs === "number" && options.ticketTtlMs > 0 ? options.ticketTtlMs : DEFAULT_TICKET_TTL_MS;
     this.heartbeatIntervalMs =
@@ -142,7 +194,7 @@ export class LocalWsServer {
     });
     // Prevent unhandled rejection warnings if the server fails before issueTicket is called.
     void this.readyPromise.catch(() => {});
-    this.httpServer.listen(0, "127.0.0.1");
+    this.httpServer.listen(0, this.host);
     this.httpServer.on("error", () => {});
 
     this.cleanupTimer = setInterval(() => {
@@ -170,7 +222,12 @@ export class LocalWsServer {
       hub: opts.hub,
       expiresAt,
     });
-    return { url: `ws://127.0.0.1:${port}/?token=${token}`, token, expiresAt };
+    return { url: `ws://${this.urlHost}:${port}/?token=${token}`, token, expiresAt };
+  }
+
+  /** The interface this server listens on (`127.0.0.1` unless configured otherwise). */
+  getHost(): string {
+    return this.host;
   }
 
   revokeSession(sessionID: string): void {
@@ -305,6 +362,8 @@ export class LocalWsServer {
       unsubscribe: () => {},
       heartbeatTimer: null,
       pingTimer: null,
+      lastSentSeq: 0,
+      catchUpTimer: null,
       alive: true,
       cleanup: () => {},
       closeSocket: () => {},
@@ -321,6 +380,10 @@ export class LocalWsServer {
       if (record.heartbeatTimer) {
         clearInterval(record.heartbeatTimer);
         record.heartbeatTimer = null;
+      }
+      if (record.catchUpTimer) {
+        clearTimeout(record.catchUpTimer);
+        record.catchUpTimer = null;
       }
       if (record.pingTimer) {
         clearInterval(record.pingTimer);
@@ -351,26 +414,44 @@ export class LocalWsServer {
     this.connections.add(record);
     this.acquireViewer(ticket.hub, ticket.viewerId);
 
-    record.unsubscribe = ticket.hub.subscribeFrames((frame) => {
-      if (record.closed) return;
-      if (ws.readyState !== WebSocket.OPEN) return;
-      if (ws.bufferedAmount > this.maxBufferedBytes) return;
-      this.sendInitFromFrame(record, frame);
+    /** Writes one frame unless the socket is congested. Returns false when it was skipped. */
+    const sendFrame = (frame: EncodedFrame, withInit: boolean): boolean => {
+      if (ws.bufferedAmount > this.maxBufferedBytes) return false;
+      if (withInit) this.sendInitFromFrame(record, frame);
       try {
         ws.send(frame.bytes, { binary: true });
       } catch {
         // Ignore send errors; close handler cleans up.
       }
+      record.lastSentSeq = frame.seq;
+      return true;
+    };
+    // A skipped frame may be the last one for a long time (the screen stops
+    // changing): without this the client would sit on an outdated picture
+    // until the next change. Deliver the newest frame once there is room.
+    const scheduleCatchUp = () => {
+      if (record.closed || record.catchUpTimer) return;
+      record.catchUpTimer = setTimeout(() => {
+        record.catchUpTimer = null;
+        if (record.closed || ws.readyState !== WebSocket.OPEN) return;
+        const newest = ticket.hub.getLatestFrame();
+        if (!newest || newest.seq === record.lastSentSeq) return;
+        if (!sendFrame(newest, true)) scheduleCatchUp();
+      }, CATCH_UP_INTERVAL_MS);
+      record.catchUpTimer.unref?.();
+    };
+
+    record.unsubscribe = ticket.hub.subscribeFrames((frame) => {
+      if (record.closed) return;
+      if (ws.readyState !== WebSocket.OPEN) return;
+      if (!sendFrame(frame, true)) scheduleCatchUp();
     });
 
     this.sendInitial(record);
     const latest = ticket.hub.getLatestFrame();
-    if (latest && ws.readyState === WebSocket.OPEN && ws.bufferedAmount <= this.maxBufferedBytes) {
-      try {
-        ws.send(latest.bytes, { binary: true });
-      } catch {
-        // Ignore send errors.
-      }
+    if (latest && ws.readyState === WebSocket.OPEN) {
+      // `sendInitial` just described this frame; no second init message.
+      if (!sendFrame(latest, false)) scheduleCatchUp();
     }
 
     record.heartbeatTimer = setInterval(() => {
