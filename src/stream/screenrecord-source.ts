@@ -227,7 +227,7 @@ const DEFAULT_TIME_LIMIT_SEC = 170;
 const HELP_PROBE_TIMEOUT_MS = 2000;
 const HELP_PROBE_MAX_BYTES = 16_384;
 /** How long the first launch waits for the probe before going ahead with a limited recording. */
-const HELP_PROBE_LAUNCH_WAIT_MS = 250;
+const HELP_PROBE_LAUNCH_WAIT_MS = 750;
 /** `limited` is re-checked now and then: an emulator serial can be reused by a newer system image. */
 const HELP_LIMITED_TTL_MS = 10 * 60_000;
 const HELP_UNKNOWN_TTL_MS = 60_000;
