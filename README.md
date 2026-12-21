@@ -26,9 +26,16 @@
 </p>
 
 <p align="center">
-  <img src="docs/panel-preview.png" width="100%" alt="OpenCode Desktop with the Android panel open. The chat shows the agent installing an APK, reading a UI snapshot, tapping Continue and switching to a foldable layout; the panel mirrors the device with a crash banner, an action filmstrip and a navigation dock.">
+  <img src="docs/demo.gif" width="100%" alt="Live demo: asking OpenCode to open Firefox on a Galaxy Z Fold via the Android panel; the agent attaches wirelessly, launches Firefox, and the side panel mirrors the phone live.">
 </p>
-<p align="center"><sub>Layout preview drawn from the panel's component structure. Illustrative, not a live capture.</sub></p>
+<p align="center"><sub>Live demo — the agent launches Firefox on a Galaxy Z Fold over wireless ADB while the panel mirrors it. <a href="docs/demo.mp4">Watch the 14 s MP4</a>.</sub></p>
+
+<details>
+<summary><b>High-resolution screenshot</b></summary>
+<p align="center">
+  <img src="docs/screenshot-fold.png" width="100%" alt="OpenCode Desktop with the Android panel mirroring a Galaxy Z Fold running Firefox over wireless ADB.">
+</p>
+</details>
 
 **opencode-android-panel** mirrors an emulator or a physical phone in an OpenCode Desktop side panel and gives your agent 15 tools to drive the same screen: install the build, tap through the flow, read the UI tree, catch the crash. It works the same on a local or a remote OpenCode server. Remote frames travel over OpenCode's authenticated RPC, so there are no extra ports to open.
 
