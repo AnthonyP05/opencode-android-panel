@@ -22,8 +22,10 @@ const {
   bytesToBase64Async,
   bytesToUtf8,
   findPngBytes,
+  parseJpegSize,
 } = require("./shared/encoding");
-const { errorCode, errorMessage, makeRpcError, mayHaveExecuted } = require("./rpc");
+const { MpjpegExtractor } = require("./shared/mjpeg");
+const { errorCode, errorDetails, errorMessage, makeRpcError, mayHaveExecuted } = require("./rpc");
 
 /**
  * @typedef {{
@@ -36,6 +38,67 @@ const { errorCode, errorMessage, makeRpcError, mayHaveExecuted } = require("./rp
  *   promise: Promise<{ bytes: Uint8Array, width: number, height: number }>,
  *   kill: () => void,
  * }} CaptureHandle
+ * @typedef {"screenrecord" | "screencap-rgba" | "screencap-png"} LocalStreamBackend
+ * @typedef {{
+ *   kind: "encoded" | "rgba",
+ *   bytes: Uint8Array,
+ *   mime?: string,
+ *   width: number,
+ *   height: number,
+ *   deviceWidth: number,
+ *   deviceHeight: number,
+ *   rotation: number,
+ *   backend: LocalStreamBackend,
+ * }} LocalStreamFrame
+ * @typedef {{
+ *   mode?: string,
+ *   maxWidth?: number,
+ *   fps?: number | (() => number),
+ *   quality?: number,
+ *   rgba?: boolean,
+ *   onFrame: (frame: LocalStreamFrame) => void,
+ *   onError?: (err: unknown, info: { fatal: boolean, backend: LocalStreamBackend }) => void,
+ * }} LocalStreamOptions
+ * @typedef {{
+ *   stop: () => void,
+ *   restart: () => void,
+ *   backend: () => LocalStreamBackend,
+ *   running: () => boolean,
+ * }} LocalStreamHandle
+ * @typedef {{
+ *   displayId: number,
+ *   width: number,
+ *   height: number,
+ *   rotation: Rotation | undefined,
+ *   state: string,
+ *   uniqueId: string,
+ *   density: number,
+ * }} DisplayInfoLine
+ * @typedef {{
+ *   width: number,
+ *   height: number,
+ *   rotation: Rotation | undefined,
+ *   state: string,
+ *   displayId: string,
+ *   density: number,
+ *   viaCmd: boolean,
+ * }} DisplayReading
+ * @typedef {{
+ *   ok: boolean,
+ *   code: number,
+ *   stdout: Uint8Array,
+ *   stderr: string,
+ *   timedOut: boolean,
+ *   killed: boolean,
+ *   error: string,
+ * }} CollectedOutput
+ * @typedef {{
+ *   secure: boolean,
+ *   displayLost: boolean,
+ *   displayIdRejected: boolean,
+ *   timeLimitRejected: boolean,
+ *   unsupported: boolean,
+ * }} ScreenrecordVerdict
  * @typedef {{
  *   bytes: Uint8Array,
  *   width: number,
@@ -65,6 +128,7 @@ const { errorCode, errorMessage, makeRpcError, mayHaveExecuted } = require("./rp
  *   lockSecure?: boolean,
  * }} ScreenStateInfo
  * @typedef {DeviceMetadata & ScreenStateInfo} LocalDeviceMetadata
+ * @typedef {"geometry" | "screen" | "state" | ""} MetadataChange
  */
 
 const PRESET_DIMENSIONS = Object.freeze({
@@ -131,16 +195,146 @@ const BRIDGE_BLOB_CHUNK = 512 * 1024;
 /** Same cap as the server's bridge blob store. */
 const BRIDGE_MAX_BLOB_BYTES = 48 * 1024 * 1024;
 /**
- * The server drops a bridge 20 s after its last heartbeat. Losing the registration
- * within this window of registering means another window (or Desktop) with the same
- * bridge id most likely took it over.
+ * Wait before registering again after the server said it does not know this bridge
+ * (it expired, or the server restarted). Short, with jitter: the server keeps a lost
+ * bridge's device leases for only a few seconds.
  */
-const BRIDGE_DISPLACED_WINDOW_MS = 30000;
-/** Backoff after a displacement: longer than the server's 20 s bridge TTL. */
-const BRIDGE_DISPLACED_BACKOFF_MS = 22000;
-const BRIDGE_DISPLACED_BACKOFF_MAX_MS = 180000;
+const BRIDGE_REREGISTER_MIN_MS = 200;
+const BRIDGE_REREGISTER_MAX_MS = 1000;
+/** Longest wait taken from a `retryAfterMs` hint; the server's bridge TTL is 20 s. */
+const BRIDGE_RETRY_AFTER_MAX_MS = 30000;
+/** Wait after a token mismatch that came without a `retryAfterMs` hint. */
+const BRIDGE_MISMATCH_RETRY_MS = 5000;
+/** The server drops a bridge 20 s after its last heartbeat. */
+const BRIDGE_HEARTBEAT_SECONDS = 5;
+/** No heartbeat request may outlive the interval by much: a stuck one would cost the registration. */
+const BRIDGE_HEARTBEAT_TIMEOUT_MS = 8000;
+/** Bridge commands running at once; commands for one device still run in order. */
+const BRIDGE_MAX_CONCURRENT_COMMANDS = 6;
 /** Extra attempts for a bridge command result after a transient failure. */
 const BRIDGE_RESULT_RETRIES = 3;
+/**
+ * What this bridge supports beyond the base protocol. "input.batch": `key` presses
+ * its key `count` times, `scroll` makes `steps` swipes of `amount` each, and `type`
+ * presses Enter after the text when `commit` is true.
+ */
+const BRIDGE_CAPABILITIES = Object.freeze(["input.batch"]);
+/** `emulator -list-avds` starts the emulator binary; its answer is reused this long. */
+const AVD_LIST_TTL_MS = 60000;
+/** A forced refresh reuses an AVD list this fresh, so a burst of them costs one run. */
+const AVD_LIST_FORCED_TTL_MS = 3000;
+/** How often an active local stream reads the display for a fold, unfold or rotation. */
+const DISPLAY_WATCH_SECONDS = 0.8;
+/** A changed display must read the same again after this long before capture restarts. */
+const DISPLAY_SETTLE_SECONDS = 0.25;
+/** Bit rate asked of the device's H.264 encoder. */
+const SCREENRECORD_BIT_RATE = 4000000;
+/** `screenrecord` ends by itself after 180 s; a recording is replaced a little before that. */
+const SCREENRECORD_TIME_LIMIT_SECONDS = 170;
+/** Recordings that may fail before their first frame, before screencap takes over. */
+const SCREENRECORD_START_ATTEMPTS = 3;
+/**
+ * After this much silence the H.264 stream gets an access unit delimiter, so the
+ * decoder shows the last picture instead of holding it until the screen changes again.
+ */
+const H264_FLUSH_SILENCE_MS = 45;
+/** The silence grows to at most this on a link that pauses in the middle of pictures. */
+const H264_FLUSH_SILENCE_MAX_MS = 400;
+/** After this many delimiters that landed inside a picture, no more are written. */
+const H264_FLUSH_MAX_SPLITS = 4;
+/** An access unit delimiter NAL (type 9) in Annex-B framing. */
+const H264_AUD = Object.freeze([0, 0, 0, 1, 0x09, 0xf0]);
+/** Zero bytes alone decide nothing (Annex-B allows leading zeros); waiting stops after this many. */
+const H264_SNIFF_BYTES = 4096;
+/** How much of the text `screenrecord` printed instead of video is kept. */
+const H264_TEXT_MAX_BYTES = 16384;
+/** Bytes held after a delimiter while they are too few to judge. */
+const H264_HELD_MAX_BYTES = 64;
+/** `screenrecord` printed text, and neither video nor its exit followed within this long. */
+const SCREENRECORD_TEXT_STALL_MS = 2500;
+/** A recording with no picture after this long is given up on. */
+const SCREENRECORD_FIRST_FRAME_MS = 6000;
+/** H.264 handed to ffmpeg with no picture coming back: more than this means it is stuck. */
+const FFMPEG_BACKLOG_MAX_BYTES = 12 * 1024 * 1024;
+/** A stream that fell back from `screenrecord` for a passing reason tries it again after this long. */
+const SCREENRECORD_RETRY_MS = 20000;
+const SCREENRECORD_RETRY_MAX_MS = 120000;
+/** Upper bound for the long side of a stream picture, whatever width was asked for. */
+const MIRROR_MAX_LONG_EDGE = 1600;
+const MIRROR_MIN_EDGE = 240;
+const MIRROR_MAX_ASPECT = 2.5;
+/** A raw screen at or above this size is captured as PNG instead. */
+const RAW_FRAME_MAX_BYTES = 16 * 1024 * 1024;
+/** More `screencap -p` output than this is not a screenshot. */
+const PNG_CAPTURE_MAX_BYTES = 64 * 1024 * 1024;
+/** How long a serial whose `screenrecord` cannot write H.264 is not asked again. */
+const SCREENRECORD_UNSUPPORTED_TTL_MS = 10 * 60 * 1000;
+/** Leading text (a multi-display warning) is looked for in this much raw output. */
+const RAW_HEADER_SEARCH_BYTES = 1024;
+const RAW_MAX_DIMENSION = 16384;
+/** ffmpeg MJPEG quality when the caller names none (2 best to 31 worst). */
+const MJPEG_QUALITY = 5;
+/** How long a new persistent `adb shell` may take to answer its first command. */
+const SHELL_READY_TIMEOUT_MS = 3000;
+/** A persistent shell command with no answer after this long takes the shell down. */
+const SHELL_COMMAND_TIMEOUT_MS = 12000;
+/** A serial whose persistent shell failed uses one-shot commands for this long. */
+const SHELL_RETRY_MS = 30000;
+/** A persistent shell that nothing used for this long is closed. */
+const SHELL_IDLE_MS = 180000;
+/** Start of the line a persistent shell prints after every command. */
+const SHELL_MARK = "__APS";
+/** That line: the command's number, then its exit status. */
+const SHELL_MARK_RE = /^__APS_(\d+)_(-?\d+)\s*$/;
+/** Code of the error for a command that never reached the device shell. */
+const SHELL_NOT_SENT = "SHELL_NOT_SENT";
+/** `Exited` can come before the last output; an incomplete capture waits this long for the rest. */
+const EXIT_DRAIN_MS = 150;
+/** Start of the lines that separate a probe script's sections. */
+const PROBE_MARK = "__APM_";
+/** The lines of `dumpsys display` a probe reads; the rest (tens of kilobytes) stays on the device. */
+const DUMPSYS_DISPLAY_PICK =
+  "dumpsys display 2>/dev/null | grep -E 'mOverrideDisplayInfo=|DisplayDeviceInfo[{]|mCurrentOrientation|SurfaceOrientation'";
+/**
+ * Joins probe commands into one device shell script. Each `[name, command]` becomes
+ * a section that starts at an `__APM_<name>__` line; the bare `echo` before a marker
+ * ends a last line that came without a line feed. Only single quotes appear, so no
+ * host has to escape anything to pass the script as one argument.
+ * @param {Array<[string, string]>} parts
+ * @returns {string}
+ */
+function probeScript(parts) {
+  const lines = [];
+  for (const [name, command] of parts) lines.push(`echo; echo ${PROBE_MARK}${name}__`, command);
+  lines.push(`echo; echo ${PROBE_MARK}end__`);
+  return lines.join("; ");
+}
+/**
+ * Everything a full probe reads, in one `adb shell` call instead of nine. The quick
+ * commands come first, so a slow `dumpsys` costs only its own section.
+ */
+const FULL_PROBE_SCRIPT = probeScript([
+  ["size", "wm size"],
+  ["density", "wm density"],
+  ["rel", "getprop ro.build.version.release"],
+  ["sdk", "getprop ro.build.version.sdk"],
+  ["abi", "getprop ro.product.cpu.abi"],
+  ["model", "getprop ro.product.model"],
+  ["maker", "getprop ro.product.manufacturer"],
+  ["urot", "settings get system user_rotation"],
+  ["displays", "cmd display get-displays 2>&1"],
+  ["dumpsys", DUMPSYS_DISPLAY_PICK],
+  ["window", "dumpsys window displays 2>/dev/null | grep -E 'mDisplayId=|mRotation=|cur='"],
+  ["policy", "dumpsys window policy 2>/dev/null"],
+  ["rec", "screenrecord --help 2>&1"],
+]);
+/** The display alone, on a device whose `cmd display get-displays` answers (Android 13 and later). */
+const DISPLAY_PROBE_SCRIPT = probeScript([["displays", "cmd display get-displays 2>&1"]]);
+/** The display alone, on any device. */
+const DISPLAY_PROBE_FALLBACK_SCRIPT = probeScript([
+  ["displays", "cmd display get-displays 2>&1"],
+  ["dumpsys", DUMPSYS_DISPLAY_PICK],
+]);
 /** A missing adb is looked for again at most this often without a forced refresh. */
 const TOOL_REPROBE_MS = 10000;
 /** Screen power and keyguard state are re-read at most this often per device. */
@@ -291,21 +485,36 @@ function statusOf(err) {
 }
 
 /**
- * The bridge token is no longer accepted (or the bridge RPC is gone).
+ * Why the server refused this bridge's credentials, or "" when `err` is no such
+ * refusal. "unknown_bridge": the server holds no registration under this id (it
+ * expired, or the server restarted), and registering again is the fix.
+ * "token_mismatch": the id is registered to another holder. A plain HTTP 401, 403 or
+ * 404 is neither: it says nothing about the bridge token, which is therefore kept.
  * @param {unknown} err
- * @returns {boolean}
+ * @returns {"unknown_bridge" | "token_mismatch" | ""}
  */
-function isBridgeAuthError(err) {
+function bridgeAuthFailure(err) {
   const code = errorCode(err);
-  const status = statusOf(err);
-  return (
-    code === "BRIDGE_UNAUTHORIZED" ||
-    code === "UNAUTHORIZED" ||
-    code === "FORBIDDEN" ||
-    status === 401 ||
-    status === 403 ||
-    status === 404
-  );
+  if (code === "BRIDGE_UNKNOWN") return "unknown_bridge";
+  if (code !== "BRIDGE_UNAUTHORIZED") return "";
+  const details = errorDetails(err);
+  const reason = details && typeof details.reason === "string" ? details.reason : "";
+  if (reason === "unknown_bridge" || reason === "token_mismatch") return reason;
+  // An older server names no reason. A `retryAfterMs` hint means a live registration
+  // under another token; without one, registering again settles which it was.
+  if (details && typeof details.retryAfterMs === "number") return "token_mismatch";
+  return "unknown_bridge";
+}
+
+/**
+ * The server's hint for when to try again, in milliseconds, or 0.
+ * @param {unknown} err
+ * @returns {number}
+ */
+function retryAfterHint(err) {
+  const details = errorDetails(err);
+  const value = details ? details.retryAfterMs : undefined;
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
 /**
@@ -1045,6 +1254,827 @@ function bridgeShellRejection(command, args) {
 }
 
 /**
+ * @param {unknown} value
+ * @returns {Rotation | undefined}
+ */
+function toRotation(value) {
+  const n = Number.parseInt(String(value === undefined || value === null ? "" : value).trim(), 10);
+  return n === 0 || n === 1 || n === 2 || n === 3 ? n : undefined;
+}
+
+/**
+ * Reads one `DisplayInfo{...}` text, as `cmd display get-displays` and
+ * `dumpsys display` print it. `real W x H` is the logical size in the current
+ * rotation, size override included. Null when the text names no display id.
+ * @param {string} line
+ * @returns {DisplayInfoLine | null}
+ */
+function parseDisplayInfoLine(line) {
+  const at = line.indexOf("DisplayInfo{");
+  if (at < 0) return null;
+  const body = line.slice(at);
+  // Some releases print a stray quote after the id (`displayId 0"`); the digits suffice.
+  const id = /\bdisplayId (\d+)/.exec(body);
+  if (!id) return null;
+  const real = /\breal (\d+) x (\d+)/.exec(body);
+  const rotation = /,\s*rotation ([0-3])\b/.exec(body);
+  const state = /,\s*state ([A-Z_]+)/.exec(body);
+  const unique = /\buniqueId\s*=?\s*"local:(\d{1,24})"/.exec(body);
+  const density = /,\s*density (\d+)\b/.exec(body);
+  return {
+    displayId: Number(id[1]),
+    width: real ? Number(real[1]) : 0,
+    height: real ? Number(real[2]) : 0,
+    rotation: rotation ? toRotation(rotation[1]) : undefined,
+    state: state ? state[1] : "",
+    uniqueId: unique ? unique[1] : "",
+    density: density ? Number(density[1]) : 0,
+  };
+}
+
+/**
+ * The default display in `cmd display get-displays` output (Android 13 and later),
+ * or null when the command is not there or printed something else.
+ * @param {string} text
+ * @returns {DisplayInfoLine | null}
+ */
+function parseGetDisplays(text) {
+  for (const line of String(text || "").split(/\r?\n/)) {
+    if (!line.includes("DisplayInfo{")) continue;
+    const info = parseDisplayInfoLine(line);
+    if (info && info.displayId === 0) return info;
+  }
+  return null;
+}
+
+/**
+ * The default display in `dumpsys display` output: its `mOverrideDisplayInfo` (what
+ * apps see now), never `mBaseDisplayInfo`, which describes the panel at rest and
+ * always says rotation 0. `activeId` is the physical display behind it: the one a
+ * `DisplayInfo` names, else the only `DisplayDeviceInfo` that is on.
+ * @param {string} text
+ * @returns {{ info: DisplayInfoLine | null, activeId: string, rotation: Rotation | undefined }}
+ */
+function parseDumpsysDisplay(text) {
+  const source = String(text || "");
+  /** @type {DisplayInfoLine | null} */
+  let override = null;
+  /** @type {DisplayInfoLine | null} */
+  let other = null;
+  /** @type {Set<string>} */
+  const devicesOn = new Set();
+  for (const line of source.split(/\r?\n/)) {
+    if (line.includes("DisplayDeviceInfo{")) {
+      const id = /\buniqueId\s*=?\s*"local:(\d{1,24})"/.exec(line);
+      if (id && /\bstate ON\b/.test(line)) devicesOn.add(id[1]);
+      continue;
+    }
+    if (!line.includes("DisplayInfo{")) continue;
+    const info = parseDisplayInfoLine(line);
+    if (!info || info.displayId !== 0) continue;
+    if (line.includes("mOverrideDisplayInfo=")) {
+      if (!override) override = info;
+    } else if (!line.includes("mBaseDisplayInfo=") && !other) {
+      other = info;
+    }
+  }
+  const info = override || other;
+  let rotation = info ? info.rotation : undefined;
+  if (rotation === undefined) {
+    const legacy =
+      /\bmCurrentOrientation\s*[=:]\s*([0-3])\b/.exec(source) || /\bSurfaceOrientation:\s*([0-3])\b/.exec(source);
+    if (legacy) rotation = toRotation(legacy[1]);
+  }
+  let activeId = info ? info.uniqueId : "";
+  if (!activeId && devicesOn.size === 1) activeId = Array.from(devicesOn)[0];
+  return { info, activeId, rotation };
+}
+
+/**
+ * The default display in `dumpsys window displays`: `mRotation=` and `cur=WxH` of
+ * the `Display: mDisplayId=0` block. Task snapshot lines are skipped: their rotation
+ * is the one the snapshot was taken in, not the current one.
+ * @param {string} text
+ * @returns {{ rotation: Rotation | undefined, width: number, height: number }}
+ */
+function parseWindowDisplays(text) {
+  /** @type {Rotation | undefined} */
+  let rotation;
+  let width = 0;
+  let height = 0;
+  // Until a display header appears, lines count for the default display.
+  let inDefault = true;
+  for (const line of String(text || "").split(/\r?\n/)) {
+    const header = /^\s*Display: mDisplayId=(\d+)/.exec(line);
+    if (header) {
+      inDefault = header[1] === "0";
+      continue;
+    }
+    if (!inDefault || line.includes("TaskSnapshot")) continue;
+    if (rotation === undefined) {
+      const m = /(?:^|[\s,{])mRotation=([0-3])\b/.exec(line);
+      if (m) rotation = toRotation(m[1]);
+    }
+    if (width === 0) {
+      const cur = /\bcur=(\d+)x(\d+)\b/.exec(line);
+      if (cur) {
+        width = Number(cur[1]);
+        height = Number(cur[2]);
+      }
+    }
+  }
+  return { rotation, width, height };
+}
+
+/**
+ * Splits a probe script's output at its `__APM_<name>__` lines. `complete` says the
+ * end marker was reached. A script cut short (a command hung until the timeout) still
+ * yields every section that a later marker closed; the one it stopped in is dropped,
+ * because it may be only half there.
+ * @param {string} text
+ * @returns {{ sections: Record<string, string>, complete: boolean }}
+ */
+function splitProbeSections(text) {
+  /** @type {Record<string, string>} */
+  const sections = {};
+  let name = "";
+  /** @type {string[]} */
+  let body = [];
+  for (const raw of String(text || "").split(/\r?\n/)) {
+    const mark = raw.startsWith(PROBE_MARK) ? /^__APM_([a-z]+)__\s*$/.exec(raw) : null;
+    if (!mark) {
+      if (name) body.push(raw);
+      continue;
+    }
+    if (name) sections[name] = body.join("\n");
+    if (mark[1] === "end") return { sections, complete: true };
+    name = mark[1];
+    body = [];
+  }
+  return { sections, complete: false };
+}
+
+/**
+ * Maps a display power state (`state ON`) to the panel's screen states.
+ * @param {string} state
+ * @returns {LocalScreenState | undefined}
+ */
+function screenStateOfDisplay(state) {
+  switch (state) {
+    case "ON":
+    case "VR":
+    case "ON_SUSPEND":
+      return "on";
+    case "OFF":
+      return "off";
+    case "DOZE":
+    case "DOZE_SUSPEND":
+      return "doze";
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * @param {number} value
+ * @returns {number}
+ */
+function evenRound(value) {
+  return Math.round(value / 2) * 2;
+}
+
+/**
+ * The even stream size for a display, keyed on its SHORT side, so a device keeps the
+ * same pixel density in portrait and landscape and across a fold. (Keyed on width, a
+ * landscape phone would shrink to about 540x244.) `targetShortEdge` is the configured
+ * stream width. The long side follows the display's aspect ratio but stays within
+ * 2.5 times the short side and 1600 pixels; past that both sides shrink together.
+ * The display is never enlarged, and neither side goes below 240. This is the server's
+ * `computeMirrorSizeForDisplay`, so both capture paths give the same picture.
+ * @param {number} deviceWidth
+ * @param {number} deviceHeight
+ * @param {number} targetShortEdge
+ * @returns {{ width: number, height: number }}
+ */
+function mirrorSize(deviceWidth, deviceHeight, targetShortEdge) {
+  const dw = Number.isFinite(deviceWidth) && deviceWidth > 0 ? deviceWidth : 1080;
+  const dh = Number.isFinite(deviceHeight) && deviceHeight > 0 ? deviceHeight : 1920;
+  const target = Number.isFinite(targetShortEdge) && targetShortEdge > 0 ? targetShortEdge : 540;
+  const shortDevice = Math.min(dw, dh);
+  const longDevice = Math.max(dw, dh);
+  const maxLong = Math.max(MIRROR_MIN_EDGE, Math.min(target * MIRROR_MAX_ASPECT, MIRROR_MAX_LONG_EDGE));
+  let scale = Math.min(1, target / shortDevice);
+  if (longDevice * scale > maxLong) scale = maxLong / longDevice;
+  const shortEdge = Math.max(MIRROR_MIN_EDGE, evenRound(shortDevice * scale));
+  // Rounding must never push the long side back over its cap.
+  const longEdge = Math.max(
+    MIRROR_MIN_EDGE,
+    Math.min(Math.floor(maxLong / 2) * 2, evenRound(longDevice * scale)),
+  );
+  return dw <= dh ? { width: shortEdge, height: longEdge } : { width: longEdge, height: shortEdge };
+}
+
+/**
+ * Rounds a `screenrecord --size` down to multiples of 16: hardware encoders refuse
+ * or stall on other sizes.
+ * @param {number} width
+ * @param {number} height
+ * @returns {{ width: number, height: number }}
+ */
+function alignScreenrecordSize(width, height) {
+  /** @param {number} value */
+  const align = (value) => {
+    const v = Number.isFinite(value) && value > 0 ? Math.floor(value) : 16;
+    return Math.max(16, Math.floor(v / 16) * 16);
+  };
+  return { width: align(width), height: align(height) };
+}
+
+/**
+ * `screenrecord` fits the display into the video size, keeping the display's aspect
+ * ratio and centring it. Returns the even rectangle the screen occupies inside a
+ * `videoWidth` x `videoHeight` picture, or null when there are no bars worth cropping.
+ * @param {number} videoWidth
+ * @param {number} videoHeight
+ * @param {number} displayWidth
+ * @param {number} displayHeight
+ * @returns {{ width: number, height: number, x: number, y: number } | null}
+ */
+function screenrecordContentRect(videoWidth, videoHeight, displayWidth, displayHeight) {
+  if (![videoWidth, videoHeight, displayWidth, displayHeight].every((v) => Number.isFinite(v) && v > 0)) {
+    return null;
+  }
+  const aspect = displayHeight / displayWidth;
+  let outWidth = videoWidth;
+  let outHeight = Math.floor(videoWidth * aspect);
+  if (videoHeight <= outHeight) {
+    outHeight = videoHeight;
+    outWidth = Math.floor(videoHeight / aspect);
+  }
+  outWidth = Math.max(2, Math.floor(outWidth / 2) * 2);
+  outHeight = Math.max(2, Math.floor(outHeight / 2) * 2);
+  if (outWidth >= videoWidth - 1 && outHeight >= videoHeight - 1) return null;
+  return {
+    width: outWidth,
+    height: outHeight,
+    x: Math.floor((videoWidth - outWidth) / 4) * 2,
+    y: Math.floor((videoHeight - outHeight) / 4) * 2,
+  };
+}
+
+/**
+ * `adb` arguments that write an H.264 Annex-B recording of the screen to stdout.
+ * @param {string} serial
+ * @param {{ displayId?: string, width?: number, height?: number, timeLimit: number }} opts
+ * @returns {string[]}
+ */
+function buildScreenrecordArgs(serial, opts) {
+  const args = ["-s", serial, "exec-out", "screenrecord", "--output-format=h264"];
+  if (opts.displayId && /^\d{1,24}$/.test(opts.displayId)) args.push("--display-id", opts.displayId);
+  if (opts.width && opts.height) args.push("--size", `${opts.width}x${opts.height}`);
+  args.push("--bit-rate", String(SCREENRECORD_BIT_RATE), "--time-limit", String(opts.timeLimit), "-");
+  return args;
+}
+
+/**
+ * ffmpeg arguments that decode H.264 on stdin and write one multipart JPEG per
+ * picture to stdout, with nothing held back: one thread on each side (frame threads
+ * delay output by several pictures), no stream probing to speak of, and a flush
+ * after every packet. There is deliberately no `-fflags nobuffer`, which drops the
+ * probed parameter sets of a raw H.264 stream, and no `fps` filter, which waits for a
+ * second picture that a still screen never sends.
+ * @param {{ width: number, quality: number, crop?: { width: number, height: number, x: number, y: number } | null }} opts
+ * @returns {string[]}
+ */
+function buildH264ToMjpegArgs(opts) {
+  const width = Math.max(2, evenRound(Number.isFinite(opts.width) && opts.width > 0 ? opts.width : 540));
+  const quality = Math.round(clampNumber(Number.isFinite(opts.quality) ? opts.quality : MJPEG_QUALITY, 2, 31));
+  const crop = opts.crop;
+  const cropFilter = crop ? `crop=${crop.width}:${crop.height}:${crop.x}:${crop.y},` : "";
+  return [
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-flags",
+    "low_delay",
+    "-threads",
+    "1",
+    "-probesize",
+    "4096",
+    "-analyzeduration",
+    "0",
+    "-f",
+    "h264",
+    "-i",
+    "pipe:0",
+    "-an",
+    "-vf",
+    `${cropFilter}scale=${width}:-2:flags=fast_bilinear`,
+    "-c:v",
+    "mjpeg",
+    "-threads",
+    "1",
+    "-q:v",
+    String(quality),
+    "-flush_packets",
+    "1",
+    "-f",
+    "mpjpeg",
+    "pipe:1",
+  ];
+}
+
+/**
+ * @param {Uint8Array} a
+ * @param {Uint8Array} b
+ * @returns {Uint8Array}
+ */
+function joinBytes(a, b) {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
+/**
+ * Offset of the first three-byte Annex-B start code (`00 00 01`) at or after `from`,
+ * or -1. The NAL header is the byte at the returned offset plus 3.
+ * @param {Uint8Array} bytes
+ * @param {number} from
+ * @returns {number}
+ */
+function findStartCode(bytes, from) {
+  let i = bytes.indexOf(1, Math.max(0, from) + 2);
+  while (i >= 0) {
+    if (bytes[i - 1] === 0 && bytes[i - 2] === 0) return i - 2;
+    i = bytes.indexOf(1, i + 1);
+  }
+  return -1;
+}
+
+/**
+ * Looks at the first bytes of a stream: "video" when they are an Annex-B start code
+ * (two or more zero bytes, then 0x01), "text" when they cannot be one, and
+ * "undecided" while only zero bytes (or nothing) have arrived.
+ * @param {Uint8Array} head
+ * @returns {"video" | "text" | "undecided"}
+ */
+function sniffAnnexB(head) {
+  let zeros = 0;
+  while (zeros < head.length && head[zeros] === 0) zeros += 1;
+  if (zeros === head.length) return "undecided";
+  return head[zeros] === 1 && zeros >= 2 ? "video" : "text";
+}
+
+/**
+ * Judges the bytes that follow an injected access unit delimiter. "start": they open
+ * a new picture, which means a start code, and if a slice follows it, the first slice
+ * of its picture. "split": the delimiter landed inside a NAL unit or between two
+ * slices of one picture, and the decoder's pictures are damaged until the next key
+ * frame. "undecided": too few bytes to tell.
+ * @param {Uint8Array} data
+ * @returns {"start" | "split" | "undecided"}
+ */
+function sniffPictureStart(data) {
+  let zeros = 0;
+  while (zeros < data.length && data[zeros] === 0) zeros += 1;
+  if (zeros === data.length) return "undecided";
+  if (data[zeros] !== 1 || zeros < 2) return "split";
+  const header = zeros + 1;
+  if (header >= data.length) return "undecided";
+  const type = data[header] & 0x1f;
+  if (type !== 1 && type !== 5) return "start";
+  if (header + 1 >= data.length) return "undecided";
+  // `first_mb_in_slice` is Exp-Golomb coded, and its zero is a single 1 bit.
+  return (data[header + 1] & 0x80) !== 0 ? "start" : "split";
+}
+
+/**
+ * Offset of the first four-byte start code followed by a NAL header that can open a
+ * recording or follow a text preamble (a slice, SEI, parameter set or delimiter), at
+ * or after `from`, or -1.
+ * @param {Uint8Array} bytes
+ * @param {number} from
+ * @returns {number}
+ */
+function findVideoStart(bytes, from) {
+  let pos = Math.max(0, from);
+  for (;;) {
+    const at = findStartCode(bytes, pos);
+    if (at < 0 || at + 3 >= bytes.length) return -1;
+    if (at > 0 && bytes[at - 1] === 0) {
+      const header = bytes[at + 3];
+      const type = header & 0x1f;
+      if ((header & 0x80) === 0 && (type === 1 || (type >= 5 && type <= 9))) return at - 1;
+    }
+    pos = at + 1;
+  }
+}
+
+/**
+ * Forwards `screenrecord`'s H.264 Annex-B output to a decoder.
+ *
+ * - It reads the head first. `adb exec-out` merges the device's stderr into stdout,
+ *   so a recording that fails sends text where video was expected. Text is kept for
+ *   `classifyScreenrecordOutput` and never reaches the decoder; a text preamble
+ *   followed by a real stream is skipped.
+ * - It flushes after silence. A decoder shows a picture only when the next one
+ *   starts, so the last picture before the screen stops changing would wait for the
+ *   next change. Once the device has been quiet for `flushIdleMs` with a picture
+ *   outstanding, an access unit delimiter is written, which starts "the next one".
+ * - It notices a bad flush. Bytes that do not open a new picture after a delimiter
+ *   mean it landed inside one; nothing more is forwarded and `onSplit` is called.
+ */
+class H264Relay {
+  /**
+   * @param {{
+   *   write: (bytes: Uint8Array) => void,
+   *   flushIdleMs: number,
+   *   now: () => number,
+   *   schedule: (ms: number, fn: () => void) => (() => void),
+   *   onVideo?: (bytes: number, pictures: number) => void,
+   *   onText?: () => void,
+   *   onSplit?: () => void,
+   * }} opts
+   */
+  constructor(opts) {
+    this.opts = opts;
+    /** Silence before a delimiter is written, in milliseconds; 0 never writes one. */
+    this.flushIdleMs =
+      typeof opts.flushIdleMs === "number" && Number.isFinite(opts.flushIdleMs) && opts.flushIdleMs > 0
+        ? Math.round(opts.flushIdleMs)
+        : 0;
+    /** @type {"undecided" | "video" | "text"} */
+    this.mode = "undecided";
+    /** @type {Uint8Array | null} */
+    this.pendingHead = null;
+    /** @type {Uint8Array} */
+    this.textBytes = new Uint8Array(0);
+    /** Video bytes forwarded, delimiters excluded. */
+    this.videoBytes = 0;
+    /** Slice NAL units seen. */
+    this.pictures = 0;
+    /** Delimiters written. */
+    this.flushes = 0;
+    /** The last bytes forwarded (up to 3), so a start code cut by a chunk edge is found. @type {Uint8Array} */
+    this.carry = new Uint8Array(0);
+    this.sliceSinceFlush = false;
+    this.flushedThisSilence = false;
+    this.expectStart = false;
+    /** @type {Uint8Array | null} */
+    this.held = null;
+    this.lastDataAt = 0;
+    /** @type {(() => void) | null} */
+    this.cancelTimer = null;
+    this.closed = false;
+    this.split = false;
+  }
+
+  /** Everything that was not video: the error text, or the preamble before the stream. */
+  get text() {
+    let bytes = this.textBytes;
+    if (this.pendingHead && this.mode !== "video") bytes = joinBytes(bytes, this.pendingHead);
+    return bytes.length === 0 ? "" : bytesToUtf8(bytes).replace(/\u0000+/g, "");
+  }
+
+  /**
+   * @param {Uint8Array} chunk
+   */
+  push(chunk) {
+    if (this.closed || this.split || !chunk || chunk.length === 0) return;
+    if (this.mode === "video") {
+      this.pushVideo(chunk);
+      return;
+    }
+    if (this.mode === "text") {
+      this.pushText(chunk);
+      return;
+    }
+    const head = this.pendingHead ? joinBytes(this.pendingHead, chunk) : chunk;
+    const verdict = sniffAnnexB(head);
+    if (verdict === "undecided" && head.length < H264_SNIFF_BYTES) {
+      this.pendingHead = head === chunk ? chunk.slice() : head;
+      return;
+    }
+    this.pendingHead = null;
+    if (verdict === "video") {
+      this.mode = "video";
+      this.pushVideo(head);
+      return;
+    }
+    this.mode = "text";
+    this.notify(this.opts.onText);
+    this.pushText(head);
+  }
+
+  /** Stops the timer; nothing is forwarded afterwards. */
+  close() {
+    this.closed = true;
+    this.held = null;
+    this.clearTimer();
+  }
+
+  /**
+   * @param {(() => void) | undefined} fn
+   */
+  notify(fn) {
+    if (!fn) return;
+    try {
+      fn();
+    } catch {
+      // a listener's error must not stop the relay
+    }
+  }
+
+  /**
+   * @param {Uint8Array} chunk
+   */
+  pushText(chunk) {
+    const previous = this.textBytes.length;
+    let buf = previous > 0 ? joinBytes(this.textBytes, chunk) : chunk;
+    // The real stream may still begin after a text preamble (a linker warning, say).
+    const start = findVideoStart(buf, previous - 4);
+    if (start >= 0) {
+      this.textBytes = buf.slice(0, start);
+      this.mode = "video";
+      this.pushVideo(buf.subarray(start));
+      return;
+    }
+    if (buf.length > H264_TEXT_MAX_BYTES) buf = buf.subarray(buf.length - H264_TEXT_MAX_BYTES);
+    this.textBytes = buf.slice();
+  }
+
+  /**
+   * @param {Uint8Array} input
+   */
+  pushVideo(input) {
+    let chunk = input;
+    if (this.expectStart) {
+      const data = this.held ? joinBytes(this.held, chunk) : chunk;
+      const verdict = sniffPictureStart(data);
+      if (verdict === "undecided" && data.length < H264_HELD_MAX_BYTES) {
+        this.held = data === chunk ? chunk.slice() : data;
+        return;
+      }
+      this.held = null;
+      this.expectStart = false;
+      if (verdict === "split") {
+        this.split = true;
+        this.clearTimer();
+        this.notify(this.opts.onSplit);
+        return;
+      }
+      chunk = data;
+    }
+    this.flushedThisSilence = false;
+    const pictures = this.scanPictures(chunk);
+    this.videoBytes += chunk.length;
+    if (this.opts.onVideo) {
+      try {
+        this.opts.onVideo(chunk.length, pictures);
+      } catch {
+        // a listener's error must not stop the relay
+      }
+    }
+    this.opts.write(chunk);
+    this.armTimer();
+  }
+
+  /**
+   * Counts the slice NAL units (types 1 and 5) whose header byte lies in `chunk`.
+   * @param {Uint8Array} chunk
+   * @returns {number}
+   */
+  scanPictures(chunk) {
+    let found = 0;
+    const carry = this.carry;
+    if (carry.length > 0) {
+      // Start codes that straddle the previous chunk and this one.
+      const joint = joinBytes(carry, chunk.subarray(0, 3));
+      let pos = 0;
+      for (;;) {
+        const at = findStartCode(joint, pos);
+        if (at < 0 || at >= carry.length || at + 3 >= joint.length) break;
+        const type = joint[at + 3] & 0x1f;
+        if (type === 1 || type === 5) found += 1;
+        pos = at + 1;
+      }
+    }
+    let pos = 0;
+    for (;;) {
+      const at = findStartCode(chunk, pos);
+      if (at < 0 || at + 3 >= chunk.length) break;
+      const type = chunk[at + 3] & 0x1f;
+      if (type === 1 || type === 5) found += 1;
+      pos = at + 3;
+    }
+    if (chunk.length >= 3) {
+      this.carry = chunk.slice(chunk.length - 3);
+    } else {
+      const merged = joinBytes(carry, chunk);
+      this.carry = merged.slice(Math.max(0, merged.length - 3));
+    }
+    if (found > 0) {
+      this.pictures += found;
+      this.sliceSinceFlush = true;
+    }
+    return found;
+  }
+
+  armTimer() {
+    if (this.flushIdleMs <= 0 || this.closed || this.split) return;
+    // Nothing waits in the decoder unless a picture arrived since the last delimiter.
+    if (!this.sliceSinceFlush) return;
+    this.lastDataAt = this.opts.now();
+    if (!this.cancelTimer) this.startTimer(this.flushIdleMs);
+  }
+
+  /**
+   * @param {number} ms
+   */
+  startTimer(ms) {
+    this.cancelTimer = this.opts.schedule(ms, () => {
+      this.cancelTimer = null;
+      this.onIdle();
+    });
+  }
+
+  clearTimer() {
+    const cancel = this.cancelTimer;
+    this.cancelTimer = null;
+    if (cancel) cancel();
+  }
+
+  onIdle() {
+    if (this.closed || this.split || this.mode !== "video") return;
+    if (!this.sliceSinceFlush || this.flushedThisSilence) return;
+    // One timer serves every chunk: when more data came since it was set, wait out the rest.
+    const quiet = this.opts.now() - this.lastDataAt;
+    if (quiet < this.flushIdleMs - 1) {
+      this.startTimer(this.flushIdleMs - quiet);
+      return;
+    }
+    this.sliceSinceFlush = false;
+    this.flushedThisSilence = true;
+    this.expectStart = true;
+    this.carry = new Uint8Array(0);
+    this.flushes += 1;
+    this.opts.write(new Uint8Array(H264_AUD));
+  }
+}
+
+const SCREENRECORD_SECURE_PATTERNS = [
+  /FLAG_SECURE/i,
+  /secure\s+(?:display|surface|screen|layer|content)/i,
+  /(?:display|surface|screen|content)\s+(?:is\s+)?secure/i,
+  /isSecure/i,
+  /not\s+allowed\s+to\s+capture\s+secure/i,
+];
+
+/**
+ * `screenrecord` messages that mean the display it was told to record is not there
+ * (any more): a panel that is powered down has no layer stack, and a stale or foreign
+ * id is refused outright.
+ */
+const SCREENRECORD_DISPLAY_LOST_PATTERNS = [
+  /\bUNASSIGNED_LAYER_STACK\b/i,
+  /\bINVALID_LAYER_STACK\b/i,
+  /invalid\s+physical\s+display\s+id/i,
+  /\bERROR:\s*no\s+display\b/i,
+  /unable\s+to\s+get\s+display\s+(?:state|config|characteristics|info)/i,
+];
+
+const SCREENRECORD_UNKNOWN_OPTION_RE = /(?:unknown|unrecognized|unrecognised|illegal|invalid)\s+option\b[^\r\n]*/i;
+const SCREENRECORD_TIME_LIMIT_RE = /time\s+limit\s+-?\d+\s*s?\s+outside\s+acceptable\s+range/i;
+
+/**
+ * Sorts the text `screenrecord` printed instead of (or before) video. The verdicts
+ * match the server's `classifyScreenrecordOutput`, so both capture paths retry alike.
+ * - `secure`: the content is protected (FLAG_SECURE); no option change helps.
+ * - `displayLost`: the named display is gone or powered down, as after a fold.
+ * - `displayIdRejected`: this build has no `--display-id` (before Android 10): it
+ *   names that option, or rejects an option without naming another one.
+ * - `timeLimitRejected`: `--time-limit 0` is outside the range this build accepts.
+ * - `unsupported`: there is no `screenrecord`, or it cannot write raw H.264.
+ * @param {string} text
+ * @returns {ScreenrecordVerdict}
+ */
+function classifyScreenrecordOutput(text) {
+  const value = typeof text === "string" ? text : "";
+  const found = SCREENRECORD_UNKNOWN_OPTION_RE.exec(value);
+  const option = found ? found[0] : "";
+  const namesOtherOption = /\b(?:size|bit-rate|time-limit|output-format|rotate|verbose)\b/i.test(option);
+  return {
+    secure: SCREENRECORD_SECURE_PATTERNS.some((re) => re.test(value)),
+    displayLost: SCREENRECORD_DISPLAY_LOST_PATTERNS.some((re) => re.test(value)),
+    displayIdRejected: option !== "" && (/display-id/i.test(option) || !namesOtherOption),
+    timeLimitRejected: SCREENRECORD_TIME_LIMIT_RE.test(value),
+    unsupported:
+      (option !== "" && /output-format/i.test(option)) ||
+      /screenrecord[^\r\n]*(?:not found|inaccessible|No such file|Permission denied)/i.test(value),
+  };
+}
+
+/**
+ * Whether `screenrecord --help` says `--time-limit 0` removes the three-minute limit.
+ * The sentence wraps across lines, so whitespace is normalised first. Undefined when
+ * the text is no `screenrecord` usage message at all.
+ * @param {string} text
+ * @returns {boolean | undefined}
+ */
+function parseScreenrecordHelp(text) {
+  if (typeof text !== "string" || text.length === 0) return undefined;
+  const normalized = text.replace(/\s+/g, " ");
+  if (!/--time-limit\b/i.test(normalized)) return undefined;
+  return /set\s+to\s+0\s+to\s+remove\s+the\s+time\s+limit/i.test(normalized);
+}
+
+/**
+ * @param {Uint8Array} b
+ * @param {number} at
+ * @returns {number}
+ */
+function readU32LE(b, at) {
+  return (b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24)) >>> 0;
+}
+
+/**
+ * @param {Uint8Array} buf
+ * @param {number} off
+ * @param {boolean} exactOnly
+ * @returns {{ width: number, height: number, format: number, pixels: Uint8Array } | null}
+ */
+function parseRawScreencapAt(buf, off, exactOnly) {
+  const available = buf.length - off;
+  if (available < 12) return null;
+  const width = readU32LE(buf, off);
+  const height = readU32LE(buf, off + 4);
+  const format = readU32LE(buf, off + 8);
+  if (width <= 0 || height <= 0 || width > RAW_MAX_DIMENSION || height > RAW_MAX_DIMENSION) return null;
+  // 1 is RGBA_8888 and 2 is RGBX_8888: both are four bytes a pixel in RGBA order.
+  if (format !== 1 && format !== 2) return null;
+  const pixelBytes = width * height * 4;
+  if (available < pixelBytes + 12) return null;
+  const extra = available - pixelBytes;
+  let headerSize = 12;
+  if (extra === 16) headerSize = 16;
+  else if (extra !== 12) {
+    if (exactOnly) return null;
+    headerSize = extra >= 16 ? 16 : 12;
+  }
+  return { width, height, format, pixels: buf.subarray(off + headerSize, off + headerSize + pixelBytes) };
+}
+
+/**
+ * Parses raw `screencap` output: a 12-byte (width, height, format) or 16-byte (plus
+ * colour space) little-endian header, then the pixels. `adb exec-out` merges the
+ * device's stderr into stdout, so text such as the "Multiple displays were found"
+ * warning can come first: offset 0 is tried, then every offset just after a line
+ * feed in the first kilobyte, and an exact-length match wins over a padded one.
+ * Only RGBA_8888 and RGBX_8888 are accepted; `pixels` is a view of `input`.
+ * @param {Uint8Array} input
+ * @returns {{ width: number, height: number, format: number, pixels: Uint8Array } | null}
+ */
+function parseRawScreencap(input) {
+  if (!input || input.length < 12) return null;
+  const offsets = [0];
+  const limit = Math.min(input.length, RAW_HEADER_SEARCH_BYTES);
+  for (let i = 0; i < limit; i += 1) {
+    if (input[i] === 0x0a) offsets.push(i + 1);
+  }
+  for (const off of offsets) {
+    const parsed = parseRawScreencapAt(input, off, true);
+    if (parsed) return parsed;
+  }
+  for (const off of offsets) {
+    const parsed = parseRawScreencapAt(input, off, false);
+    if (parsed) return parsed;
+  }
+  return null;
+}
+
+/**
+ * Makes RGBA pixels opaque in place. A screen has no transparency, but RGBX leaves
+ * the fourth byte undefined, and a zero there would draw nothing. A spread of
+ * samples is read first, so a frame that is already opaque costs almost nothing.
+ * @param {Uint8Array} pixels
+ */
+function forceOpaque(pixels) {
+  const count = pixels.length >> 2;
+  if (count === 0) return;
+  const step = Math.max(1, Math.floor(count / 256));
+  let opaque = true;
+  for (let p = 0; p < count; p += step) {
+    if (pixels[p * 4 + 3] !== 255) {
+      opaque = false;
+      break;
+    }
+  }
+  if (opaque && pixels[pixels.length - 1] === 255) return;
+  for (let i = 3; i < pixels.length; i += 4) pixels[i] = 255;
+}
+
+/**
  * @param {any} res
  * @returns {string}
  */
@@ -1099,6 +2129,21 @@ function normalizeOp(op) {
 }
 
 /**
+ * A text that changes exactly when a device or AVD list changes in a way worth a
+ * redraw. `metadataAt` is left out: it is new on every refresh.
+ * @param {DeviceRecord[]} devices
+ * @param {AvdRecord[]} avds
+ * @returns {string}
+ */
+function listsKeyOf(devices, avds) {
+  try {
+    return JSON.stringify([devices, avds], (key, value) => (key === "metadataAt" ? undefined : value));
+  } catch {
+    return `${devices.length}:${avds.length}:${Math.random()}`;
+  }
+}
+
+/**
  * @param {any} env
  */
 function createLocalAdb(env) {
@@ -1120,6 +2165,24 @@ function createLocalAdb(env) {
       // fall through to the key
     }
     return key;
+  }
+
+  /**
+   * Translates `key`, or returns the English `fallback` when the catalog lacks it.
+   * @param {string} key
+   * @param {string} fallback
+   * @returns {string}
+   */
+  function trOr(key, fallback) {
+    try {
+      if (I18n && typeof I18n.T === "function" && (typeof I18n.Has !== "function" || I18n.Has(key))) {
+        const value = I18n.T(key);
+        if (typeof value === "string" && value && value !== key) return value;
+      }
+    } catch {
+      // fall back to English
+    }
+    return fallback;
   }
 
   let disposed = false;
@@ -1161,36 +2224,109 @@ function createLocalAdb(env) {
   let bridgeIdCache = "";
   /** @type {Set<CaptureHandle>} */
   const activeCaptures = new Set();
+  /** What the last refresh listed, to tell a real change from a repeat. */
+  let listsKey = "";
+  /** AVD names from the last `emulator -list-avds` that answered, and when. @type {string[] | null} */
+  let avdNames = null;
+  let avdNamesAt = 0;
+  /** The `emulator -list-avds` run in flight. @type {Promise<string[] | null> | null} */
+  let avdNamesRun = null;
+  /** When each serial's `screenrecord` proved unable to write H.264. @type {Map<string, number>} */
+  const recordUnsupportedAt = new Map();
+  /** Physical display behind each serial's default display, for `screencap -d`. @type {Map<string, string>} */
+  const displayIdBySerial = new Map();
+  /** Serials whose `cmd display get-displays` answers. @type {Map<string, boolean>} */
+  const getDisplaysBySerial = new Map();
+  /** Whether each serial's `screenrecord` takes `--time-limit 0`. @type {Map<string, boolean>} */
+  const unlimitedRecordBySerial = new Map();
+  /** Running local streams. @type {Set<LocalStream>} */
+  const activeStreams = new Set();
+  /** Every child process this module started and has not seen exit. @type {Set<ProcessHandle>} */
+  const liveProcesses = new Set();
+  /** One persistent `adb shell` per serial. @type {Map<string, ShellSession>} */
+  const shellSessions = new Map();
+  /** When each serial's persistent shell last failed. @type {Map<string, number>} */
+  const shellFailedAt = new Map();
+  /** One display watcher per serial with a local stream. @type {Map<string, DisplayWatch>} */
+  const displayWatches = new Map();
+  /** Sessions the panel says have a device attached. @type {string[]} */
+  let activeSessionIds = [];
+  /** Display readings in flight, one per serial. @type {Map<string, Promise<LocalDeviceMetadata | null>>} */
+  const reprobes = new Map();
 
   /**
+   * @typedef {{
+   *   id: number,
+   *   script: string,
+   *   timeoutMs: number,
+   *   resolve: (out: { code: number, stdout: string }) => void,
+   *   reject: (err: unknown) => void,
+   *   written: boolean,
+   *   lines: string[],
+   *   timer: TaskHandle | null,
+   * }} ShellJob
+   * @typedef {{
+   *   serial: string,
+   *   handle: ProcessHandle,
+   *   ready: boolean,
+   *   dead: boolean,
+   *   current: ShellJob | null,
+   *   queue: ShellJob[],
+   *   nextId: number,
+   *   partial: string,
+   *   usedAt: number,
+   *   idle: (() => void) | null,
+   * }} ShellSession
+   * @typedef {{
+   *   serial: string,
+   *   stopped: boolean,
+   *   restart: (reason: string) => void,
+   *   stop: () => void,
+   * }} LocalStream
+   * @typedef {{
+   *   serial: string,
+   *   handle: TaskHandle | null,
+   *   users: number,
+   *   stopped: boolean,
+   * }} DisplayWatch
    * @typedef {{
    *   running: boolean,
    *   registered: boolean,
    *   bridgeId: string,
    *   token: string,
+   *   lastToken: string,
    *   error: string,
    *   generation: number,
    *   pollHandle: TaskHandle | null,
    *   heartbeatHandle: TaskHandle | null,
-   *   registeredAt: number,
    *   retryAt: number,
-   *   displacements: number,
+   *   beatNow: (() => void) | null,
    * }} BridgeState
    */
-  /** @type {BridgeState} */
+  /**
+   * The bridge worker. `token` is the registration in use; `lastToken` the one last
+   * handed out, presented when registering again.
+   * @type {BridgeState}
+   */
   const bridge = {
     running: false,
     registered: false,
     bridgeId: "",
     token: "",
+    lastToken: "",
     error: "",
     generation: 0,
     pollHandle: null,
     heartbeatHandle: null,
-    registeredAt: 0,
     retryAt: 0,
-    displacements: 0,
+    beatNow: null,
   };
+  /** Tail of each bridge command queue (one per device, one for host commands). @type {Map<string, Promise<void>>} */
+  const bridgeQueues = new Map();
+  /** Bridge commands running or waiting in a queue. */
+  let bridgeRunning = 0;
+  /** Polls waiting for a command to finish before they take another. @type {Array<() => void>} */
+  const bridgeSlotWaiters = [];
 
   function bump() {
     version += 1;
@@ -1460,6 +2596,541 @@ function createLocalAdb(env) {
     return out.stdout || "";
   }
 
+  // ---------------------------------------------------------------------------
+  // Child processes
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Whether this host can start a child process that can be written to and killed.
+   * @returns {boolean}
+   */
+  function canSpawn() {
+    return !disposed && !!Process && typeof Process.Spawn === "function";
+  }
+
+  /**
+   * Starts a supervised child process. Null when this host cannot: `Process.Spawn`
+   * is missing or threw, or the handle lacks what supervising it takes.
+   * @param {ProcessSpec} spec
+   * @returns {ProcessHandle | null}
+   */
+  function spawnProcess(spec) {
+    if (!canSpawn()) return null;
+    /** @type {ProcessHandle | null} */
+    let handle = null;
+    try {
+      handle = Process.Spawn(spec) || null;
+    } catch {
+      return null;
+    }
+    if (!handle) return null;
+    if (typeof handle.Kill !== "function" || !handle.Exited || typeof handle.Exited.Connect !== "function") {
+      try {
+        if (typeof handle.Kill === "function") handle.Kill();
+      } catch {
+        // nothing more can be done with it
+      }
+      return null;
+    }
+    const started = handle;
+    liveProcesses.add(started);
+    try {
+      started.Exited.Connect(() => {
+        liveProcesses.delete(started);
+      });
+    } catch {
+      // without the signal the handle is forgotten when it is killed
+    }
+    return started;
+  }
+
+  /**
+   * @param {ProcessHandle | null} handle
+   */
+  function killProcess(handle) {
+    if (!handle) return;
+    liveProcesses.delete(handle);
+    try {
+      handle.Kill();
+    } catch {
+      // already exited
+    }
+  }
+
+  /**
+   * Whether a spawned process reports its output as raw bytes.
+   * @param {ProcessHandle | null} handle
+   * @returns {handle is ProcessHandle}
+   */
+  function hasByteOutput(handle) {
+    return !!handle && !!handle.OutputBytes && typeof handle.OutputBytes.Connect === "function";
+  }
+
+  /**
+   * Runs `fn` once after `ms` milliseconds. The returned function cancels it.
+   * @param {number} ms
+   * @param {() => void} fn
+   * @returns {() => void}
+   */
+  function later(ms, fn) {
+    let done = false;
+    /** @type {TaskHandle | null} */
+    let handle = null;
+    const run = () => {
+      handle = null;
+      if (done) return;
+      done = true;
+      fn();
+    };
+    try {
+      handle = task.delay(Math.max(0, ms) / 1000, run);
+    } catch {
+      handle = null;
+    }
+    return () => {
+      if (done) return;
+      done = true;
+      const pending = handle;
+      handle = null;
+      if (!pending) return;
+      try {
+        task.cancel(pending);
+      } catch {
+        // already fired
+      }
+    };
+  }
+
+  /**
+   * Appends process output to a short text tail kept for error messages.
+   * @param {string} tail
+   * @param {Uint8Array} chunk
+   * @returns {string}
+   */
+  function appendTail(tail, chunk) {
+    const next = tail + bytesToUtf8(chunk.length > 4096 ? chunk.subarray(chunk.length - 4096) : chunk);
+    return next.length > 4096 ? next.slice(next.length - 4096) : next;
+  }
+
+  /**
+   * Runs a process to its end and returns its raw stdout, like `Process.RunAsync`
+   * with `encoding: "bytes"`, but as a child that `kill` really ends. `Exited` may
+   * fire before the last output arrived: when `complete` says the output is not
+   * whole yet, a short wait gives the rest time to come in. Without `Process.Spawn`
+   * this is `RunAsync`, and `kill` then only abandons the run.
+   * @param {ProcessSpec} spec
+   * @param {number} maxBytes More stdout than this ends the process.
+   * @param {(bytes: Uint8Array) => boolean} [complete]
+   * @returns {{ promise: Promise<CollectedOutput>, kill: () => void }}
+   */
+  function runBytes(spec, maxBytes, complete) {
+    let settled = false;
+    /** @type {(out: CollectedOutput) => void} */
+    let settle = () => {};
+    /** @type {Promise<CollectedOutput>} */
+    const promise = new Promise((resolve) => {
+      settle = (out) => {
+        if (settled) return;
+        settled = true;
+        resolve(out);
+      };
+    });
+    /**
+     * @param {Partial<CollectedOutput>} fields
+     * @returns {CollectedOutput}
+     */
+    const output = (fields) => ({
+      ok: false,
+      code: -1,
+      stdout: new Uint8Array(0),
+      stderr: "",
+      timedOut: false,
+      killed: false,
+      error: "",
+      ...fields,
+    });
+    const byteSpec = { ...spec, encoding: /** @type {"bytes"} */ ("bytes") };
+    const handle = spawnProcess(byteSpec);
+    if (hasByteOutput(handle)) {
+      /** @type {Uint8Array[]} */
+      const chunks = [];
+      let total = 0;
+      let stderr = "";
+      let overflow = false;
+      /** @type {ProcessExit | null} */
+      let exit = null;
+      /** @type {(() => void) | null} */
+      let cancelDrain = null;
+      const finish = () => {
+        if (settled) return;
+        if (cancelDrain) cancelDrain();
+        cancelDrain = null;
+        const code = exit && typeof exit.code === "number" ? exit.code : -1;
+        const failed = !exit || exit.timedOut === true || exit.killed === true || !!exit.error;
+        settle(
+          output({
+            ok: !overflow && !failed && code === 0,
+            code,
+            stdout: concatChunks(chunks),
+            stderr,
+            timedOut: !!(exit && exit.timedOut),
+            killed: !!(exit && exit.killed),
+            error: overflow ? "output too large" : exit && exit.error ? String(exit.error) : "",
+          }),
+        );
+      };
+      try {
+        handle.OutputBytes.Connect((stream, chunk) => {
+          if (settled || !chunk || chunk.length === 0) return;
+          if (stream === "stderr") {
+            stderr = appendTail(stderr, chunk);
+            return;
+          }
+          total += chunk.length;
+          if (total > maxBytes) {
+            overflow = true;
+            killProcess(handle);
+            return;
+          }
+          chunks.push(chunk);
+          // Output that trails the exit: done as soon as it is whole.
+          if (exit && complete && complete(concatChunks(chunks))) finish();
+        });
+        handle.Exited.Connect((info) => {
+          if (settled || exit) return;
+          exit = info || { timedOut: false, killed: false };
+          const clean = !overflow && !exit.timedOut && !exit.killed && !exit.error;
+          if (clean && complete && !complete(concatChunks(chunks))) {
+            cancelDrain = later(EXIT_DRAIN_MS, finish);
+            return;
+          }
+          finish();
+        });
+      } catch (err) {
+        killProcess(handle);
+        settle(output({ error: errorMessage(err) }));
+      }
+      return {
+        promise,
+        kill: () => {
+          if (settled) return;
+          if (cancelDrain) cancelDrain();
+          cancelDrain = null;
+          killProcess(handle);
+          settle(output({ killed: true }));
+        },
+      };
+    }
+    killProcess(handle);
+    /** @type {Promise<ProcessOutput>} */
+    let run;
+    try {
+      run = Process.RunAsync(byteSpec);
+    } catch (err) {
+      run = Promise.reject(err);
+    }
+    run.then(
+      (out) => {
+        let stderr = out && typeof out.stderr === "string" ? out.stderr : "";
+        if (!stderr && out && out.stderrBytes && out.stderrBytes.length > 0) {
+          stderr = appendTail("", out.stderrBytes);
+        }
+        settle(
+          output({
+            ok: !!(out && out.ok && !out.timedOut),
+            code: out && typeof out.code === "number" ? out.code : -1,
+            stdout: (out && out.stdoutBytes) || new Uint8Array(0),
+            stderr,
+            timedOut: !!(out && out.timedOut),
+            error: out && out.error ? String(out.error) : "",
+          }),
+        );
+      },
+      (err) => settle(output({ error: errorMessage(err) })),
+    );
+    return { promise, kill: () => settle(output({ killed: true })) };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Persistent device shell
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Fails every command of a shell session and forgets the session. A command that
+   * was already written may have run, and says so; one that was still waiting never
+   * reached the device, and its caller runs it another way.
+   * @param {ShellSession} session
+   * @param {string} reason
+   */
+  function failShell(session, reason) {
+    if (session.dead) return;
+    session.dead = true;
+    if (shellSessions.get(session.serial) === session) shellSessions.delete(session.serial);
+    shellFailedAt.set(session.serial, System.Now());
+    const jobs = session.current ? [session.current, ...session.queue] : session.queue.slice();
+    session.current = null;
+    session.queue = [];
+    if (session.idle) session.idle();
+    session.idle = null;
+    killProcess(session.handle);
+    for (const job of jobs) {
+      if (job.timer) {
+        try {
+          task.cancel(job.timer);
+        } catch {
+          // already fired
+        }
+        job.timer = null;
+      }
+      job.reject(
+        job.written && job.id > 0
+          ? makeRpcError(`${tr("error.adbShellFailed")} (${reason})`, "COMMAND_FAILED", 0, true, undefined)
+          : makeRpcError(reason, SHELL_NOT_SENT, 0, false, undefined),
+      );
+    }
+  }
+
+  /**
+   * Ends a serial's persistent shell, if it has one.
+   * @param {string} serial
+   */
+  function closeShell(serial) {
+    const session = shellSessions.get(serial);
+    if (!session) return;
+    failShell(session, "closed");
+    // Closing on purpose is no failure: the next command may open a new shell at once.
+    shellFailedAt.delete(serial);
+  }
+
+  /**
+   * Writes the next waiting command of a shell session, if none is running.
+   * @param {ShellSession} session
+   */
+  function pumpShell(session) {
+    if (session.dead || session.current) return;
+    const job = session.queue.shift();
+    if (!job) return;
+    session.current = job;
+    job.written = true;
+    // The quotes keep the marker out of the command text itself, in case it is echoed.
+    const line = `${job.script}\necho "${SHELL_MARK}"_${job.id}_$?\n`;
+    let ok = false;
+    try {
+      ok = session.handle.Write(line) !== false;
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      // Nothing was written: this command and the waiting ones never reached the device.
+      job.written = false;
+      failShell(session, "stdin closed");
+      return;
+    }
+    job.timer = task.delay(job.timeoutMs / 1000, () => {
+      job.timer = null;
+      if (session.current === job) failShell(session, "timed out");
+    });
+  }
+
+  /**
+   * Reads one line a shell session printed.
+   * @param {ShellSession} session
+   * @param {string} line
+   */
+  function onShellLine(session, line) {
+    const job = session.current;
+    if (!job) return;
+    const mark = line.startsWith(SHELL_MARK) ? SHELL_MARK_RE.exec(line) : null;
+    if (!mark || Number(mark[1]) !== job.id) {
+      if (job.lines.length < 400) job.lines.push(line);
+      return;
+    }
+    session.current = null;
+    if (job.timer) {
+      try {
+        task.cancel(job.timer);
+      } catch {
+        // already fired
+      }
+      job.timer = null;
+    }
+    if (job.id === 0) session.ready = true;
+    session.usedAt = System.Now();
+    job.resolve({ code: Number(mark[2]), stdout: job.lines.length > 0 ? `${job.lines.join("\n")}\n` : "" });
+    pumpShell(session);
+  }
+
+  /**
+   * Closes a shell session once nothing has used it for a while. A serial with a
+   * running stream keeps its shell: its next tap should not wait for a new one.
+   * @param {ShellSession} session
+   * @param {number} ms
+   */
+  function watchShellIdle(session, ms) {
+    session.idle = later(ms, () => {
+      session.idle = null;
+      if (session.dead) return;
+      const quiet = System.Now() - session.usedAt;
+      const busy = !!session.current || session.queue.length > 0 || hasStream(session.serial);
+      if (!busy && quiet >= SHELL_IDLE_MS) {
+        closeShell(session.serial);
+        return;
+      }
+      watchShellIdle(session, busy ? SHELL_IDLE_MS : Math.max(1000, SHELL_IDLE_MS - quiet));
+    });
+  }
+
+  /**
+   * @param {string} serial
+   * @returns {boolean}
+   */
+  function hasStream(serial) {
+    for (const stream of activeStreams) {
+      if (stream.serial === serial && !stream.stopped) return true;
+    }
+    return false;
+  }
+
+  /**
+   * @param {ShellSession} session
+   * @param {string} text
+   */
+  function onShellOutput(session, text) {
+    if (session.dead || !text) return;
+    const data = session.partial + text;
+    const lines = data.split("\n");
+    session.partial = lines.pop() || "";
+    // A command that printed megabytes without a line feed is not one this shell is for.
+    if (session.partial.length > 65536) session.partial = session.partial.slice(-4096);
+    for (const raw of lines) {
+      onShellLine(session, raw.endsWith("\r") ? raw.slice(0, -1) : raw);
+      if (session.dead) return;
+    }
+  }
+
+  /**
+   * Queues a command on a shell session.
+   * @param {ShellSession} session
+   * @param {string} script
+   * @param {number} timeoutMs
+   * @returns {Promise<{ code: number, stdout: string }>}
+   */
+  function shellExec(session, script, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      if (session.dead) {
+        reject(makeRpcError("closed", SHELL_NOT_SENT, 0, false, undefined));
+        return;
+      }
+      const id = session.nextId;
+      session.nextId += 1;
+      session.queue.push({ id, script, timeoutMs, resolve, reject, written: false, lines: [], timer: null });
+      pumpShell(session);
+    });
+  }
+
+  /**
+   * The serial's persistent `adb shell`, started when there is none. One long-lived
+   * shell answers a tap or a key press in a few milliseconds, where a new `adb`
+   * process for each costs tens. Null when this host cannot keep one (or it failed
+   * recently): the caller then runs a one-shot `adb shell` instead.
+   * @param {string} serial
+   * @returns {ShellSession | null}
+   */
+  function openShell(serial) {
+    const existing = shellSessions.get(serial);
+    if (existing && !existing.dead) return existing;
+    if (!serial || !canSpawn() || !tools.adb.runnable || !tools.adb.path) return null;
+    const failedAt = shellFailedAt.get(serial) || 0;
+    if (failedAt > 0 && System.Now() - failedAt < SHELL_RETRY_MS) return null;
+    const handle = spawnProcess({
+      program: tools.adb.path,
+      args: ["-s", serial, "shell"],
+      keepStdin: true,
+      encoding: "utf8",
+    });
+    if (!handle) {
+      shellFailedAt.set(serial, System.Now());
+      return null;
+    }
+    if (typeof handle.Write !== "function" || !handle.Output || typeof handle.Output.Connect !== "function") {
+      killProcess(handle);
+      shellFailedAt.set(serial, System.Now());
+      return null;
+    }
+    /** @type {ShellSession} */
+    const session = {
+      serial,
+      handle,
+      ready: false,
+      dead: false,
+      current: null,
+      queue: [],
+      nextId: 0,
+      partial: "",
+      usedAt: System.Now(),
+      idle: null,
+    };
+    shellSessions.set(serial, session);
+    try {
+      handle.Output.Connect((stream, text) => {
+        // Only stdout carries the markers; a command's error text is kept for its message.
+        if (stream === "stderr") {
+          const job = session.current;
+          if (job && typeof text === "string" && job.lines.length < 400) {
+            for (const line of text.split(/\r?\n/)) {
+              if (line) job.lines.push(line);
+            }
+          }
+          return;
+        }
+        onShellOutput(session, typeof text === "string" ? text : "");
+      });
+      handle.Exited.Connect(() => failShell(session, "exited"));
+    } catch {
+      failShell(session, "unusable");
+      return null;
+    }
+    // The first command proves the shell answers; until it has, commands go one by one.
+    shellExec(session, ":", SHELL_READY_TIMEOUT_MS).catch(() => {});
+    if (session.dead) return null;
+    watchShellIdle(session, SHELL_IDLE_MS);
+    return session;
+  }
+
+  /**
+   * Runs one device shell command and returns its stdout: through the serial's
+   * persistent shell once it has answered, else as `adb -s <serial> shell <args>`,
+   * with the very same arguments. A command the persistent shell may already have run
+   * is never run a second time.
+   * @param {string} serial
+   * @param {string[]} args
+   * @param {{ timeout?: number, raw?: boolean }} [opts]
+   * @returns {Promise<string>}
+   */
+  async function deviceShell(serial, args, opts) {
+    const session = openShell(serial);
+    // A shell that has not answered yet is not waited for: this command goes one-shot.
+    if (session && session.ready) {
+      const raw = !!(opts && opts.raw === true);
+      const timeout = opts && typeof opts.timeout === "number" ? opts.timeout : 15;
+      const script = (raw ? args : args.map(shellQuote)).join(" ");
+      /** @type {{ code: number, stdout: string } | null} */
+      let out = null;
+      try {
+        out = await shellExec(session, script, Math.max(SHELL_COMMAND_TIMEOUT_MS, timeout * 1000));
+      } catch (err) {
+        if (errorCode(err) !== SHELL_NOT_SENT) throw err;
+      }
+      if (out) {
+        if (out.code !== 0) {
+          throw makeRpcError(out.stdout.trim() || tr("error.adbShellFailed"), "COMMAND_FAILED", 0, false, undefined);
+        }
+        return out.stdout;
+      }
+    }
+    return adbShell(serial, args, opts);
+  }
+
   /**
    * @param {LocalDeviceMetadata} meta
    * @param {ScreenStateInfo} screen
@@ -1472,10 +3143,11 @@ function createLocalAdb(env) {
   }
 
   /**
-   * Re-reads screen power and keyguard state into cached metadata.
+   * Re-reads screen power and keyguard state. A change is stored as new metadata
+   * (never written into the cached object) and announced like any other.
    * @param {string} serial
    * @param {LocalDeviceMetadata} meta
-   * @returns {Promise<void>}
+   * @returns {Promise<LocalDeviceMetadata>}
    */
   async function refreshScreenState(serial, meta) {
     screenStateAt.set(serial, System.Now());
@@ -1485,16 +3157,238 @@ function createLocalAdb(env) {
         args: ["-s", serial, "shell", "dumpsys", "window", "policy"],
         timeout: 5,
       });
-      if (out && out.ok) applyScreenState(meta, parseScreenState(out.stdout || ""));
+      if (!out || !out.ok || disposed) return metadataBySerial.get(serial) || meta;
+      const latest = metadataBySerial.get(serial);
+      // A probe that finished meanwhile read the screen state as well.
+      if (latest !== meta) return latest || meta;
+      /** @type {LocalDeviceMetadata} */
+      const next = { ...meta };
+      applyScreenState(next, parseScreenState(out.stdout || ""));
+      announceMetadata(serial, storeMetadata(serial, next));
+      return next;
     } catch {
       // keep the last known state
+      return metadataBySerial.get(serial) || meta;
     }
   }
 
   /**
-   * Reads display, build and screen state. Static facts are cached per serial (only
-   * when `wm size` answered, so a failed probe's 1080x2400 fallback is never kept);
-   * screen power and lock state are refreshed every few seconds.
+   * Runs a probe script on the device and returns its sections, or null when the
+   * device gave no answer at all.
+   * @param {string} serial
+   * @param {string} script
+   * @param {number} timeout Seconds.
+   * @returns {Promise<{ sections: Record<string, string>, complete: boolean } | null>}
+   */
+  async function runProbeScript(serial, script, timeout) {
+    /** @type {ProcessOutput | null} */
+    let out = null;
+    try {
+      out = await Process.RunAsync({ program: requireAdb(), args: ["-s", serial, "shell", script], timeout });
+    } catch {
+      return null;
+    }
+    if (!out || typeof out.stdout !== "string" || out.stdout === "") return null;
+    return splitProbeSections(out.stdout);
+  }
+
+  /**
+   * What a probe's display sections say about the default display. `cmd display
+   * get-displays` leads; `dumpsys display` fills in what it left out.
+   * @param {Record<string, string>} sections
+   * @returns {DisplayReading}
+   */
+  function readDisplaySections(sections) {
+    const shown = parseGetDisplays(sections.displays || "");
+    const dumped = sections.dumpsys ? parseDumpsysDisplay(sections.dumpsys) : null;
+    /** @type {DisplayReading} */
+    const reading = { width: 0, height: 0, rotation: undefined, state: "", displayId: "", density: 0, viaCmd: !!shown };
+    for (const info of [shown, dumped ? dumped.info : null]) {
+      if (!info) continue;
+      if (reading.width === 0 && info.width > 0 && info.height > 0) {
+        reading.width = info.width;
+        reading.height = info.height;
+      }
+      if (reading.rotation === undefined) reading.rotation = info.rotation;
+      if (!reading.state) reading.state = info.state;
+      if (!reading.displayId) reading.displayId = info.uniqueId;
+      if (!reading.density) reading.density = info.density;
+    }
+    if (dumped) {
+      if (reading.rotation === undefined) reading.rotation = dumped.rotation;
+      if (!reading.displayId) reading.displayId = dumped.activeId;
+    }
+    return reading;
+  }
+
+  /**
+   * Reads only the default display from the device: one short command where
+   * `cmd display get-displays` answers, a filtered `dumpsys display` elsewhere. Null
+   * when the device did not answer or the answer names no display.
+   * @param {string} serial
+   * @returns {Promise<DisplayReading | null>}
+   */
+  async function readDisplay(serial) {
+    const direct = getDisplaysBySerial.get(serial) === true;
+    const probed = await runProbeScript(serial, direct ? DISPLAY_PROBE_SCRIPT : DISPLAY_PROBE_FALLBACK_SCRIPT, 5);
+    if (!probed) return null;
+    const reading = readDisplaySections(probed.sections);
+    if (direct && !reading.viaCmd) {
+      // The command stopped answering (another system image behind the same serial).
+      getDisplaysBySerial.delete(serial);
+      return null;
+    }
+    if (probed.complete && !direct) getDisplaysBySerial.set(serial, reading.viaCmd);
+    if (reading.width <= 0 && reading.rotation === undefined && !reading.displayId) return null;
+    return reading;
+  }
+
+  /**
+   * Builds device metadata from a full probe's sections.
+   * @param {string} serial
+   * @param {Record<string, string>} sections
+   * @returns {{ metadata: LocalDeviceMetadata, sizeKnown: boolean, reading: DisplayReading }}
+   */
+  function metadataFromSections(serial, sections) {
+    /** @param {string} name */
+    const prop = (name) => ((sections[name] || "").trim().split(/\r?\n/)[0] || "").trim().slice(0, 120);
+    const size = parseWmSize(sections.size || "");
+    const densityInfo = parseWmDensity(sections.density || "");
+    const reading = readDisplaySections(sections);
+    const windows = parseWindowDisplays(sections.window || "");
+    // The display manager knows the rotation that is in effect; `user_rotation` is only
+    // the last locked one, and says nothing while auto-rotate is on.
+    let rotation = reading.rotation;
+    if (rotation === undefined) rotation = windows.rotation;
+    if (rotation === undefined) rotation = toRotation(sections.urot);
+    if (rotation === undefined) rotation = 0;
+    const turned = rotation === 1 || rotation === 3;
+    const baseWidth = size.overrideWidth || size.physicalWidth;
+    const baseHeight = size.overrideHeight || size.physicalHeight;
+    let width = reading.width;
+    let height = reading.height;
+    if (!(width > 0 && height > 0) && windows.width > 0 && windows.height > 0) {
+      width = windows.width;
+      height = windows.height;
+    }
+    if (!(width > 0 && height > 0) && baseWidth > 0 && baseHeight > 0) {
+      width = turned ? baseHeight : baseWidth;
+      height = turned ? baseWidth : baseHeight;
+    }
+    const sizeKnown = width > 0 && height > 0;
+    if (!sizeKnown) {
+      width = 1080;
+      height = 2400;
+    }
+    const density = densityInfo.override || densityInfo.physical || reading.density || 420;
+    /** @type {DeviceDisplay} */
+    const display = {
+      physicalWidth: size.physicalWidth || (turned ? height : width),
+      physicalHeight: size.physicalHeight || (turned ? width : height),
+      width,
+      height,
+      density,
+      scale: density / 160,
+      rotation,
+      orientation: width > height ? "landscape" : "portrait",
+    };
+    if (size.overrideWidth) display.overrideWidth = size.overrideWidth;
+    if (size.overrideHeight) display.overrideHeight = size.overrideHeight;
+    if (densityInfo.physical) display.physicalDensity = densityInfo.physical;
+    /** @type {LocalDeviceMetadata} */
+    const metadata = {
+      model: prop("model") || serial,
+      manufacturer: prop("maker"),
+      androidRelease: prop("rel"),
+      sdkInt: Number.parseInt(prop("sdk") || "0", 10) || 0,
+      abi: prop("abi"),
+      display,
+    };
+    if (reading.displayId) metadata.activeDisplayId = reading.displayId;
+    // The display's own power state stands in where the keyguard dump says nothing.
+    const power = screenStateOfDisplay(reading.state);
+    if (power) applyScreenState(metadata, { screenState: power, screenOn: power === "on" });
+    applyScreenState(metadata, parseScreenState(sections.policy || ""));
+    return { metadata, sizeKnown, reading };
+  }
+
+  /**
+   * What decides a stream's picture: the panel in use, its size and its rotation.
+   * @param {LocalDeviceMetadata | undefined} meta
+   * @returns {string}
+   */
+  function geometryKey(meta) {
+    if (!meta || !meta.display) return "";
+    const d = meta.display;
+    return `${meta.activeDisplayId || ""}|${d.width}x${d.height}|${d.rotation}`;
+  }
+
+  /**
+   * Keeps fresh metadata for a serial and hands it to the device list. The metadata
+   * object is always a new one, so whoever compares by identity sees the change.
+   * Returns "geometry" when the picture's shape changed, "screen" when the screen
+   * came on, "state" when only something else changed, and "" when nothing did.
+   * @param {string} serial
+   * @param {LocalDeviceMetadata} metadata
+   * @returns {MetadataChange}
+   */
+  function storeMetadata(serial, metadata) {
+    const before = metadataBySerial.get(serial);
+    metadataBySerial.set(serial, metadata);
+    metadataMissAt.delete(serial);
+    if (metadata.activeDisplayId) displayIdBySerial.set(serial, metadata.activeDisplayId);
+    else displayIdBySerial.delete(serial);
+    let known = false;
+    cachedDevices = cachedDevices.map((record) => {
+      if (record.serial !== serial) return record;
+      known = true;
+      return { ...record, metadata, metadataAt: System.Now() };
+    });
+    if (!before) return known ? "state" : "";
+    if (geometryKey(before) !== geometryKey(metadata)) return "geometry";
+    if (before.screenOn !== true && metadata.screenOn === true) return "screen";
+    return JSON.stringify(before) === JSON.stringify(metadata) ? "" : "state";
+  }
+
+  /**
+   * Tells the server a device's new metadata through a bridge `state` event, so the
+   * lease (and every other viewer of it) follows a rotation or a fold at once instead
+   * of at the next heartbeat. Only a registered bridge has a server to tell.
+   * @param {string} serial
+   */
+  function announceToServer(serial) {
+    if (disposed || !bridge.token || !bridge.bridgeId) return;
+    const metadata = metadataBySerial.get(serial);
+    if (!metadata || !cachedDevices.some((record) => record.serial === serial)) return;
+    postBridgeEvent({ deviceSerial: serial, kind: "state", metadata, display: metadata.display });
+  }
+
+  /**
+   * Acts on new metadata: the panel redraws, the server hears of it, and after a
+   * change of the picture's shape the serial's streams start again in the new one.
+   * A screen that came on gives a stream that fell back to screencap another try
+   * at recording.
+   * @param {string} serial
+   * @param {MetadataChange} change
+   */
+  function announceMetadata(serial, change) {
+    if (!change || disposed) return;
+    listsKey = listsKeyOf(cachedDevices, cachedAvds);
+    bump();
+    if (change === "geometry" || change === "screen") {
+      const reason = change === "geometry" ? "display" : "screen";
+      for (const stream of Array.from(activeStreams)) {
+        if (stream.serial === serial && !stream.stopped) stream.restart(reason);
+      }
+    }
+    announceToServer(serial);
+  }
+
+  /**
+   * Reads display, build and screen state with one `adb shell` call. Static facts are
+   * cached per serial (only when the display's size was read, so a failed probe's
+   * 1080x2400 fallback is never kept); screen power and lock state are refreshed
+   * every few seconds.
    * @param {string} serial
    * @param {boolean} [force]
    * @returns {Promise<DeviceMetadata | null>}
@@ -1503,93 +3397,35 @@ function createLocalAdb(env) {
     const cached = metadataBySerial.get(serial);
     if (!force && cached) {
       if (System.Now() - (screenStateAt.get(serial) || 0) > SCREEN_STATE_TTL_MS) {
-        await refreshScreenState(serial, cached);
+        return refreshScreenState(serial, cached);
       }
       return cached;
     }
-    const adb = requireAdb();
-    /**
-     * @param {string[]} args
-     * @returns {Promise<ProcessOutput | null>}
-     */
-    const run = async (args) => {
-      try {
-        return await Process.RunAsync({ program: adb, args: ["-s", serial, "shell", ...args], timeout: 5 });
-      } catch {
-        return null;
-      }
-    };
-    /**
-     * @param {ProcessOutput | null} out
-     * @returns {string}
-     */
-    const text = (out) => (out && out.ok ? String(out.stdout || "") : "");
-    /**
-     * @param {ProcessOutput | null} out
-     * @returns {string}
-     */
-    const prop = (out) => text(out).trim().split(/\r?\n/)[0].trim().slice(0, 120);
+    let probed = null;
     try {
-      const [sizeOut, densityOut, rotOut, relOut, sdkOut, abiOut, modelOut, makerOut, policyOut] = await Promise.all([
-        run(["wm", "size"]),
-        run(["wm", "density"]),
-        run(["settings", "get", "system", "user_rotation"]),
-        run(["getprop", "ro.build.version.release"]),
-        run(["getprop", "ro.build.version.sdk"]),
-        run(["getprop", "ro.product.cpu.abi"]),
-        run(["getprop", "ro.product.model"]),
-        run(["getprop", "ro.product.manufacturer"]),
-        run(["dumpsys", "window", "policy"]),
-      ]);
-      const size = parseWmSize(text(sizeOut));
-      const sizeKnown = size.physicalWidth > 0 && size.physicalHeight > 0;
-      const densityInfo = parseWmDensity(text(densityOut));
-      const physicalWidth = size.physicalWidth || 1080;
-      const physicalHeight = size.physicalHeight || 2400;
-      const baseWidth = size.overrideWidth || physicalWidth;
-      const baseHeight = size.overrideHeight || physicalHeight;
-      const rotRaw = Number.parseInt(text(rotOut).trim() || "0", 10);
-      /** @type {Rotation} */
-      const rotation = rotRaw === 1 || rotRaw === 2 || rotRaw === 3 ? rotRaw : 0;
-      const landscape = rotation === 1 || rotation === 3;
-      const density = densityInfo.override || densityInfo.physical || 420;
-      /** @type {DeviceDisplay} */
-      const display = {
-        physicalWidth,
-        physicalHeight,
-        width: landscape ? baseHeight : baseWidth,
-        height: landscape ? baseWidth : baseHeight,
-        density,
-        scale: density / 160,
-        rotation,
-        orientation: landscape ? "landscape" : "portrait",
-      };
-      if (size.overrideWidth) display.overrideWidth = size.overrideWidth;
-      if (size.overrideHeight) display.overrideHeight = size.overrideHeight;
-      if (densityInfo.physical) display.physicalDensity = densityInfo.physical;
-      const sdkInt = Number.parseInt(prop(sdkOut) || "0", 10) || 0;
-      /** @type {LocalDeviceMetadata} */
-      const metadata = {
-        model: prop(modelOut) || serial,
-        manufacturer: prop(makerOut),
-        androidRelease: prop(relOut),
-        sdkInt,
-        abi: prop(abiOut),
-        display,
-      };
-      applyScreenState(metadata, parseScreenState(text(policyOut)));
-      if (sizeKnown) {
-        metadataBySerial.set(serial, metadata);
-        metadataMissAt.delete(serial);
-        screenStateAt.set(serial, System.Now());
-      } else {
-        metadataMissAt.set(serial, System.Now());
-        if (cached) return cached;
-      }
-      return metadata;
+      probed = await runProbeScript(serial, FULL_PROBE_SCRIPT, 10);
     } catch {
-      return metadataBySerial.get(serial) || null;
+      probed = null;
     }
+    if (!probed) return metadataBySerial.get(serial) || null;
+    const built = metadataFromSections(serial, probed.sections);
+    if (!built.sizeKnown) {
+      metadataMissAt.set(serial, System.Now());
+      return metadataBySerial.get(serial) || built.metadata;
+    }
+    if (probed.complete || probed.sections.dumpsys !== undefined) {
+      getDisplaysBySerial.set(serial, built.reading.viaCmd);
+    }
+    const unlimited = parseScreenrecordHelp(probed.sections.rec || "");
+    if (unlimited !== undefined) unlimitedRecordBySerial.set(serial, unlimited);
+    // A probe cut short may lack the sections that name the panel: keep what was known.
+    if (!built.metadata.activeDisplayId && !probed.complete) {
+      const known = displayIdBySerial.get(serial);
+      if (known) built.metadata.activeDisplayId = known;
+    }
+    screenStateAt.set(serial, System.Now());
+    announceMetadata(serial, storeMetadata(serial, built.metadata));
+    return built.metadata;
   }
 
   /**
@@ -1605,6 +3441,164 @@ function createLocalAdb(env) {
       await probeMetadata(serial, false);
     } catch {
       // fall back to the default display size
+    }
+  }
+
+  /**
+   * Puts a fresh display reading into a serial's metadata. A reading that names
+   * another panel (a fold or an unfold) calls for a full probe instead, because the
+   * panel's own size and density changed with it.
+   * @param {string} serial
+   * @param {DisplayReading} reading
+   * @returns {Promise<LocalDeviceMetadata | null>}
+   */
+  async function adoptDisplay(serial, reading) {
+    const meta = metadataBySerial.get(serial);
+    if (!meta) {
+      await probeMetadata(serial, true);
+      return metadataBySerial.get(serial) || null;
+    }
+    const knownId = displayIdBySerial.get(serial) || "";
+    if (reading.displayId && knownId && reading.displayId !== knownId) {
+      await probeMetadata(serial, true);
+      return metadataBySerial.get(serial) || null;
+    }
+    const old = meta.display;
+    const width = reading.width > 0 && reading.height > 0 ? reading.width : old.width;
+    const height = reading.width > 0 && reading.height > 0 ? reading.height : old.height;
+    const rotation = reading.rotation !== undefined ? reading.rotation : old.rotation;
+    /** @type {LocalDeviceMetadata} */
+    const next = {
+      ...meta,
+      display: { ...old, width, height, rotation, orientation: width > height ? "landscape" : "portrait" },
+    };
+    const displayId = reading.displayId || knownId;
+    if (displayId) next.activeDisplayId = displayId;
+    // Only a change between lit and dark is taken from here: the keyguard dump knows
+    // more (dreaming, locked), and a reading that agrees with it must not undo that.
+    const power = screenStateOfDisplay(reading.state);
+    if (power && (power === "on") !== (meta.screenOn === true)) {
+      next.screenState = power;
+      next.screenOn = power === "on";
+    }
+    announceMetadata(serial, storeMetadata(serial, next));
+    return next;
+  }
+
+  /**
+   * Reads the display again now, without waiting for the next watch round or list
+   * refresh: after a rotation, a fold, or when the picture and the known size
+   * disagree. Updates the cache, redraws the panel and tells the server when
+   * something changed. Calls made while one is running share its result. Returns the
+   * device's metadata (its `display` is the fresh one), or null when it has none.
+   * @param {string} serial
+   * @returns {Promise<LocalDeviceMetadata | null>}
+   */
+  function reprobe(serial) {
+    const id = String(serial || "");
+    if (!id || disposed) return Promise.resolve(null);
+    const running = reprobes.get(id);
+    if (running) return running;
+    /** @type {Promise<LocalDeviceMetadata | null>} */
+    const run = (async () => {
+      try {
+        await ensureAdb();
+        const reading = await readDisplay(id);
+        if (disposed) return metadataBySerial.get(id) || null;
+        if (reading) return await adoptDisplay(id, reading);
+        if (!metadataBySerial.has(id)) await probeMetadata(id, true);
+      } catch {
+        // the last known metadata is the answer
+      }
+      return metadataBySerial.get(id) || null;
+    })();
+    reprobes.set(id, run);
+    void run.then(() => {
+      if (reprobes.get(id) === run) reprobes.delete(id);
+    });
+    return run;
+  }
+
+  /**
+   * One round of a display watch: a changed reading must read the same again a
+   * moment later before anything acts on it, so a display caught in the middle of a
+   * fold or a rotation never restarts the stream twice.
+   * @param {DisplayWatch} watch
+   * @returns {Promise<void>}
+   */
+  async function checkDisplay(watch) {
+    const serial = watch.serial;
+    const first = await readDisplay(serial);
+    if (!first || watch.stopped || disposed) return;
+    const meta = metadataBySerial.get(serial);
+    /** @param {DisplayReading} r */
+    const keyOf = (r) => `${r.displayId}|${r.width}x${r.height}|${r.rotation === undefined ? "" : r.rotation}`;
+    // A reading counts only for what it names: one without a size says nothing about the size.
+    const sameShape =
+      !!meta &&
+      (!first.displayId || first.displayId === (displayIdBySerial.get(serial) || "")) &&
+      (!(first.width > 0 && first.height > 0) ||
+        (first.width === meta.display.width && first.height === meta.display.height)) &&
+      (first.rotation === undefined || first.rotation === meta.display.rotation);
+    if (meta && sameShape) {
+      // Same shape: only the screen's power state may have changed.
+      const power = screenStateOfDisplay(first.state);
+      if (power && (power === "on") !== (meta.screenOn === true)) await adoptDisplay(serial, first);
+      return;
+    }
+    await task.wait(DISPLAY_SETTLE_SECONDS);
+    if (watch.stopped || disposed) return;
+    const second = await readDisplay(serial);
+    if (!second || watch.stopped || disposed) return;
+    if (keyOf(second) !== keyOf(first)) return;
+    await adoptDisplay(serial, second);
+  }
+
+  /**
+   * Watches a serial's display while a local stream shows it. Several streams of one
+   * serial share one watch.
+   * @param {string} serial
+   */
+  function watchDisplay(serial) {
+    const existing = displayWatches.get(serial);
+    if (existing) {
+      existing.users += 1;
+      return;
+    }
+    /** @type {DisplayWatch} */
+    const watch = { serial, handle: null, users: 1, stopped: false };
+    displayWatches.set(serial, watch);
+    watch.handle = task.spawn(async () => {
+      while (!disposed && !watch.stopped) {
+        await task.wait(DISPLAY_WATCH_SECONDS);
+        if (disposed || watch.stopped) return;
+        try {
+          await checkDisplay(watch);
+        } catch {
+          // the next round reads again
+        }
+      }
+    });
+  }
+
+  /**
+   * @param {string} serial
+   */
+  function unwatchDisplay(serial) {
+    const watch = displayWatches.get(serial);
+    if (!watch) return;
+    watch.users -= 1;
+    if (watch.users > 0) return;
+    watch.stopped = true;
+    displayWatches.delete(serial);
+    const handle = watch.handle;
+    watch.handle = null;
+    if (handle) {
+      try {
+        task.cancel(handle);
+      } catch {
+        // already finished
+      }
     }
   }
 
@@ -1663,6 +3657,14 @@ function createLocalAdb(env) {
     avdNameBySerial.delete(serial);
     avdNameMissAt.delete(serial);
     transportBySerial.delete(serial);
+    displayIdBySerial.delete(serial);
+    getDisplaysBySerial.delete(serial);
+    unlimitedRecordBySerial.delete(serial);
+    recordUnsupportedAt.delete(serial);
+    reprobes.delete(serial);
+    // The shell belongs to the device that was behind this serial.
+    closeShell(serial);
+    shellFailedAt.delete(serial);
   }
 
   /**
@@ -1689,6 +3691,8 @@ function createLocalAdb(env) {
       ...avdNameBySerial.keys(),
       ...avdNameMissAt.keys(),
       ...transportBySerial.keys(),
+      ...shellSessions.keys(),
+      ...shellFailedAt.keys(),
     ]);
     for (const serial of cachedSerials) {
       if (!present.has(serial)) forgetSerial(serial);
@@ -1696,8 +3700,11 @@ function createLocalAdb(env) {
   }
 
   /**
+   * Lists the devices `adb devices -l` names. Null when adb gave no usable answer (it
+   * timed out, or its server was restarting): the list is unknown then, which is not
+   * the same as empty, and the caller keeps what it had.
    * @param {boolean} probe
-   * @returns {Promise<DeviceRecord[]>}
+   * @returns {Promise<DeviceRecord[] | null>}
    */
   async function listDevicesRaw(probe) {
     if (!tools.adb.runnable) {
@@ -1705,9 +3712,18 @@ function createLocalAdb(env) {
     }
     if (!tools.adb.runnable || !tools.adb.path) return [];
     const adb = tools.adb.path;
-    const out = await Process.RunAsync({ program: adb, args: ["devices", "-l"], timeout: 8 });
-    if (!out || !out.ok) return [];
-    const parsed = parseAdbDevices(out.stdout || "");
+    /** @type {ProcessOutput | null} */
+    let out = null;
+    try {
+      out = await Process.RunAsync({ program: adb, args: ["devices", "-l"], timeout: 8 });
+    } catch {
+      out = null;
+    }
+    if (!out || !out.ok || out.timedOut) return null;
+    const stdout = out.stdout || "";
+    const parsed = parseAdbDevices(stdout);
+    // adb always prints its header; output without one is not a device list.
+    if (parsed.length === 0 && !/List of devices/i.test(stdout)) return null;
     forgetStale(parsed);
     const hostId = getBridgeId();
     /** @type {DeviceRecord[]} */
@@ -1773,17 +3789,69 @@ function createLocalAdb(env) {
   }
 
   /**
-   * @param {DeviceRecord[]} devices
-   * @returns {Promise<AvdRecord[]>}
+   * The names `emulator -list-avds` prints. Starting the emulator binary takes a
+   * while, so an answer is reused for a minute, and for a few seconds even when a
+   * fresh list is asked for, which makes a burst of forced refreshes cost one run.
+   * A run that fails keeps the names known so far. Null when none are known.
+   * @param {boolean} fresh
+   * @returns {Promise<string[] | null>}
    */
-  async function listAvdsRaw(devices) {
+  function readAvdNames(fresh) {
+    const emulator = tools.emulator.path || "";
+    if (!tools.emulator.runnable || !emulator) return Promise.resolve(null);
+    const age = System.Now() - avdNamesAt;
+    if (avdNames && avdNamesAt > 0 && age < (fresh ? AVD_LIST_FORCED_TTL_MS : AVD_LIST_TTL_MS)) {
+      return Promise.resolve(avdNames);
+    }
+    if (avdNamesRun) return avdNamesRun;
+    /** @type {Promise<string[] | null>} */
+    const run = (async () => {
+      /** @type {ProcessOutput | null} */
+      let out = null;
+      try {
+        out = await Process.RunAsync({ program: emulator, args: ["-list-avds"], timeout: 8 });
+      } catch {
+        out = null;
+      }
+      if (!out || !out.ok || out.timedOut) return avdNames;
+      /** @type {string[]} */
+      const names = [];
+      for (const raw of String(out.stdout || "").split(/\r?\n/)) {
+        const name = raw.trim();
+        // Log lines ("INFO    | ...", "WARNING | ...") are never valid AVD names.
+        if (!name || !AVD_NAME_RE.test(name) || names.includes(name)) continue;
+        names.push(name);
+      }
+      avdNames = names;
+      avdNamesAt = System.Now();
+      return names;
+    })();
+    avdNamesRun = run;
+    void run.then(
+      () => {
+        if (avdNamesRun === run) avdNamesRun = null;
+      },
+      () => {
+        if (avdNamesRun === run) avdNamesRun = null;
+      },
+    );
+    return run;
+  }
+
+  /**
+   * Lists the AVDs of this computer, each marked running when a listed emulator
+   * carries its name. Null when the names could not be read and none are remembered.
+   * @param {DeviceRecord[]} devices
+   * @param {boolean} fresh
+   * @returns {Promise<AvdRecord[] | null>}
+   */
+  async function listAvdsRaw(devices, fresh) {
     if (!tools.emulator.runnable) {
       await refreshTools();
     }
     if (!tools.emulator.runnable || !tools.emulator.path) return [];
-    const emulator = tools.emulator.path;
-    const out = await Process.RunAsync({ program: emulator, args: ["-list-avds"], timeout: 8 });
-    if (!out || !out.ok) return [];
+    const names = await readAvdNames(fresh);
+    if (!names) return null;
     const hostId = getBridgeId();
     /** @type {Map<string, string>} */
     const running = new Map();
@@ -1794,12 +3862,7 @@ function createLocalAdb(env) {
     }
     /** @type {AvdRecord[]} */
     const avds = [];
-    const lines = String(out.stdout || "").split(/\r?\n/);
-    for (const raw of lines) {
-      const name = raw.trim();
-      // Log lines ("INFO    | ...", "WARNING | ...") are never valid AVD names.
-      if (!name || !AVD_NAME_RE.test(name)) continue;
-      if (avds.some((a) => a.name === name)) continue;
+    for (const name of names) {
       const serial = running.get(name);
       /** @type {AvdRecord} */
       const avd = {
@@ -1817,20 +3880,28 @@ function createLocalAdb(env) {
   }
 
   /**
+   * One refresh pass. A list that could not be read keeps its last known content, so
+   * a slow adb never makes the devices vanish from the panel (or from the server, by
+   * way of the next heartbeat), and the panel redraws only when a list really changed.
+   * @param {boolean} fresh
    * @returns {Promise<{ devices: DeviceRecord[], avds: AvdRecord[] }>}
    */
-  function runRefresh() {
+  function runRefresh(fresh) {
     if (disposed) return Promise.resolve(snapshotLists());
     const p = (async () => {
       try {
         await refreshTools();
         const devices = await listDevicesRaw(true);
-        const avds = await listAvdsRaw(devices);
+        const avds = await listAvdsRaw(devices || cachedDevices, fresh);
         if (disposed) return snapshotLists();
-        cachedDevices = devices;
-        cachedAvds = avds;
+        if (devices) cachedDevices = devices;
+        if (avds) cachedAvds = avds;
         lastRefreshAt = System.Now();
-        bump();
+        const key = listsKeyOf(cachedDevices, cachedAvds);
+        if (key !== listsKey) {
+          listsKey = key;
+          bump();
+        }
         return snapshotLists();
       } catch {
         return snapshotLists();
@@ -1864,7 +3935,7 @@ function createLocalAdb(env) {
         )
         .then(() => {
           if (forcedRefresh === queued) forcedRefresh = null;
-          return runRefresh();
+          return runRefresh(true);
         });
       forcedRefresh = queued;
       return queued;
@@ -1872,7 +3943,7 @@ function createLocalAdb(env) {
     if (!force && System.Now() - lastRefreshAt < 1500) {
       return Promise.resolve(snapshotLists());
     }
-    return runRefresh();
+    return runRefresh(force === true);
   }
 
   /**
@@ -1883,24 +3954,56 @@ function createLocalAdb(env) {
   }
 
   /**
-   * @param {ProcessOutput | null | undefined} out
+   * @param {CollectedOutput | null | undefined} out
    * @returns {string}
    */
   function captureFailure(out) {
     const base = tr("error.screencapFailed");
     if (!out) return base;
-    let stderr = typeof out.stderr === "string" ? out.stderr.trim() : "";
-    if (!stderr && out.stderrBytes && out.stderrBytes.length > 0) {
-      stderr = bytesToUtf8(out.stderrBytes.subarray(0, 2000)).trim();
+    // `adb exec-out` merges the device's stderr into stdout: a short textual answer is the error.
+    let printed = "";
+    if (out.stdout.length > 0 && out.stdout.length <= 2000 && !out.stdout.includes(0)) {
+      printed = bytesToUtf8(out.stdout).trim();
     }
-    const parts = [stderr, typeof out.error === "string" ? out.error.trim() : "", out.timedOut ? "timed out" : ""];
+    const parts = [out.stderr.trim(), printed, out.error.trim(), out.timedOut ? "timed out" : ""];
     const detail = parts.filter((p) => p).join(" ").replace(/\s+/g, " ").slice(0, 400);
     return detail ? `${base} ${detail}` : base;
   }
 
   /**
+   * The display facts a capture needs. `known` is false while the device's display
+   * has never been read.
+   * @param {string} serial
+   * @returns {{ width: number, height: number, rotation: Rotation, known: boolean }}
+   */
+  function captureDisplay(serial) {
+    const meta = metadataBySerial.get(serial);
+    if (meta && meta.display && meta.display.width > 0 && meta.display.height > 0) {
+      return { width: meta.display.width, height: meta.display.height, rotation: meta.display.rotation, known: true };
+    }
+    return { width: 0, height: 0, rotation: 0, known: false };
+  }
+
+  /**
+   * The physical display to name in `screencap -d` and `screenrecord --display-id`,
+   * or "". On a device with several panels (a foldable) a capture without it takes
+   * whichever panel comes first. Before Android 10 neither command takes such an id.
+   * @param {string} serial
+   * @returns {string}
+   */
+  function captureDisplayId(serial) {
+    const id = displayIdBySerial.get(serial) || "";
+    if (!/^\d{1,24}$/.test(id)) return "";
+    const meta = metadataBySerial.get(serial);
+    if (meta && meta.sdkInt > 0 && meta.sdkInt < 29) return "";
+    return id;
+  }
+
+  /**
    * Captures one `adb exec-out screencap -p` frame with all of its output, returning
-   * the complete PNG and its IHDR size. A truncated PNG is rejected.
+   * the complete PNG and its IHDR size. A truncated PNG is rejected. The panel in use
+   * is named (`-d`); when that brings no picture, the display is read again and the
+   * capture repeated once, with the panel found then. `kill` ends the adb process.
    * @param {string} serial
    * @param {number} [timeoutSec]
    * @returns {CaptureHandle}
@@ -1909,43 +4012,56 @@ function createLocalAdb(env) {
     const adb = requireAdb();
     const timeout = typeof timeoutSec === "number" && timeoutSec > 0 ? timeoutSec : 12;
     let cancelled = false;
-    /** @type {(err: unknown) => void} */
-    let cancel = () => {};
-    /** @type {Promise<never>} */
-    const cancelPromise = new Promise((_resolve, reject) => {
-      cancel = reject;
-    });
+    /** @type {{ kill: () => void } | null} */
+    let inFlight = null;
+    /**
+     * @param {string} displayId
+     * @returns {Promise<{ out: CollectedOutput, png: { bytes: Uint8Array, width: number, height: number } | null }>}
+     */
+    const attempt = async (displayId) => {
+      const args = ["-s", serial, "exec-out", "screencap", "-p"];
+      if (displayId) args.push("-d", displayId);
+      const run = runBytes({ program: adb, args, timeout }, PNG_CAPTURE_MAX_BYTES, (bytes) => findPngBytes(bytes) !== null);
+      inFlight = run;
+      const out = await run.promise;
+      if (inFlight === run) inFlight = null;
+      if (cancelled || out.killed) throw captureCancelled();
+      return { out, png: out.stdout.length > 0 ? findPngBytes(out.stdout) : null };
+    };
     const run = (async () => {
-      const out = await Process.RunAsync({
-        program: adb,
-        args: ["-s", serial, "exec-out", "screencap", "-p"],
-        encoding: "bytes",
-        timeout,
-      });
-      if (cancelled) throw captureCancelled();
-      if (!out || !out.ok || out.timedOut || !out.stdoutBytes || out.stdoutBytes.length === 0) {
+      const displayId = captureDisplayId(serial);
+      let result = await attempt(displayId);
+      if (!result.png && displayId) {
+        // The panel may have changed (a fold): ask which one is in use now.
+        await reprobe(serial);
+        if (cancelled) throw captureCancelled();
+        const fresh = captureDisplayId(serial);
+        result = await attempt(fresh !== displayId ? fresh : "");
+      }
+      const out = result.out;
+      if (!out.ok || out.timedOut || out.stdout.length === 0) {
         throw makeRpcError(captureFailure(out), "COMMAND_FAILED", 0, false, undefined);
       }
-      const png = findPngBytes(out.stdoutBytes);
-      if (!png) {
+      if (!result.png) {
         throw makeRpcError(tr("error.screencapNoPng"), "COMMAND_FAILED", 0, false, undefined);
       }
-      return { bytes: png.bytes, width: png.width, height: png.height };
+      return result.png;
     })();
     /** @type {CaptureHandle | null} */
     let capture = null;
-    const promise = Promise.race([run, cancelPromise]).finally(() => {
+    const promise = run.finally(() => {
       if (capture) activeCaptures.delete(capture);
     });
     // Nobody may await a killed capture; keep its rejection from surfacing as unhandled.
-    run.catch(() => {});
     promise.catch(() => {});
     capture = {
       promise,
       kill: () => {
         if (cancelled) return;
         cancelled = true;
-        cancel(captureCancelled());
+        const current = inFlight;
+        inFlight = null;
+        if (current) current.kill();
       },
     };
     activeCaptures.add(capture);
@@ -1959,6 +4075,716 @@ function createLocalAdb(env) {
    */
   async function captureFrame(serial, timeoutSec) {
     return startCapture(serial, timeoutSec).promise;
+  }
+
+  /**
+   * Streams a device's screen to `opts.onFrame` until the returned handle's `stop()`,
+   * which ends the child processes for real. There are three ways to capture, and the
+   * stream uses the best one that works:
+   *
+   * 1. `screenrecord`: the device encodes H.264 and a local ffmpeg turns each picture
+   *    into a JPEG. Only what changed crosses the cable, so this follows the screen
+   *    at full frame rate. Needs ffmpeg, and `opts.mode` other than "screencap".
+   * 2. Raw `screencap`: RGBA pixels that go to the screen surface as they are, with
+   *    no PNG encoding on the device and no decoding here. Used when a frame is
+   *    below 16 MiB.
+   * 3. `screencap -p`: one PNG per frame.
+   *
+   * A recording that fails before its first picture is tried again without the option
+   * the device refused, and then screencap takes over; when the reason may pass
+   * (protected content, a display that is off) the recording is tried again later.
+   * The display is watched meanwhile: a rotation or a fold restarts the capture in
+   * the new shape within about a second.
+   * @param {string} serial
+   * @param {LocalStreamOptions} opts
+   * @returns {LocalStreamHandle}
+   */
+  function startStream(serial, opts) {
+    const options = opts;
+    let stopped = false;
+    /** Set once adb and the display are known; until then there is nothing to restart. */
+    let started = false;
+    /** Identifies the capture in flight; a callback from an older one is ignored. */
+    let epoch = 0;
+    /** Ends the processes and timers of the capture in flight. @type {(() => void) | null} */
+    let teardown = null;
+    /** @type {LocalStreamBackend} */
+    let backend = "screencap-png";
+    const rec = {
+      useDisplayId: true,
+      droppedDisplayId: false,
+      useSize: true,
+      droppedSize: false,
+      flushIdleMs: H264_FLUSH_SILENCE_MS,
+      splits: 0,
+      /** Recordings in a row that failed. */
+      failures: 0,
+      displayLost: 0,
+      rapid: 0,
+      /** While above zero screencap stands in, and the recording is tried again at this time. */
+      retryAt: 0,
+      retryWaitMs: SCREENRECORD_RETRY_MS,
+      /** This stream will not record again. */
+      off: false,
+    };
+    let rawCapture = options.rgba !== false;
+    let captureWithDisplayId = true;
+
+    /**
+     * @param {number} mine
+     * @returns {boolean}
+     */
+    const current = (mine) => !stopped && !disposed && epoch === mine;
+
+    /** @returns {number} */
+    const frameRate = () => {
+      const value = Number(typeof options.fps === "function" ? options.fps() : options.fps);
+      return Number.isFinite(value) && value > 0 ? Math.min(60, Math.max(1, value)) : 15;
+    };
+
+    /**
+     * @param {unknown} err
+     * @param {boolean} fatal
+     */
+    const report = (err, fatal) => {
+      if (stopped || !options.onError) return;
+      try {
+        options.onError(err, { fatal, backend });
+      } catch {
+        // a listener's error must not stop the stream
+      }
+    };
+
+    /** @param {LocalStreamFrame} frame */
+    const deliver = (frame) => {
+      if (stopped) return;
+      backend = frame.backend;
+      try {
+        options.onFrame(frame);
+      } catch {
+        // a listener's error must not stop the stream
+      }
+    };
+
+    const endCapture = () => {
+      const end = teardown;
+      teardown = null;
+      if (!end) return;
+      try {
+        end();
+      } catch {
+        // already ended
+      }
+    };
+
+    /**
+     * Ends the capture in flight and starts `next`, at once or after `delayMs`.
+     * @param {(mine: number) => void} next
+     * @param {number} delayMs
+     */
+    const switchTo = (next, delayMs) => {
+      endCapture();
+      epoch += 1;
+      const mine = epoch;
+      if (stopped || disposed) return;
+      if (!(delayMs > 0)) {
+        next(mine);
+        return;
+      }
+      teardown = later(delayMs, () => {
+        if (!current(mine)) return;
+        teardown = null;
+        next(mine);
+      });
+    };
+
+    /** @returns {boolean} */
+    const recordPossible = () => {
+      if (options.mode === "screencap" || rec.off) return false;
+      if (!tools.ffmpeg.runnable || !tools.ffmpeg.path || !canSpawn()) return false;
+      const unsupportedAt = recordUnsupportedAt.get(serial) || 0;
+      return !(unsupportedAt > 0 && System.Now() - unsupportedAt < SCREENRECORD_UNSUPPORTED_TTL_MS);
+    };
+
+    /** Screencap stands in for a while; the recording is tried again after it. */
+    const standIn = () => {
+      rec.retryAt = System.Now() + rec.retryWaitMs;
+      rec.retryWaitMs = Math.min(SCREENRECORD_RETRY_MAX_MS, rec.retryWaitMs * 2);
+      switchTo(startScreencap, 0);
+    };
+
+    /**
+     * Decides what follows a recording that ended.
+     * @param {{
+     *   cause: "exit" | "stall" | "split" | "silent" | "ffmpeg" | "backlog",
+     *   gotVideo: boolean,
+     *   gotFrame: boolean,
+     *   text: string,
+     *   detail: string,
+     *   elapsed: number,
+     *   exit: ProcessExit | null,
+     *   sized: boolean,
+     *   displayId: string,
+     *   timeLimit: number,
+     * }} r
+     */
+    const afterRecord = (r) => {
+      if (stopped || disposed) return;
+      if (r.cause === "split") {
+        // A delimiter landed inside a picture: the link pauses in mid-frame. Record
+        // afresh (for a new key frame) and wait longer before the next delimiter.
+        rec.splits += 1;
+        rec.flushIdleMs =
+          rec.splits > H264_FLUSH_MAX_SPLITS
+            ? 0
+            : Math.min(H264_FLUSH_SILENCE_MAX_MS, Math.max(H264_FLUSH_SILENCE_MS, rec.flushIdleMs * 2));
+        switchTo(startRecord, 100);
+        return;
+      }
+      const verdict = classifyScreenrecordOutput(r.text);
+      if (verdict.timeLimitRejected && r.timeLimit === 0) {
+        // The help text promised more than this build accepts.
+        unlimitedRecordBySerial.set(serial, false);
+        switchTo(startRecord, 100);
+        return;
+      }
+      if (verdict.secure) {
+        report(
+          makeRpcError(
+            trOr("error.secureContent", "The screen shows protected content that cannot be recorded."),
+            "CAPTURE_BLOCKED",
+            0,
+            false,
+            undefined,
+          ),
+          false,
+        );
+        standIn();
+        return;
+      }
+      if (verdict.unsupported) {
+        recordUnsupportedAt.set(serial, System.Now());
+        rec.off = true;
+        switchTo(startScreencap, 0);
+        return;
+      }
+      if (verdict.displayLost) {
+        // The named panel is gone (a fold) or powered down. Recording without naming
+        // one would take whichever panel comes first, so ask which is in use now.
+        rec.displayLost += 1;
+        const lost = rec.displayLost;
+        endCapture();
+        epoch += 1;
+        const mine = epoch;
+        void reprobe(serial).then(() => {
+          // A changed panel restarted this stream already, and with it the epoch.
+          if (!current(mine)) return;
+          report(
+            makeRpcError(
+              trOr("error.displayUnavailable", "The device display is off or not available."),
+              "CAPTURE_BLOCKED",
+              0,
+              false,
+              undefined,
+            ),
+            false,
+          );
+          if (lost >= SCREENRECORD_START_ATTEMPTS) {
+            rec.displayLost = 0;
+            standIn();
+            return;
+          }
+          switchTo(startRecord, Math.min(8000, 500 * 2 ** Math.min(lost - 1, 4)));
+        });
+        return;
+      }
+      const cleanExit = r.cause === "exit" && !!r.exit && r.exit.code === 0 && !r.exit.error && !r.exit.timedOut;
+      // `adb exec-out` exits 0 whatever the device command did. Any other status is
+      // adb's own failure (device offline, transport closed), which no option can fix.
+      const deviceSide = cleanExit || r.cause === "stall" || (r.cause === "silent" && !r.gotVideo);
+      if (cleanExit && !r.gotVideo && r.displayId && !rec.droppedDisplayId && (verdict.displayIdRejected || r.text === "")) {
+        // No `--display-id` on this build: it says so, or says nothing at all.
+        rec.droppedDisplayId = true;
+        rec.useDisplayId = false;
+        switchTo(startRecord, 100);
+        return;
+      }
+      if (cleanExit) {
+        const limitMs = r.timeLimit > 0 ? r.timeLimit * 1000 : 0;
+        const planned = limitMs > 0 && r.elapsed >= limitMs - Math.min(15000, limitMs * 0.1);
+        if (planned && !r.gotFrame) {
+          // A whole recording without one picture: the screen is off or capture is blocked.
+          report(
+            makeRpcError(
+              trOr("error.noFrames", "The device sent no frames. It may be asleep, locked, or showing secure content."),
+              "CAPTURE_BLOCKED",
+              0,
+              false,
+              undefined,
+            ),
+            false,
+          );
+          standIn();
+          return;
+        }
+        if (planned || r.gotFrame) {
+          // The time limit was reached, or a working recording ended: start the next one.
+          rec.rapid = r.elapsed < 1500 ? rec.rapid + 1 : 0;
+          if (rec.rapid <= 4) {
+            switchTo(startRecord, r.elapsed < 1500 ? 200 : 50);
+            return;
+          }
+          rec.rapid = 0;
+        }
+      }
+      if (deviceSide && !r.gotVideo && r.sized && !rec.droppedSize) {
+        // The encoder may refuse the requested size: record at the device's own.
+        rec.droppedSize = true;
+        rec.useSize = false;
+        switchTo(startRecord, 100);
+        return;
+      }
+      rec.failures += 1;
+      /** @type {string} */
+      let reason;
+      if (r.cause === "silent") reason = "screenrecord produced no picture";
+      else if (r.cause === "stall") reason = "screenrecord printed an error and produced no video";
+      else if (r.cause === "ffmpeg") reason = "ffmpeg stopped";
+      else if (r.cause === "backlog") reason = "ffmpeg stopped decoding";
+      else if (cleanExit) reason = "screenrecord exited without producing video";
+      else reason = "screenrecord was interrupted";
+      const tail = (r.text || r.detail).replace(/\s+/g, " ").trim().slice(0, 300);
+      report(makeRpcError(tail ? `${reason}: ${tail}` : reason, "COMMAND_FAILED", 0, false, undefined), false);
+      // A recording that stays silent costs seconds each time: screencap takes over at once.
+      if (r.cause === "silent" || rec.failures >= SCREENRECORD_START_ATTEMPTS) {
+        standIn();
+        return;
+      }
+      switchTo(startRecord, Math.min(5000, 500 * 2 ** Math.min(rec.failures - 1, 4)));
+    };
+
+    /**
+     * Records the screen as H.264 and has ffmpeg turn each picture into a JPEG.
+     * @param {number} mine
+     */
+    function startRecord(mine) {
+      const display = captureDisplay(serial);
+      const target = Number(options.maxWidth);
+      const out = mirrorSize(display.width, display.height, Number.isFinite(target) && target > 0 ? target : 540);
+      // Without a known display there is nothing to size the recording by.
+      const sized = rec.useSize && display.known;
+      const recSize = alignScreenrecordSize(out.width, out.height);
+      // `screenrecord` fits the display into the 16-aligned video and pads the rest:
+      // the bars are cut off again, so a tap lands where it was aimed.
+      const crop = sized ? screenrecordContentRect(recSize.width, recSize.height, display.width, display.height) : null;
+      const displayId = rec.useDisplayId ? captureDisplayId(serial) : "";
+      const timeLimit = unlimitedRecordBySerial.get(serial) === true ? 0 : SCREENRECORD_TIME_LIMIT_SECONDS;
+      const quality = Number(options.quality);
+      backend = "screenrecord";
+
+      const ff = spawnProcess({
+        program: tools.ffmpeg.path || "",
+        args: buildH264ToMjpegArgs({
+          width: out.width,
+          quality: Number.isFinite(quality) && quality > 0 ? quality : MJPEG_QUALITY,
+          crop,
+        }),
+        encoding: "bytes",
+        keepStdin: true,
+      });
+      if (!hasByteOutput(ff) || typeof ff.WriteBytes !== "function") {
+        // This host cannot pipe bytes through a child process.
+        killProcess(ff);
+        rec.off = true;
+        startScreencap(mine);
+        return;
+      }
+      const adbProc = spawnProcess({
+        program: tools.adb.path || "",
+        args: buildScreenrecordArgs(serial, {
+          displayId,
+          width: sized ? recSize.width : 0,
+          height: sized ? recSize.height : 0,
+          timeLimit,
+        }),
+        encoding: "bytes",
+      });
+      if (!hasByteOutput(adbProc)) {
+        killProcess(ff);
+        killProcess(adbProc);
+        rec.off = true;
+        startScreencap(mine);
+        return;
+      }
+
+      const extractor = new MpjpegExtractor();
+      const startedAt = System.Now();
+      let ended = false;
+      let gotFrame = false;
+      /** @type {ProcessExit | null} */
+      let adbExit = null;
+      let adbErr = "";
+      let ffErr = "";
+      /** H.264 written to ffmpeg since it last returned a picture. */
+      let backlog = 0;
+      /** The newest picture, waiting for the frame interval to pass. @type {Uint8Array | null} */
+      let held = null;
+      let lastEmitAt = 0;
+      /** @type {Record<"stall" | "first" | "drain" | "held", (() => void) | null>} */
+      const timers = { stall: null, first: null, drain: null, held: null };
+      /** @param {"stall" | "first" | "drain" | "held"} name */
+      const clear = (name) => {
+        const cancel = timers[name];
+        timers[name] = null;
+        if (cancel) cancel();
+      };
+
+      /** @type {(cause: "exit" | "stall" | "split" | "silent" | "ffmpeg" | "backlog") => void} */
+      let conclude = () => {};
+
+      const relay = new H264Relay({
+        flushIdleMs: rec.flushIdleMs,
+        now: () => System.Now(),
+        schedule: later,
+        write: (bytes) => {
+          if (ended) return;
+          try {
+            ff.WriteBytes(bytes);
+          } catch {
+            // ffmpeg is gone; its exit ends this recording
+            return;
+          }
+          backlog += bytes.length;
+          if (backlog > FFMPEG_BACKLOG_MAX_BYTES) conclude("backlog");
+        },
+        onText: () => {
+          // Text instead of video: if neither video nor an exit follows, that was the answer.
+          if (!timers.stall) timers.stall = later(SCREENRECORD_TEXT_STALL_MS, () => conclude("stall"));
+        },
+        onVideo: () => clear("stall"),
+        onSplit: () => conclude("split"),
+      });
+
+      const finish = () => {
+        if (ended) return;
+        ended = true;
+        relay.close();
+        clear("stall");
+        clear("first");
+        clear("drain");
+        clear("held");
+        held = null;
+        killProcess(adbProc);
+        killProcess(ff);
+      };
+
+      conclude = (cause) => {
+        if (ended || !current(mine)) return;
+        const gotVideo = relay.videoBytes > 0;
+        // Text printed before a stream that did start (a preamble) is not an error.
+        const text = gotVideo ? "" : `${relay.text}\n${adbErr}`.trim();
+        const result = {
+          cause,
+          gotVideo,
+          gotFrame,
+          text,
+          detail: ffErr || adbErr,
+          elapsed: System.Now() - startedAt,
+          exit: adbExit,
+          sized,
+          displayId,
+          timeLimit,
+        };
+        finish();
+        afterRecord(result);
+      };
+      teardown = finish;
+
+      /** @param {Uint8Array} jpeg */
+      const emit = (jpeg) => {
+        const size = parseJpegSize(jpeg);
+        if (!size) return;
+        lastEmitAt = System.Now();
+        deliver({
+          kind: "encoded",
+          bytes: jpeg,
+          mime: "image/jpeg",
+          width: size.width,
+          height: size.height,
+          deviceWidth: display.width,
+          deviceHeight: display.height,
+          rotation: display.rotation,
+          backend: "screenrecord",
+        });
+      };
+
+      /**
+       * Hands on a picture no faster than the frame rate asked for. The newest one
+       * always gets through in the end, so the screen never stops a picture short.
+       * @param {Uint8Array} jpeg
+       */
+      const offer = (jpeg) => {
+        const wait = lastEmitAt + 1000 / frameRate() - System.Now();
+        if (wait <= 2) {
+          clear("held");
+          held = null;
+          emit(jpeg);
+          return;
+        }
+        held = jpeg;
+        if (timers.held) return;
+        timers.held = later(wait, () => {
+          timers.held = null;
+          const next = held;
+          held = null;
+          if (next && !ended && current(mine)) emit(next);
+        });
+      };
+
+      try {
+        ff.OutputBytes.Connect((stream, chunk) => {
+          if (ended || !current(mine) || !chunk || chunk.length === 0) return;
+          if (stream === "stderr") {
+            ffErr = appendTail(ffErr, chunk);
+            return;
+          }
+          const frames = extractor.push(chunk);
+          if (frames.length === 0) return;
+          backlog = 0;
+          if (!gotFrame) {
+            gotFrame = true;
+            clear("first");
+            rec.failures = 0;
+            rec.displayLost = 0;
+            rec.retryWaitMs = SCREENRECORD_RETRY_MS;
+          }
+          // Only the newest of a burst is worth showing.
+          offer(frames[frames.length - 1]);
+        });
+        ff.Exited.Connect(() => {
+          if (ended || !current(mine)) return;
+          // With the recording over, ffmpeg ending is part of it; otherwise it failed.
+          if (!adbExit) conclude("ffmpeg");
+        });
+        adbProc.OutputBytes.Connect((stream, chunk) => {
+          if (ended || !current(mine) || !chunk || chunk.length === 0) return;
+          if (stream === "stderr") {
+            adbErr = appendTail(adbErr, chunk);
+            return;
+          }
+          relay.push(chunk);
+        });
+        adbProc.Exited.Connect((exit) => {
+          if (ended || !current(mine) || adbExit) return;
+          adbExit = exit || { timedOut: false, killed: false };
+          // The last output can trail the exit: give it a moment before judging.
+          timers.drain = later(EXIT_DRAIN_MS, () => conclude("exit"));
+        });
+      } catch {
+        finish();
+        rec.off = true;
+        if (current(mine)) startScreencap(mine);
+        return;
+      }
+      timers.first = later(SCREENRECORD_FIRST_FRAME_MS, () => {
+        timers.first = null;
+        if (!gotFrame) conclude("silent");
+      });
+    }
+
+    /**
+     * Captures frame after frame with `screencap`: raw pixels when they fit, else PNG.
+     * @param {number} mine
+     */
+    function startScreencap(mine) {
+      const adbPath = tools.adb.path || "";
+      backend = rawCapture ? "screencap-rgba" : "screencap-png";
+      let over = false;
+      /** @type {{ kill: () => void } | null} */
+      let inFlight = null;
+      /** @type {(() => void) | null} */
+      let wake = null;
+      teardown = () => {
+        over = true;
+        const run = inFlight;
+        inFlight = null;
+        if (run) run.kill();
+        if (wake) wake();
+      };
+      /**
+       * @param {number} ms
+       * @returns {Promise<void>}
+       */
+      const pause = (ms) =>
+        new Promise((resolve) => {
+          if (over || !current(mine)) {
+            resolve();
+            return;
+          }
+          const cancel = later(ms, () => {
+            wake = null;
+            resolve();
+          });
+          wake = () => {
+            wake = null;
+            cancel();
+            resolve();
+          };
+        });
+      const loop = async () => {
+        let failures = 0;
+        while (!over && current(mine)) {
+          if (rec.retryAt > 0 && System.Now() >= rec.retryAt && recordPossible()) {
+            // Screencap was only standing in: try the recording once more.
+            rec.retryAt = 0;
+            rec.failures = SCREENRECORD_START_ATTEMPTS - 1;
+            switchTo(startRecord, 0);
+            return;
+          }
+          const startedAt = System.Now();
+          const display = captureDisplay(serial);
+          const raw = rawCapture && !(display.known && display.width * display.height * 4 >= RAW_FRAME_MAX_BYTES);
+          const displayId = captureWithDisplayId ? captureDisplayId(serial) : "";
+          const args = ["-s", serial, "exec-out", "screencap"];
+          if (!raw) args.push("-p");
+          if (displayId) args.push("-d", displayId);
+          const run = raw
+            ? runBytes({ program: adbPath, args, timeout: 12 }, RAW_FRAME_MAX_BYTES + 65536, (bytes) => parseRawScreencap(bytes) !== null)
+            : runBytes({ program: adbPath, args, timeout: 12 }, PNG_CAPTURE_MAX_BYTES, (bytes) => findPngBytes(bytes) !== null);
+          inFlight = run;
+          const out = await run.promise;
+          if (inFlight === run) inFlight = null;
+          if (over || !current(mine)) return;
+          let shown = false;
+          if (raw) {
+            const parsed = out.stdout.length > 0 ? parseRawScreencap(out.stdout) : null;
+            if (parsed && parsed.pixels.length < RAW_FRAME_MAX_BYTES) {
+              // RGBX leaves the fourth byte undefined; a screen is opaque either way.
+              forceOpaque(parsed.pixels);
+              deliver({
+                kind: "rgba",
+                bytes: parsed.pixels,
+                width: parsed.width,
+                height: parsed.height,
+                deviceWidth: parsed.width,
+                deviceHeight: parsed.height,
+                rotation: display.rotation,
+                backend: "screencap-rgba",
+              });
+              shown = true;
+            } else if (parsed || out.stdout.length > RAW_HEADER_SEARCH_BYTES) {
+              // The device answered, but not with pixels this path can show (another
+              // pixel format, or a frame too large): PNG from here on.
+              rawCapture = false;
+              continue;
+            }
+          } else {
+            const png = out.stdout.length > 0 ? findPngBytes(out.stdout) : null;
+            if (png) {
+              deliver({
+                kind: "encoded",
+                bytes: png.bytes,
+                mime: "image/png",
+                width: png.width,
+                height: png.height,
+                deviceWidth: png.width,
+                deviceHeight: png.height,
+                rotation: display.rotation,
+                backend: "screencap-png",
+              });
+              shown = true;
+            }
+          }
+          if (!shown) {
+            failures += 1;
+            if (displayId && failures === 2) {
+              // The named panel brings no picture: ask which one is in use now, and
+              // capture without naming one when the answer stays the same.
+              await reprobe(serial);
+              if (over || !current(mine)) return;
+              if (captureDisplayId(serial) === displayId) captureWithDisplayId = false;
+            }
+            report(makeRpcError(captureFailure(out), "COMMAND_FAILED", 0, false, undefined), false);
+            await pause(Math.min(2000, 250 * failures));
+            continue;
+          }
+          failures = 0;
+          // Always let go of the thread between frames, however slow the capture was.
+          await pause(Math.max(4, 1000 / frameRate() - (System.Now() - startedAt)));
+        }
+      };
+      void loop().catch(() => {});
+    }
+
+    /**
+     * @param {number} mine
+     */
+    const choose = (mine) => {
+      if (recordPossible() && !(rec.retryAt > System.Now())) startRecord(mine);
+      else startScreencap(mine);
+    };
+
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      stream.stopped = true;
+      epoch += 1;
+      endCapture();
+      activeStreams.delete(stream);
+      unwatchDisplay(serial);
+    };
+
+    /** @type {LocalStream} */
+    const stream = {
+      serial,
+      stopped: false,
+      stop,
+      restart: (reason) => {
+        if (stopped || !started) return;
+        if (reason === "screen") {
+          // The screen came on: worth another try only while the recording is not running.
+          if (!(rec.retryAt > 0)) return;
+        }
+        rec.useDisplayId = true;
+        rec.droppedDisplayId = false;
+        rec.useSize = true;
+        rec.droppedSize = false;
+        rec.failures = 0;
+        rec.displayLost = 0;
+        rec.rapid = 0;
+        rec.retryAt = 0;
+        rec.retryWaitMs = SCREENRECORD_RETRY_MS;
+        captureWithDisplayId = true;
+        switchTo(choose, 0);
+      },
+    };
+    activeStreams.add(stream);
+    watchDisplay(serial);
+
+    epoch += 1;
+    const first = epoch;
+    void (async () => {
+      try {
+        await ensureAdb();
+      } catch (err) {
+        if (current(first)) report(err, true);
+        return;
+      }
+      if (!current(first)) return;
+      // The first tap should not wait for a shell to start.
+      openShell(serial);
+      await ensureMetadata(serial);
+      if (!current(first)) return;
+      started = true;
+      choose(first);
+    })();
+
+    return {
+      stop,
+      restart: () => stream.restart("display"),
+      backend: () => backend,
+      running: () => !stopped,
+    };
   }
 
   /**
@@ -1985,73 +4811,177 @@ function createLocalAdb(env) {
     return run;
   }
 
+  /** Key presses one batched `key` command may ask for. */
+  const KEY_BATCH_MAX = 100;
+  /** Swipes one batched `scroll` command may ask for. */
+  const SCROLL_STEPS_MAX = 50;
+  /** How long a rotation is given to show on the display before the reading is taken as it is. */
+  const ROTATION_SETTLE_MS = 1500;
+  /** A device shell answer that means `wm` does not know the command. */
+  const WM_REFUSED_RE = /unknown\s+command|bad\s+command|usage:|error:|exception/i;
+
   /**
+   * The `input keyevent` name of a panel key, or "".
+   * @param {string} key
+   * @returns {string}
+   */
+  function keyName(key) {
+    if (Object.prototype.hasOwnProperty.call(KEY_NAMES, key)) return KEY_NAMES[key];
+    if (/^KEYCODE_[A-Z0-9_]+$/.test(key)) return key;
+    if (/^\d+$/.test(key)) return key;
+    if (/^[A-Za-z0-9_]+$/.test(key)) return `KEYCODE_${key.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toUpperCase()}`;
+    return "";
+  }
+
+  /**
+   * Presses a key `count` times: one `input keyevent` with the key repeated, which the
+   * device runs as one process.
    * @param {string} serial
    * @param {string} key
+   * @param {number} [count]
    * @returns {Promise<void>}
    */
-  async function keyEvent(serial, key) {
-    if (key === "selectAll") {
-      await adbShell(serial, ["input", "keycombination", "113", "29"]);
+  async function keyEvent(serial, key, count) {
+    const times = Math.round(clampNumber(Number.isFinite(Number(count)) && Number(count) > 0 ? count : 1, 1, KEY_BATCH_MAX));
+    const combo = key === "selectAll" ? ["113", "29"] : key === "undo" ? ["113", "54"] : null;
+    if (combo) {
+      for (let i = 0; i < times; i += 1) await deviceShell(serial, ["input", "keycombination", ...combo]);
       return;
     }
-    if (key === "undo") {
-      await adbShell(serial, ["input", "keycombination", "113", "54"]);
-      return;
-    }
-    let name = "";
-    if (Object.prototype.hasOwnProperty.call(KEY_NAMES, key)) {
-      name = KEY_NAMES[key];
-    } else if (/^KEYCODE_[A-Z0-9_]+$/.test(key)) {
-      name = key;
-    } else if (/^\d+$/.test(key)) {
-      name = key;
-    } else if (/^[A-Za-z0-9_]+$/.test(key)) {
-      name = `KEYCODE_${key.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toUpperCase()}`;
-    }
+    const name = keyName(key);
     if (!name) {
       throw makeRpcError(tr("error.unknownKey", { key }), "INVALID_ARGUMENT", 0, false, undefined);
     }
-    await adbShell(serial, ["input", "keyevent", name]);
+    await deviceShell(serial, ["input", "keyevent", ...Array.from({ length: times }, () => name)]);
   }
 
   /**
+   * The rotation the display shows now: the display manager's own reading, else the
+   * cached metadata. Never `user_rotation`, which is only the last locked rotation and
+   * says nothing while auto-rotate is on.
+   * @param {string} serial
+   * @returns {Promise<Rotation>}
+   */
+  async function currentRotation(serial) {
+    try {
+      const reading = await readDisplay(serial);
+      if (reading && reading.rotation !== undefined) {
+        await adoptDisplay(serial, reading);
+        return reading.rotation;
+      }
+    } catch {
+      // the metadata answers instead
+    }
+    let meta = metadataBySerial.get(serial) || null;
+    if (!meta) {
+      try {
+        meta = await probeMetadata(serial, true);
+      } catch {
+        meta = null;
+      }
+    }
+    return meta && meta.display ? meta.display.rotation : 0;
+  }
+
+  /**
+   * Reads the display until it shows `wanted` (or `ROTATION_SETTLE_MS` passed, as when
+   * the app on screen is locked to one orientation), and reports what it really shows.
+   * The reading updates the cache, the panel, the server and running streams.
+   * @param {string} serial
+   * @param {Rotation | undefined} wanted
+   * @returns {Promise<{ ok: true, rotation: Rotation, display?: DeviceDisplay }>}
+   */
+  async function settleRotation(serial, wanted) {
+    const deadline = System.Now() + ROTATION_SETTLE_MS;
+    /** @type {LocalDeviceMetadata | null} */
+    let meta = null;
+    for (;;) {
+      await task.wait(0.2);
+      /** @type {DisplayReading | null} */
+      let reading = null;
+      try {
+        reading = await readDisplay(serial);
+      } catch {
+        reading = null;
+      }
+      // A device that cannot say where its display stands is not asked again.
+      if (!reading) break;
+      meta = await adoptDisplay(serial, reading);
+      if (wanted === undefined || reading.rotation === wanted || System.Now() >= deadline) break;
+    }
+    if (!meta) {
+      try {
+        meta = /** @type {LocalDeviceMetadata | null} */ (await probeMetadata(serial, true));
+      } catch {
+        meta = metadataBySerial.get(serial) || null;
+      }
+    }
+    const display = meta && meta.display ? meta.display : undefined;
+    const rotation = display ? display.rotation : wanted !== undefined ? wanted : 0;
+    return display ? { ok: true, rotation, display } : { ok: true, rotation };
+  }
+
+  /**
+   * Turns the display a quarter to the right (`direction` > 0) or left, from the
+   * rotation it shows now.
    * @param {string} serial
    * @param {number} direction
-   * @returns {Promise<void>}
+   * @returns {Promise<{ ok: true, rotation: Rotation, display?: DeviceDisplay }>}
    */
   async function rotate(serial, direction) {
-    const curText = await adbShell(serial, ["settings", "get", "system", "user_rotation"]);
-    const current = Number.parseInt(curText.trim(), 10);
-    const base = Number.isFinite(current) ? current : 0;
-    const next = (base + (direction < 0 ? 3 : 1)) % 4;
-    await rotateTo(serial, next);
+    const base = await currentRotation(serial);
+    return rotateTo(serial, (base + (direction < 0 ? 3 : 1)) % 4);
   }
 
   /**
+   * Locks the display in `target` (0-3) and waits for it to get there. Rotation stays
+   * the user's: no `wm fixed-to-user-rotation`, which would force every app into it
+   * and outlive the session.
    * @param {string} serial
    * @param {number} target
-   * @returns {Promise<void>}
+   * @returns {Promise<{ ok: true, rotation: Rotation, display?: DeviceDisplay }>}
    */
   async function rotateTo(serial, target) {
-    const rotation = ((Math.round(target) % 4) + 4) % 4;
-    const adb = requireAdb();
-    const fixed = await Process.RunAsync({
-      program: adb,
-      args: ["-s", serial, "shell", "wm", "fixed-to-user-rotation", "enabled"],
-      timeout: 10,
-    });
-    const lock = await Process.RunAsync({
-      program: adb,
-      args: ["-s", serial, "shell", "wm", "user-rotation", "lock", String(rotation)],
-      timeout: 10,
-    });
-    if (!lock || !lock.ok || (fixed && fixed.ok === false)) {
-      await adbShell(serial, ["settings", "put", "system", "accelerometer_rotation", "0"]);
-      await adbShell(serial, ["settings", "put", "system", "user_rotation", String(rotation)]);
+    const rotation = /** @type {Rotation} */ (((Math.round(Number(target) || 0) % 4) + 4) % 4);
+    let locked = false;
+    try {
+      const out = await deviceShell(serial, ["wm", "user-rotation", "lock", String(rotation)], { timeout: 10 });
+      locked = !WM_REFUSED_RE.test(out);
+    } catch {
+      locked = false;
     }
-    await task.wait(0.4);
-    await probeMetadata(serial, true);
+    if (!locked) {
+      // Before Android 10 `wm` has no `user-rotation`: the settings do the same.
+      await deviceShell(serial, ["settings", "put", "system", "accelerometer_rotation", "0"]);
+      await deviceShell(serial, ["settings", "put", "system", "user_rotation", String(rotation)]);
+    }
+    return settleRotation(serial, rotation);
+  }
+
+  /**
+   * Gives rotation back to the sensor.
+   * @param {string} serial
+   * @returns {Promise<{ ok: true, rotation: Rotation, display?: DeviceDisplay }>}
+   */
+  async function rotateAuto(serial) {
+    // Undoes what earlier versions of this panel set. Android 12 and later reset it
+    // with "default"; Android 10 and 11 know only "enabled" and "disabled".
+    for (const value of ["default", "disabled"]) {
+      try {
+        const out = await deviceShell(serial, ["wm", "fixed-to-user-rotation", value], { timeout: 10 });
+        if (!WM_REFUSED_RE.test(out)) break;
+      } catch {
+        // try the older value, or there is nothing to undo
+      }
+    }
+    try {
+      const out = await deviceShell(serial, ["wm", "user-rotation", "free"], { timeout: 10 });
+      if (WM_REFUSED_RE.test(out)) throw makeRpcError(out.trim(), "COMMAND_FAILED", 0, false, undefined);
+    } catch {
+      // the setting below frees it everywhere
+    }
+    await deviceShell(serial, ["settings", "put", "system", "accelerometer_rotation", "1"]);
+    return settleRotation(serial, undefined);
   }
 
   /**
@@ -2382,29 +5312,33 @@ function createLocalAdb(env) {
    */
   async function clearFocusedText(serial) {
     try {
-      await adbShell(serial, ["input", "keycombination", "113", "29"]);
-      await adbShell(serial, ["input", "keyevent", "67"]);
+      await deviceShell(serial, ["input", "keycombination", "113", "29"]);
+      await deviceShell(serial, ["input", "keyevent", "67"]);
       return;
     } catch {
       // fall back below
     }
-    await adbShell(serial, ["input", "keyevent", "KEYCODE_MOVE_END"]);
-    await adbShell(serial, ["input", "keyevent", ...Array.from({ length: 64 }, () => "67")]);
+    await deviceShell(serial, ["input", "keyevent", "KEYCODE_MOVE_END"]);
+    await deviceShell(serial, ["input", "keyevent", ...Array.from({ length: 64 }, () => "67")]);
   }
 
   /**
+   * Types `text`; `commit` presses Enter after it.
    * @param {string} serial
    * @param {string} text
+   * @param {boolean} [commit]
    * @returns {Promise<void>}
    */
-  async function typeText(serial, text) {
+  async function typeText(serial, text, commit) {
     for (const step of escapeInputText(text)) {
       if (step.kind === "key") {
-        await adbShell(serial, ["input", "keyevent", step.keycode]);
+        await deviceShell(serial, ["input", "keyevent", step.keycode]);
       } else {
-        await adbShell(serial, ["input", "text", step.text], { raw: true });
+        // Already escaped for the device shell, which parses it the same either way.
+        await deviceShell(serial, ["input", "text", step.text], { raw: true });
       }
     }
+    if (commit === true) await deviceShell(serial, ["input", "keyevent", "KEYCODE_ENTER"]);
   }
 
   /** Input kinds that change the device and must reach it in order. */
@@ -2440,9 +5374,9 @@ function createLocalAdb(env) {
       const duration = Number(p.durationMs);
       if (Number.isFinite(duration) && duration >= 400) {
         const clamped = Math.round(clampNumber(duration, 400, 10000));
-        await adbShell(serial, ["input", "swipe", String(x), String(y), String(x), String(y), String(clamped)]);
+        await deviceShell(serial, ["input", "swipe", String(x), String(y), String(x), String(y), String(clamped)]);
       } else {
-        await adbShell(serial, ["input", "tap", String(x), String(y)]);
+        await deviceShell(serial, ["input", "tap", String(x), String(y)]);
       }
       return { ok: true, x, y };
     }
@@ -2452,33 +5386,32 @@ function createLocalAdb(env) {
       const x2 = Math.round(Number(p.x2) || 0);
       const y2 = Math.round(Number(p.y2) || 0);
       const durationMs = Math.round(clampNumber(p.durationMs === undefined ? 250 : p.durationMs, 50, 5000));
-      await adbShell(serial, ["input", "swipe", String(x1), String(y1), String(x2), String(y2), String(durationMs)]);
+      await deviceShell(serial, ["input", "swipe", String(x1), String(y1), String(x2), String(y2), String(durationMs)]);
       return { ok: true };
     }
     if (kind === "longPress" || kind === "long-press" || kind === "longpress") {
       const x = Math.round(Number(p.x) || 0);
       const y = Math.round(Number(p.y) || 0);
       const durationMs = Math.round(clampNumber(p.durationMs === undefined ? 650 : p.durationMs, 400, 5000));
-      await adbShell(serial, ["input", "swipe", String(x), String(y), String(x), String(y), String(durationMs)]);
+      await deviceShell(serial, ["input", "swipe", String(x), String(y), String(x), String(y), String(durationMs)]);
       return { ok: true };
     }
     if (kind === "type") {
       const text = String(p.text === undefined || p.text === null ? "" : p.text);
       if (p.clear === true) await clearFocusedText(serial);
-      if (text.length > 0) await typeText(serial, text);
+      await typeText(serial, text, p.commit === true);
       return { ok: true };
     }
     if (kind === "key") {
-      await keyEvent(serial, String(p.key || ""));
+      await keyEvent(serial, String(p.key || ""), p.count);
       return { ok: true };
     }
     if (kind === "rotate") {
-      if (typeof p.rotation === "number" && Number.isFinite(p.rotation)) {
-        await rotateTo(serial, p.rotation);
-      } else {
-        await rotate(serial, p.direction === "left" ? -1 : 1);
-      }
-      return { ok: true };
+      if (p.orientation === "auto") return rotateAuto(serial);
+      if (p.orientation === "landscape") return rotateTo(serial, 1);
+      if (p.orientation === "portrait") return rotateTo(serial, 0);
+      if (typeof p.rotation === "number" && Number.isFinite(p.rotation)) return rotateTo(serial, p.rotation);
+      return rotate(serial, p.direction === "left" ? -1 : 1);
     }
     if (kind === "appearance") {
       return appearance(serial, String(p.mode || (p.dark === true ? "dark" : p.dark === false ? "light" : "toggle")));
@@ -2553,7 +5486,7 @@ function createLocalAdb(env) {
     for (const dev of cachedDevices) {
       if (dev.avdName === key || dev.serial === key) return dev.serial;
     }
-    const devices = await listDevicesRaw(false);
+    const devices = (await listDevicesRaw(false)) || [];
     for (const dev of devices) {
       if (dev.avdName === key || dev.serial === key) return dev.serial;
     }
@@ -2578,7 +5511,8 @@ function createLocalAdb(env) {
     for (let i = 0; i < 16; i += 1) {
       await task.wait(0.5);
       const devices = await listDevicesRaw(false);
-      if (!devices.some((d) => d.serial === serial)) break;
+      // A list that could not be read says nothing about whether it is gone.
+      if (devices && !devices.some((d) => d.serial === serial)) break;
     }
     cachedDevices = cachedDevices.filter((d) => d.serial !== serial);
     forgetSerial(serial);
@@ -2799,15 +5733,43 @@ function createLocalAdb(env) {
   }
 
   /**
+   * The sessions this window has open, those with a device attached first, so the
+   * 64-id cap never leaves one of them out: the server keeps those sessions' leases
+   * of this bridge's devices from idling out.
    * @returns {string[]}
    */
   function safeSessionIds() {
+    /** @type {string[]} */
+    const out = activeSessionIds.slice();
     try {
       const ids = env.getSessionIds();
-      return Array.isArray(ids) ? ids.filter((id) => typeof id === "string" && id).slice(0, 64) : [];
+      if (Array.isArray(ids)) {
+        for (const id of ids) {
+          if (typeof id === "string" && id && !out.includes(id)) out.push(id);
+        }
+      }
     } catch {
-      return [];
+      // the attached sessions alone
     }
+    return out.slice(0, 64);
+  }
+
+  /**
+   * Hears which sessions have a device attached. A change reaches the server with the
+   * next heartbeat, which is sent at once.
+   * @param {unknown} sessionIds
+   */
+  function setActiveSessions(sessionIds) {
+    /** @type {string[]} */
+    const next = [];
+    if (Array.isArray(sessionIds)) {
+      for (const id of sessionIds) {
+        if (typeof id === "string" && id && !next.includes(id)) next.push(id);
+      }
+    }
+    if (next.join("\n") === activeSessionIds.join("\n")) return;
+    activeSessionIds = next;
+    if (bridge.token && bridge.beatNow) bridge.beatNow();
   }
 
   /**
@@ -2940,14 +5902,14 @@ function createLocalAdb(env) {
     let dy = args.dy !== undefined ? args.dy : args.deltaY;
     const direction = String(args.direction || "").toLowerCase();
     const minDim = Math.min(info.width, info.height);
-    const steps = Math.max(1, Math.min(50, Math.round(Number(args.steps) || 1)));
+    // One swipe's worth: `steps` repeats it (see the `scroll` command).
     const baseAmount =
       args.amount !== undefined
         ? scale(args.amount, minDim)
         : args.distance !== undefined
           ? scale(args.distance, minDim)
           : minDim * 0.4;
-    const amount = Math.max(10, Math.min(minDim * 0.75, baseAmount * steps));
+    const amount = Math.max(10, Math.min(minDim * 0.75, baseAmount));
     if (direction && (dx === undefined || dy === undefined)) {
       if (direction === "down") {
         dx = 0;
@@ -3173,20 +6135,24 @@ function createLocalAdb(env) {
         return { ok: true, result: await input(serial, "longPress", { ...pt, durationMs: args.durationMs !== undefined ? args.durationMs : args.duration }) };
       }
       if (op === "scroll") {
+        // `steps` swipes of `amount` each (the `input.batch` capability).
         const scroll = await bridgeScrollParams(args, serial);
         const info = displayInfo(serial);
         const x2 = Math.max(0, Math.min(info.width - 1, scroll.x + scroll.dx));
         const y2 = Math.max(0, Math.min(info.height - 1, scroll.y + scroll.dy));
-        return {
-          ok: true,
-          result: await input(serial, "swipe", {
-            x1: scroll.x,
-            y1: scroll.y,
-            x2,
-            y2,
-            durationMs: args.durationMs !== undefined ? args.durationMs : 260,
-          }),
+        const steps = Math.round(clampNumber(Number(args.steps) > 0 ? args.steps : 1, 1, SCROLL_STEPS_MAX));
+        const swipe = {
+          x1: scroll.x,
+          y1: scroll.y,
+          x2,
+          y2,
+          durationMs: args.durationMs !== undefined ? args.durationMs : 260,
         };
+        // One place in the device's input queue for all of them.
+        await serialized(serial, async () => {
+          for (let i = 0; i < steps; i += 1) await runInput(serial, "swipe", swipe);
+        });
+        return { ok: true, result: { ok: true, steps } };
       }
       if (op === "type") {
         return {
@@ -3194,34 +6160,28 @@ function createLocalAdb(env) {
           result: await input(serial, "type", {
             text: String(args.text === undefined || args.text === null ? "" : args.text),
             clear: args.clear === true,
+            commit: args.commit === true,
           }),
         };
       }
       if (op === "key") {
-        return { ok: true, result: await input(serial, "key", { key: String(args.key || args.keycode || args.name || "") }) };
+        const count = Math.round(clampNumber(Number(args.count) > 0 ? args.count : 1, 1, KEY_BATCH_MAX));
+        const result = await input(serial, "key", { key: String(args.key || args.keycode || args.name || ""), count });
+        return { ok: true, result: { ...result, count } };
       }
       if (op === "rotate") {
-        const orientation =
-          args.orientation === "landscape" || args.orientation === "portrait"
-            ? args.orientation
-            : "";
-        await serialized(serial, async () => {
-          if (orientation === "landscape") {
-            await rotateTo(serial, 1);
-          } else if (orientation === "portrait") {
-            await rotateTo(serial, 0);
-          } else if (args.orientation === "auto") {
-            await adbShell(serial, ["wm", "fixed-to-user-rotation", "disabled"]);
-            await adbShell(serial, ["wm", "user-rotation", "free"]);
-            await adbShell(serial, ["settings", "put", "system", "accelerometer_rotation", "1"]);
-          } else if (typeof args.rotation === "number" && Number.isFinite(args.rotation)) {
-            await rotateTo(serial, args.rotation);
-          } else {
-            await rotate(serial, args.direction === "left" ? -1 : 1);
-          }
-          await probeMetadata(serial, true);
-        });
-        return { ok: true, result: { ok: true } };
+        /** @type {Record<string, any>} */
+        const params = {};
+        if (args.orientation === "landscape" || args.orientation === "portrait" || args.orientation === "auto") {
+          params.orientation = args.orientation;
+        } else if (typeof args.rotation === "number" && Number.isFinite(args.rotation)) {
+          params.rotation = args.rotation;
+        } else {
+          params.direction = args.direction === "left" ? "left" : "right";
+        }
+        // The rotation reads the display itself once it settled: no second probe.
+        const turned = await input(serial, "rotate", params);
+        return { ok: true, result: turned };
       }
       if (op === "appearance") {
         const mode = args.mode !== undefined ? String(args.mode) : args.dark === true ? "dark" : args.dark === false ? "light" : "toggle";
@@ -3324,37 +6284,43 @@ function createLocalAdb(env) {
   }
 
   /**
-   * Forgets a bridge token the server no longer accepts and schedules re-registration.
-   * Losing it right after registering means another window (or Desktop) with this
-   * bridge id took over: re-registering at once would knock that one out and the two
-   * would ping-pong forever, so wait past the server's 20 s bridge TTL, with jitter,
-   * longer after each repeat.
+   * Answers the server refusing this bridge's credentials, and says whether `err` was
+   * such a refusal. Anything else (a timeout, a plain HTTP 401 or 404 from a proxy, a
+   * server error) says nothing about the token, which is kept.
+   * - "unknown_bridge": the registration expired or the server restarted. Registering
+   *   again within a second keeps the device leases the server holds for a bridge
+   *   that comes back.
+   * - "token_mismatch": another holder (a second window) has this bridge id. It is
+   *   left alone until its registration lapses: `retryAfterMs` says when.
    * @param {unknown} err
+   * @param {string} tokenUsed The token the refused call presented.
+   * @returns {boolean}
    */
-  function dropBridgeToken(err) {
+  function onBridgeRefused(err, tokenUsed) {
+    const reason = bridgeAuthFailure(err);
+    if (!reason) return false;
+    // A newer registration already replaced the token that was refused.
+    if (!tokenUsed || bridge.token !== tokenUsed) return true;
     const now = System.Now();
-    const heldMs = bridge.registeredAt > 0 ? now - bridge.registeredAt : Number.POSITIVE_INFINITY;
     bridge.token = "";
     bridge.registered = false;
-    bridge.registeredAt = 0;
     bridge.error = errorMessage(err);
-    if (heldMs < BRIDGE_DISPLACED_WINDOW_MS) {
-      bridge.displacements = Math.min(bridge.displacements + 1, 4);
-      const base = Math.min(
-        BRIDGE_DISPLACED_BACKOFF_MAX_MS,
-        BRIDGE_DISPLACED_BACKOFF_MS * 2 ** (bridge.displacements - 1),
-      );
-      bridge.retryAt = now + base + Math.floor(Math.random() * 8000);
+    if (reason === "unknown_bridge") {
+      const spread = BRIDGE_REREGISTER_MAX_MS - BRIDGE_REREGISTER_MIN_MS;
+      bridge.retryAt = now + BRIDGE_REREGISTER_MIN_MS + Math.floor(Math.random() * spread);
     } else {
-      bridge.displacements = 0;
-      bridge.retryAt = now + 250 + Math.floor(Math.random() * 1500);
+      const hint = retryAfterHint(err);
+      const wait = Math.min(BRIDGE_RETRY_AFTER_MAX_MS, hint > 0 ? hint : BRIDGE_MISMATCH_RETRY_MS);
+      bridge.retryAt = now + wait + Math.floor(Math.random() * 1000);
     }
     bump();
+    return true;
   }
 
   /**
    * Reports a command result, retrying transient failures up to three times
-   * (0.5 s, 1 s, 1.5 s apart). Auth failures (and 404) drop the token instead.
+   * (0.5 s, 1 s, 1.5 s apart). A refused token stops it: the server failed the
+   * command with the registration it belonged to.
    * @param {number} generation
    * @param {BridgeCommand} cmd
    * @param {CommandOutcome} outcome
@@ -3362,6 +6328,7 @@ function createLocalAdb(env) {
    */
   async function submitBridgeResult(generation, cmd, outcome) {
     const token = bridge.token;
+    if (!token) return;
     const payload = {
       bridgeId: bridge.bridgeId,
       bridgeToken: token,
@@ -3376,14 +6343,110 @@ function createLocalAdb(env) {
         return;
       } catch (err) {
         if (!bridgeAlive(generation)) return;
-        if (isBridgeAuthError(err)) {
-          if (bridge.token === token) dropBridgeToken(err);
-          return;
-        }
+        if (onBridgeRefused(err, token)) return;
         if (attempt >= BRIDGE_RESULT_RETRIES || !isTransientError(err)) return;
         await task.wait(0.5 * (attempt + 1));
-        if (!bridgeAlive(generation)) return;
+        if (!bridgeAlive(generation) || bridge.token !== token) return;
       }
+    }
+  }
+
+  /**
+   * The queue a bridge command waits in: commands for one device run in the order
+   * they came, commands for different devices side by side.
+   * @param {BridgeCommand} cmd
+   * @returns {string}
+   */
+  function bridgeQueueKey(cmd) {
+    const op = normalizeOp(cmd && cmd.op);
+    if (op.startsWith("avd.") || op.startsWith("wireless.")) return "host";
+    const args = cmd && cmd.args && typeof cmd.args === "object" ? cmd.args : {};
+    const serial =
+      (typeof cmd.deviceSerial === "string" && cmd.deviceSerial.trim()) ||
+      (typeof args.deviceSerial === "string" && args.deviceSerial.trim()) ||
+      (typeof args.serial === "string" && args.serial.trim()) ||
+      "";
+    return `device:${serial}`;
+  }
+
+  /**
+   * Resolves once fewer than `BRIDGE_MAX_CONCURRENT_COMMANDS` commands run.
+   * @returns {Promise<void>}
+   */
+  function bridgeSlot() {
+    if (bridgeRunning < BRIDGE_MAX_CONCURRENT_COMMANDS) return Promise.resolve();
+    return new Promise((resolve) => {
+      bridgeSlotWaiters.push(resolve);
+    });
+  }
+
+  /**
+   * Runs a polled command in its queue and reports its result, without holding up
+   * the next poll: a three-minute install on one device never keeps a tap on another
+   * waiting, and the heartbeat runs on its own loop either way.
+   * @param {number} generation
+   * @param {BridgeCommand} cmd
+   */
+  function runBridgeCommand(generation, cmd) {
+    const key = bridgeQueueKey(cmd);
+    bridgeRunning += 1;
+    const previous = bridgeQueues.get(key) || Promise.resolve();
+    const run = previous.then(async () => {
+      if (!bridgeAlive(generation)) return;
+      const outcome = await executeBridgeCommand(cmd);
+      if (!bridgeAlive(generation)) return;
+      await submitBridgeResult(generation, cmd, outcome);
+    });
+    /** @type {Promise<void>} */
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    bridgeQueues.set(key, tail);
+    void tail.then(() => {
+      if (bridgeQueues.get(key) === tail) bridgeQueues.delete(key);
+      bridgeRunning = Math.max(0, bridgeRunning - 1);
+      const next = bridgeSlotWaiters.shift();
+      if (next) next();
+    });
+  }
+
+  /**
+   * Registers this bridge. The device list is the one known now (a refresh follows
+   * in the background), so registering again after the server forgot this bridge
+   * takes one round trip instead of a whole adb scan. The token of the last
+   * registration goes along: a server that still holds it hands the id over at once.
+   * @param {number} generation
+   * @returns {Promise<void>}
+   */
+  async function registerBridge(generation) {
+    const lists = lastRefreshAt > 0 ? snapshotLists() : await refresh(true);
+    if (!bridgeAlive(generation)) return;
+    if (lastRefreshAt > 0) void refresh(false).catch(() => {});
+    const res = await env.rpc("bridgeRegister", {
+      bridgeId: bridge.bridgeId,
+      platform: String(App.Platform || "linux"),
+      ...(bridge.lastToken ? { bridgeToken: bridge.lastToken } : {}),
+      sessionIDs: safeSessionIds(),
+      tools: toolsSummary(),
+      devices: lists.devices,
+      avds: lists.avds,
+      capabilities: BRIDGE_CAPABILITIES.slice(),
+    });
+    if (!bridgeAlive(generation)) return;
+    const token = extractBridgeToken(res);
+    if (!token) {
+      throw makeRpcError(tr("error.bridgeNoToken"), "COMMAND_FAILED", 0, false, undefined);
+    }
+    bridge.token = token;
+    bridge.lastToken = token;
+    bridge.registered = true;
+    bridge.retryAt = 0;
+    bridge.error = "";
+    bump();
+    // The server may have missed metadata changes while this bridge was away.
+    for (const record of cachedDevices) {
+      if (metadataBySerial.has(record.serial)) announceToServer(record.serial);
     }
   }
 
@@ -3400,44 +6463,34 @@ function createLocalAdb(env) {
       if (!bridge.token) {
         const waitMs = bridge.retryAt - System.Now();
         if (waitMs > 0) {
-          await task.wait(Math.min(2, waitMs / 1000));
+          await task.wait(Math.min(1, waitMs / 1000));
           continue;
         }
         try {
-          const fresh = await refresh(true);
+          await registerBridge(generation);
           if (!bridgeAlive(generation)) return;
-          const res = await env.rpc("bridgeRegister", {
-            bridgeId: bridge.bridgeId,
-            platform: String(App.Platform || "linux"),
-            sessionIDs: safeSessionIds(),
-            tools: toolsSummary(),
-            devices: fresh.devices,
-            avds: fresh.avds,
-          });
-          if (!bridgeAlive(generation)) return;
-          const token = extractBridgeToken(res);
-          if (!token) {
-            throw makeRpcError(tr("error.bridgeNoToken"), "COMMAND_FAILED", 0, false, undefined);
-          }
-          bridge.token = token;
-          bridge.registered = true;
-          bridge.registeredAt = System.Now();
-          bridge.retryAt = 0;
-          bridge.error = "";
           backoff = 500;
-          bump();
         } catch (err) {
           if (!bridgeAlive(generation)) return;
           bridge.registered = false;
           bridge.error = errorMessage(err);
+          if (bridgeAuthFailure(err) === "token_mismatch") {
+            // Another holder has this id: wait until its registration may lapse.
+            const hint = retryAfterHint(err);
+            const wait = Math.min(BRIDGE_RETRY_AFTER_MAX_MS, hint > 0 ? hint : BRIDGE_MISMATCH_RETRY_MS);
+            bridge.retryAt = System.Now() + wait + Math.floor(Math.random() * 1000);
+          } else {
+            bridge.retryAt = System.Now() + Math.min(10000, backoff) * (0.75 + Math.random() * 0.5);
+            backoff = Math.min(10000, backoff * 2);
+          }
           bump();
-          const delay = Math.min(10000, backoff) * (0.75 + Math.random() * 0.5);
-          bridge.retryAt = System.Now() + delay;
-          backoff = Math.min(10000, backoff * 2);
-          continue;
         }
+        continue;
       }
+      await bridgeSlot();
+      if (!bridgeAlive(generation)) return;
       const tokenUsed = bridge.token;
+      if (!tokenUsed) continue;
       const pollStartedAt = System.Now();
       try {
         const res = await env.rpc(
@@ -3458,18 +6511,16 @@ function createLocalAdb(env) {
         const cmd = extractBridgeCommand(res);
         if (!cmd) {
           // The server normally long-polls; yield briefly if it answered at once.
-          if (System.Now() - pollStartedAt < 150) {
-            await task.wait(0.15);
-          }
+          if (System.Now() - pollStartedAt < 150) await task.wait(0.15);
           continue;
         }
-        const outcome = await executeBridgeCommand(cmd);
-        if (!bridgeAlive(generation)) return;
-        await submitBridgeResult(generation, cmd, outcome);
+        runBridgeCommand(generation, cmd);
       } catch (err) {
         if (!bridgeAlive(generation)) return;
-        if (isBridgeAuthError(err) || errorCode(err) === "BRIDGE_OFFLINE") {
-          if (bridge.token === tokenUsed) dropBridgeToken(err);
+        if (onBridgeRefused(err, tokenUsed)) continue;
+        if (errorCode(err) === "BRIDGE_OFFLINE") {
+          // The registration this poll waited on ended; the next call says why.
+          await task.wait(0.2);
           continue;
         }
         bridge.error = errorMessage(err);
@@ -3481,28 +6532,55 @@ function createLocalAdb(env) {
   }
 
   /**
-   * Heartbeats every 5 s with the cached device list first, then refreshes that list
-   * in the background, so a slow adb can never push a heartbeat past the 20 s TTL.
+   * Waits up to `seconds`, or until `bridge.beatNow()` asks for a heartbeat at once.
+   * @param {number} seconds
+   * @returns {Promise<void>}
+   */
+  function waitForBeat(seconds) {
+    return new Promise((resolve) => {
+      let done = false;
+      /** @type {() => void} */
+      let cancel = () => {};
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (bridge.beatNow === finish) bridge.beatNow = null;
+        cancel();
+        resolve();
+      };
+      cancel = later(seconds * 1000, finish);
+      bridge.beatNow = finish;
+    });
+  }
+
+  /**
+   * Heartbeats every 5 s with the device list known now, then refreshes that list in
+   * the background, so a slow adb can never push a heartbeat past the server's 20 s
+   * TTL. A heartbeat that hangs is given up after 8 s, so the next one is never late.
    * @param {number} generation
    */
   async function bridgeHeartbeatLoop(generation) {
     let lastRefreshKick = 0;
     while (bridgeAlive(generation)) {
-      await task.wait(5);
+      await waitForBeat(BRIDGE_HEARTBEAT_SECONDS);
       if (!bridgeAlive(generation)) return;
       const token = bridge.token;
       if (!token) continue;
       try {
-        await env.rpc("bridgeHeartbeat", {
-          bridgeId: bridge.bridgeId,
-          bridgeToken: token,
-          sessionIDs: safeSessionIds(),
-          devices: cachedDevices.slice(),
-          avds: cachedAvds.slice(),
-        });
+        await env.rpc(
+          "bridgeHeartbeat",
+          {
+            bridgeId: bridge.bridgeId,
+            bridgeToken: token,
+            sessionIDs: safeSessionIds(),
+            devices: cachedDevices.slice(),
+            avds: cachedAvds.slice(),
+          },
+          { timeoutMs: BRIDGE_HEARTBEAT_TIMEOUT_MS },
+        );
       } catch (err) {
         if (!bridgeAlive(generation)) return;
-        if (isBridgeAuthError(err) && bridge.token === token) dropBridgeToken(err);
+        onBridgeRefused(err, token);
       }
       const now = System.Now();
       if (now - lastRefreshKick > 12000 || cachedDevices.length === 0) {
@@ -3517,7 +6595,6 @@ function createLocalAdb(env) {
     bridge.running = true;
     bridge.error = "";
     bridge.retryAt = 0;
-    bridge.displacements = 0;
     const generation = ++bridge.generation;
     const pollHandle = task.spawn(() => bridgePollLoop(generation));
     const heartbeatHandle = task.spawn(() => bridgeHeartbeatLoop(generation));
@@ -3527,37 +6604,40 @@ function createLocalAdb(env) {
   }
 
   /**
+   * Stops the bridge. `unregister` tells the server it is gone; `keepLeases` asks the
+   * server to hold its device leases for the reconnect grace window, for a window
+   * that reloads and registers again in a moment.
    * @param {boolean} unregister
+   * @param {boolean} [keepLeases]
    */
-  function stopBridge(unregister) {
+  function stopBridge(unregister, keepLeases) {
     if (!bridge.running && !bridge.token) return;
     bridge.generation += 1;
     bridge.running = false;
-    if (bridge.pollHandle) {
+    for (const handle of [bridge.pollHandle, bridge.heartbeatHandle]) {
+      if (!handle) continue;
       try {
-        task.cancel(bridge.pollHandle);
+        task.cancel(handle);
       } catch {
         // already finished
       }
-      bridge.pollHandle = null;
     }
-    if (bridge.heartbeatHandle) {
-      try {
-        task.cancel(bridge.heartbeatHandle);
-      } catch {
-        // already finished
-      }
-      bridge.heartbeatHandle = null;
-    }
+    bridge.pollHandle = null;
+    bridge.heartbeatHandle = null;
+    if (bridge.beatNow) bridge.beatNow();
+    bridge.beatNow = null;
+    // Commands waiting for a slot belong to the old generation, which ignores them.
+    for (const wake of bridgeSlotWaiters.splice(0)) wake();
     const token = bridge.token;
     const bridgeId = bridge.bridgeId;
     bridge.token = "";
+    bridge.lastToken = "";
     bridge.registered = false;
-    bridge.registeredAt = 0;
     bridge.retryAt = 0;
-    bridge.displacements = 0;
     if (token && unregister !== false) {
-      void env.rpc("bridgeUnregister", { bridgeId, bridgeToken: token }).catch(() => {});
+      void env
+        .rpc("bridgeUnregister", { bridgeId, bridgeToken: token, ...(keepLeases === true ? { keepLeases: true } : {}) })
+        .catch(() => {});
     }
     bump();
   }
@@ -3596,14 +6676,18 @@ function createLocalAdb(env) {
    * @param {Record<string, any>} data
    */
   function postBridgeEvent(data) {
-    if (!bridge.token || !bridge.bridgeId) return;
-    const payload = { bridgeId: bridge.bridgeId, bridgeToken: bridge.token, ...data };
-    void env.rpc("bridgeEvent", payload).catch(() => {});
+    const token = bridge.token;
+    if (!token || !bridge.bridgeId) return;
+    const payload = { ...data, bridgeId: bridge.bridgeId, bridgeToken: token };
+    void env.rpc("bridgeEvent", payload).catch((/** @type {unknown} */ err) => {
+      onBridgeRefused(err, token);
+    });
   }
 
   function dispose() {
     if (disposed) return;
-    stopBridge(true);
+    // A window that goes away may be reloading: the server holds its leases a moment.
+    stopBridge(true, true);
     disposed = true;
     for (const cap of Array.from(activeCaptures)) {
       try {
@@ -3613,13 +6697,30 @@ function createLocalAdb(env) {
       }
     }
     activeCaptures.clear();
+    for (const stream of Array.from(activeStreams)) {
+      try {
+        stream.stop();
+      } catch {
+        // already stopped
+      }
+    }
+    activeStreams.clear();
+    for (const watch of Array.from(displayWatches.values())) {
+      watch.users = 1;
+      unwatchDisplay(watch.serial);
+    }
+    for (const serial of Array.from(shellSessions.keys())) closeShell(serial);
+    for (const handle of Array.from(liveProcesses)) killProcess(handle);
     inputQueues.clear();
+    reprobes.clear();
+    bridgeQueues.clear();
   }
 
   return {
     configure,
     refreshTools,
     refresh,
+    reprobe,
     cachedDevices: () => cachedDevices.slice(),
     cachedAvds: () => cachedAvds.slice(),
     hasSerial: (/** @type {string} */ serial) => cachedDevices.some((d) => d.serial === serial),
@@ -3631,12 +6732,15 @@ function createLocalAdb(env) {
     bridgeId: getBridgeId,
     bridgeStatus,
     postBridgeEvent,
+    setActiveSessions,
     startBridge,
     stopBridge,
+    startStream,
     startCapture,
     captureFrame,
     input,
     rotate,
+    rotateTo,
     appearance,
     applyFormFactor,
     launchPackage,

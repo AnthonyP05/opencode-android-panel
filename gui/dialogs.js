@@ -4,6 +4,7 @@
 
 const ui = require("@opencode/ui");
 const { errorMessage } = require("./rpc");
+const { STREAM_PRESETS, matchStreamPreset } = require("./state");
 
 /**
  * @param {any} I18n
@@ -106,6 +107,14 @@ function createDialogs(env) {
   };
   /** The ADB path last copied from the settings store into its editor. */
   let syncedAdbPath = env.state.getSettings().adbPath;
+  /** Counts changes to the dialogs' own state: the version their renders rebuild on. */
+  let dialogRev = 0;
+
+  /** Call after changing a dialog's state: the open dialog redraws, and only it. */
+  function redrawDialogs() {
+    dialogRev += 1;
+    env.redraw();
+  }
 
   /**
    * @param {string} sessionId
@@ -184,7 +193,7 @@ function createDialogs(env) {
                 if (svc.address) {
                   env.editors.wirelessAddress.SetText(svc.address);
                   wirelessState.error = "";
-                  env.redraw();
+                  redrawDialogs();
                 }
               },
             },
@@ -287,22 +296,23 @@ function createDialogs(env) {
     if (wirelessState.busy) return;
     const I18n = env.I18n;
     const entry = env.state.ensureSession(sessionId);
+    if (!entry) return;
     const address = String(env.editors.wirelessAddress.Text() || "").trim();
     const code = String(env.editors.wirelessCode.Text() || "").trim();
     if (action === "pair" && (!address || !code)) {
       wirelessState.error = I18n.T("wireless.missingPair");
-      env.redraw();
+      redrawDialogs();
       return;
     }
     if (action === "connect" && !address) {
       wirelessState.error = I18n.T("wireless.missingAddress");
-      env.redraw();
+      redrawDialogs();
       return;
     }
     wirelessState.busy = true;
     wirelessState.error = "";
     wirelessState.message = "";
-    env.redraw();
+    redrawDialogs();
     try {
       /** @type {Record<string, any>} */
       let input;
@@ -361,7 +371,7 @@ function createDialogs(env) {
       wirelessState.error = errorMessage(err);
     } finally {
       wirelessState.busy = false;
-      env.redraw();
+      redrawDialogs();
     }
   }
 
@@ -372,8 +382,10 @@ function createDialogs(env) {
   function renderWireless(view, props) {
     const data = props && props.data ? props.data : {};
     const sessionId = typeof data.sessionId === "string" ? data.sessionId : "";
+    // Read so the host renders again on a change; the dialog rebuilds on its own version.
+    env.changed.Version();
     const version = [
-      env.changed.Version(),
+      dialogRev,
       env.I18n.Locale().id,
       view.dark ? "d" : "l",
       sessionId,
@@ -405,7 +417,7 @@ function createDialogs(env) {
     snapshotsState.confirmDelete = "";
     snapshotsState.busy = "";
     snapshotsState.loading = !!avdName;
-    env.redraw();
+    redrawDialogs();
     if (avdName) void loadSnapshots();
   }
 
@@ -415,9 +427,16 @@ function createDialogs(env) {
     if (!avdName) return;
     const entry = env.state.ensureSession(sessionId);
     const key = `${sessionId}:${avdName}`;
+    if (!entry) {
+      if (snapshotsState.loadedFor === key) {
+        snapshotsState.loading = false;
+        redrawDialogs();
+      }
+      return;
+    }
     snapshotsState.loading = true;
     snapshotsState.error = "";
-    env.redraw();
+    redrawDialogs();
     try {
       const out = await env.state.avdCall(
         entry,
@@ -456,7 +475,7 @@ function createDialogs(env) {
     } finally {
       if (snapshotsState.loadedFor === key) {
         snapshotsState.loading = false;
-        env.redraw();
+        redrawDialogs();
       }
     }
   }
@@ -468,13 +487,14 @@ function createDialogs(env) {
   async function runSnapshotAction(action, nameArg) {
     const I18n = env.I18n;
     const entry = env.state.ensureSession(snapshotsState.sessionId);
+    if (!entry) return;
     const avdName = snapshotsState.avdName;
     let name = nameArg || "";
     if (action === "save") {
       name = String(env.editors.snapshotName.Text() || "").trim();
       if (!name) {
         snapshotsState.error = I18n.T("snapshots.nameRequired");
-        env.redraw();
+        redrawDialogs();
         return;
       }
     }
@@ -482,7 +502,7 @@ function createDialogs(env) {
     snapshotsState.busy = action;
     snapshotsState.error = "";
     snapshotsState.message = "";
-    env.redraw();
+    redrawDialogs();
     try {
       if (action === "save") {
         await env.state.avdCall(
@@ -513,7 +533,7 @@ function createDialogs(env) {
       snapshotsState.error = errorMessage(err);
     } finally {
       snapshotsState.busy = "";
-      env.redraw();
+      redrawDialogs();
     }
   }
 
@@ -657,7 +677,7 @@ function createDialogs(env) {
                         disabled: !!snapshotsState.busy,
                         onPress: () => {
                           snapshotsState.confirmDelete = "";
-                          env.redraw();
+                          redrawDialogs();
                         },
                       }),
                     ]),
@@ -685,7 +705,7 @@ function createDialogs(env) {
                       disabled: !!snapshotsState.busy,
                       onPress: () => {
                         snapshotsState.confirmDelete = snap.name;
-                        env.redraw();
+                        redrawDialogs();
                       },
                     }),
                   ]),
@@ -739,8 +759,9 @@ function createDialogs(env) {
         }
       });
     }
+    env.changed.Version();
     const version = [
-      env.changed.Version(),
+      dialogRev,
       env.I18n.Locale().id,
       view.dark ? "d" : "l",
       env.editors.snapshotName.Version(),
@@ -853,13 +874,14 @@ function createDialogs(env) {
       density > 640
     ) {
       formState.error = I18n.T("formFactor.invalid");
-      env.redraw();
+      redrawDialogs();
       return;
     }
     const entry = env.state.ensureSession(sessionId);
+    if (!entry) return;
     formState.busy = true;
     formState.error = "";
-    env.redraw();
+    redrawDialogs();
     try {
       await env.state.applyFormFactor(entry, "custom", { width, height, density });
       formState.busy = false;
@@ -868,7 +890,7 @@ function createDialogs(env) {
     } catch (err) {
       formState.error = errorMessage(err);
       formState.busy = false;
-      env.redraw();
+      redrawDialogs();
     }
   }
 
@@ -878,9 +900,10 @@ function createDialogs(env) {
   async function resetFormFactor(sessionId) {
     const I18n = env.I18n;
     const entry = env.state.ensureSession(sessionId);
+    if (!entry) return;
     formState.busy = true;
     formState.error = "";
-    env.redraw();
+    redrawDialogs();
     try {
       await env.state.applyFormFactor(entry, "native");
       formState.busy = false;
@@ -889,7 +912,7 @@ function createDialogs(env) {
     } catch (err) {
       formState.error = errorMessage(err);
       formState.busy = false;
-      env.redraw();
+      redrawDialogs();
     }
   }
 
@@ -900,8 +923,9 @@ function createDialogs(env) {
   function renderCustomFormFactor(view, props) {
     const data = props && props.data ? props.data : {};
     const sessionId = typeof data.sessionId === "string" ? data.sessionId : "";
+    env.changed.Version();
     const version = [
-      env.changed.Version(),
+      dialogRev,
       env.I18n.Locale().id,
       view.dark ? "d" : "l",
       sessionId,
@@ -921,13 +945,14 @@ function createDialogs(env) {
    * @param {SettingsPageProps} props
    */
   function renderSettings(view, props) {
-    const I18n = env.I18n;
     const settings = env.state.getSettings();
     const adb = env.localAdb;
     const tools = adb ? adb.tools() : null;
+    env.changed.Version();
     const version = [
-      env.changed.Version(),
       env.settingsStore.Version(),
+      // A slider being dragged previews its value before the store has it.
+      env.state.settingsDraftVersion(),
       env.I18n.Locale().id,
       view.dark ? "d" : "l",
       env.editors.adbPath.Version(),
@@ -1059,6 +1084,40 @@ function createDialogs(env) {
     );
 
     const streamRows = [];
+    const preset = matchStreamPreset(settings);
+    // Not a settings row of its own: the three presets only set the frame rate, width and
+    // quality below, which stay the settings a search finds.
+    streamRows.push(
+      ui.row({ key: "settings-stream-presets", w: "full", gap: 16, py: 20, align: "center" }, [
+        ui.col({ grow: 1, shrink: true, minW: 0, gap: 4 }, [
+          ui.text(I18n.T("settings.streamPreset.title"), {
+            size: 13,
+            weight: "medium",
+            lineHeight: 16,
+            color: "text-base",
+            wrap: true,
+          }),
+          ui.text(
+            preset
+              ? I18n.T("settings.streamPreset.description")
+              : I18n.T("settings.streamPreset.custom", { fps: settings.fps, width: settings.maxWidth }),
+            { size: 13, lineHeight: 20, color: "text-muted", wrap: true },
+          ),
+        ]),
+        ui.segmented({
+          key: "settings-stream-preset",
+          items: STREAM_PRESETS.map((item) => ({
+            id: item.id,
+            label: I18n.T(`settings.streamPreset.${item.id}`),
+          })),
+          value: preset,
+          showLabels: true,
+          onChange: (event) => {
+            if (event.value) env.state.applyStreamPreset(event.value);
+          },
+        }),
+      ]),
+    );
     streamRows.push(
       ui.settingsRow(
         {
@@ -1216,6 +1275,7 @@ function createDialogs(env) {
   }
 
   function resetWireless() {
+    dialogRev += 1;
     wirelessState.busy = false;
     wirelessState.error = "";
     wirelessState.message = "";
@@ -1238,6 +1298,7 @@ function createDialogs(env) {
   }
 
   function resetSnapshots() {
+    dialogRev += 1;
     snapshotsState.loadedFor = "";
     snapshotsState.pendingKey = "";
     snapshotsState.loading = false;
@@ -1249,6 +1310,7 @@ function createDialogs(env) {
   }
 
   function resetCustomFormFactor() {
+    dialogRev += 1;
     formState.busy = false;
     formState.error = "";
   }

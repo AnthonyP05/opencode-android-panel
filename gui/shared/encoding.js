@@ -41,8 +41,63 @@ const B64_PAIRS = (() => {
 const DECODE_STEP_CHARS = 16384;
 /** Input bytes (a multiple of 3) encoded between time-budget checks. */
 const ENCODE_STEP_BYTES = 12288;
-/** Default slice of work before the async helpers yield, in milliseconds. */
-const DEFAULT_BUDGET_MS = 40;
+/**
+ * Default slice of work before the async helpers yield, in milliseconds: half a
+ * 60 Hz frame, so a long decode or encode never costs the UI a whole frame.
+ */
+const DEFAULT_BUDGET_MS = 8;
+
+/**
+ * Finds the runtime's own base64 decoder: `Uint8Array.fromBase64` where the engine
+ * has it, else the Node byte-buffer class where that global exists. The returned
+ * function answers null whenever its result could differ from the script decoder's
+ * (wrapped lines, stray characters, data after padding), and that input then takes
+ * the tolerant script path, so every string decodes exactly as before.
+ * @returns {((payload: string) => Uint8Array | null) | null}
+ */
+function detectNativeDecoder() {
+  try {
+    /** @type {any} */
+    const typed = Uint8Array;
+    if (typeof typed.fromBase64 === "function") {
+      // Strict by specification: it throws on anything but base64 and ASCII whitespace.
+      return (payload) => {
+        try {
+          const out = typed.fromBase64(payload);
+          return out instanceof Uint8Array ? out : null;
+        } catch {
+          return null;
+        }
+      };
+    }
+    /** @type {any} */
+    const host = typeof globalThis === "object" && globalThis ? globalThis : null;
+    const nodeBytes = host ? host.Buffer : null;
+    if (nodeBytes && typeof nodeBytes.from === "function") {
+      return (payload) => {
+        try {
+          const out = nodeBytes.from(payload, "base64");
+          // That decoder skips what it does not know; a result of any other length
+          // means the input was not plain base64.
+          const length = payload.length;
+          const padding = payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0;
+          if (out.length !== Math.floor(((length - padding) * 3) / 4)) return null;
+          // A plain Uint8Array over the same memory; small results sit in a shared
+          // pool, so those are copied out.
+          const view = new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+          return view.byteLength === out.buffer.byteLength ? view : view.slice();
+        } catch {
+          return null;
+        }
+      };
+    }
+  } catch {
+    // No native decoder.
+  }
+  return null;
+}
+
+const NATIVE_DECODE = detectNativeDecoder();
 
 /**
  * Yields to the host's frame loop when the `task` global exists, else to the microtask queue.
@@ -169,6 +224,55 @@ function finishDecode(st) {
 }
 
 /**
+ * Decodes plain base64 with the runtime's native decoder, in one call that takes
+ * about a millisecond per megabyte. Null when there is no native decoder or the
+ * input needs the tolerant script decoder.
+ * @param {string} b64
+ * @returns {Uint8Array | null}
+ */
+function decodeNative(b64) {
+  if (!NATIVE_DECODE) return null;
+  const start = payloadStart(b64);
+  return NATIVE_DECODE(start > 0 ? b64.slice(start) : b64);
+}
+
+/**
+ * Decodes plain base64 natively in `DECODE_STEP_CHARS` slices, under the same time
+ * budget as the script decoder, so even a huge payload never holds the UI thread
+ * for long. Every slice but the last must decode to exactly three bytes per four
+ * characters; anything else (whitespace, stray characters, early padding) returns
+ * null and the tolerant script decoder starts over.
+ * @param {string} b64
+ * @param {() => unknown} pause
+ * @param {number} budget
+ * @returns {Promise<Uint8Array | null>}
+ */
+async function decodeNativeSliced(b64, pause, budget) {
+  const decode = NATIVE_DECODE;
+  if (!decode) return null;
+  const end = b64.length;
+  let i = payloadStart(b64);
+  const out = new Uint8Array(Math.max(0, Math.ceil(((end - i) * 3) / 4) + 3));
+  let o = 0;
+  let sliceStart = Date.now();
+  while (i < end) {
+    const next = Math.min(end, i + DECODE_STEP_CHARS);
+    const part = decode(i === 0 && next === end ? b64 : b64.slice(i, next));
+    if (!part) return null;
+    if (next < end && part.length !== ((next - i) / 4) * 3) return null;
+    if (o + part.length > out.length) return null;
+    out.set(part, o);
+    o += part.length;
+    i = next;
+    if (i < end && Date.now() - sliceStart > budget) {
+      await pause();
+      sliceStart = Date.now();
+    }
+  }
+  return o === out.length ? out : out.slice(0, o);
+}
+
+/**
  * Decodes a base64, base64url, or data-URL string into bytes.
  * Whitespace and unknown characters are ignored; decoding stops at padding.
  * @param {string} b64
@@ -178,14 +282,17 @@ function base64ToBytes(b64) {
   if (typeof b64 !== "string" || b64.length === 0) {
     return new Uint8Array(0);
   }
+  const native = decodeNative(b64);
+  if (native) return native;
   const st = createDecodeState(b64);
   decodeStep(st, st.end);
   return finishDecode(st);
 }
 
 /**
- * Decodes like `base64ToBytes`, yielding whenever a slice of work runs longer than
- * `budgetMs`, so multi-megabyte frames never block the UI thread.
+ * Decodes like `base64ToBytes` without blocking the UI thread: natively where the
+ * runtime can, else in script, yielding whenever a slice of work runs longer than
+ * `budgetMs`.
  * @param {string} b64
  * @param {(() => unknown) | null} [yieldFn] Awaited between slices; defaults to `task.wait()`.
  * @param {number} [budgetMs]
@@ -197,6 +304,8 @@ async function base64ToBytesAsync(b64, yieldFn, budgetMs = DEFAULT_BUDGET_MS) {
   }
   const pause = typeof yieldFn === "function" ? yieldFn : defaultYield;
   const budget = normalizeBudget(budgetMs);
+  const native = await decodeNativeSliced(b64, pause, budget);
+  if (native) return native;
   const st = createDecodeState(b64);
   let sliceStart = Date.now();
   while (st.i < st.end) {

@@ -5,6 +5,8 @@
 const ui = require("@opencode/ui");
 const { errorMessage } = require("./rpc");
 const {
+  LONG_PRESS_MS,
+  SWIPE_THRESHOLD_NORMALIZED,
   buildTouchTrailShapes,
   classifyPointerGesture,
   computeBezelLayout,
@@ -20,8 +22,18 @@ const { FORM_FACTOR_PRESETS, formatAge, formatSize } = require("./state");
  * @typedef {"" | "off" | "locked" | "lockedSecure"} ScreenCondition
  */
 
-/** Log rows drawn at most; older matches stay in the copy and send actions. */
+/** Log rows drawn at most without a virtual list; older matches stay in the copy and send actions. */
 const LOG_DISPLAY_LIMIT = 300;
+/** Log rows a virtual list holds. It builds only the ones in view. */
+const LOG_VIRTUAL_LIMIT = 5000;
+/** How far from its end the log list may be and still count as showing the newest line. */
+const LOG_FOLLOW_SLACK = 24;
+/** How long the device is told to hold a long press that began under the pointer. */
+const LONG_PRESS_HOLD_MS = 600;
+/** Below this width the header and the dock keep only their essential controls. */
+const NARROW_WIDTH = 360;
+/** Below this width the dock's display readout drops the orientation word: the size says it. */
+const READOUT_FULL_WIDTH = 410;
 /** Width of one filmstrip card plus its gap. */
 const FILMSTRIP_CARD_STRIDE = 136;
 
@@ -78,8 +90,17 @@ function screenCondition(device) {
  * @param {string} anchorKey
  */
 function openDevicePicker(env, entry, anchorKey) {
-  if (env.localAdb) void env.localAdb.refresh(false);
-  void env.state.refreshDevices(entry.sessionId, false);
+  let open = false;
+  try {
+    open = env.Popover.IsOpen("device-picker") === true;
+  } catch {
+    open = false;
+  }
+  // The same press closes an open picker. Only one that opens needs fresh lists.
+  if (!open) {
+    if (env.localAdb) void env.localAdb.refresh(false);
+    void env.state.refreshDevices(entry.sessionId, false);
+  }
   env.Popover.Toggle({
     id: "device-picker",
     anchorKey,
@@ -692,27 +713,71 @@ async function wirelessAction(env, entry, action) {
 }
 
 /**
+ * Detaches the session's device and says so.
+ * @param {any} env
+ * @param {any} entry
+ */
+async function detachWithToast(env, entry) {
+  try {
+    await env.state.detachDevice(entry);
+    env.Toast.Info(env.I18n.T("toast.detached"));
+  } catch (err) {
+    env.Toast.Error(env.I18n.T("toast.detachFailed"), errorMessage(err));
+  }
+}
+
+/**
+ * Attaches the device picked in the list. Picking the one already attached changes
+ * nothing: the list's Detach row is the way to detach it.
  * @param {any} env
  * @param {any} entry
  * @param {any} device
  */
 async function pickDevice(env, entry, device) {
   env.Popover.Close();
-  if (entry.attached && entry.device && entry.device.id === device.id) {
-    try {
-      await env.state.detachDevice(entry);
-      env.Toast.Info(env.I18n.T("toast.detached"));
-    } catch (err) {
-      env.Toast.Error(env.I18n.T("toast.detachFailed"), errorMessage(err));
-    }
-    return;
-  }
+  if (!device || (entry.attached && entry.device && entry.device.id === device.id)) return;
   try {
-    await env.state.attachDevice(entry, { deviceId: device.id, boot: false });
+    await env.state.attachDevice(entry, { deviceId: device.id, boot: false }, { target: device });
     env.Toast.Success(env.I18n.T("toast.attached", { name: device.name }));
-    void env.state.refreshDevices(entry.sessionId, false);
   } catch (err) {
     env.Toast.Error(env.I18n.T("toast.attachFailed"), errorMessage(err));
+  }
+}
+
+/**
+ * Attaches again the device the session lost without the user asking.
+ * @param {any} env
+ * @param {any} entry
+ */
+async function reattachDevice(env, entry) {
+  const target = entry.reattach;
+  if (!target) return;
+  try {
+    await env.state.attachDevice(entry, { deviceId: target.id, boot: false }, { target });
+    env.Toast.Success(env.I18n.T("toast.attached", { name: target.name }));
+  } catch (err) {
+    // Still gone: keep the offer for when it is back.
+    if (!entry.attached) {
+      entry.reattach = target;
+      entry.uiVersion += 1;
+      env.redraw();
+    }
+    env.Toast.Error(env.I18n.T("toast.attachFailed"), errorMessage(err));
+  }
+}
+
+/**
+ * Turns the device, or hands rotation back to its sensor.
+ * @param {any} env
+ * @param {any} entry
+ * @param {"left" | "right" | "auto"} direction
+ */
+async function rotateWithToast(env, entry, direction) {
+  try {
+    await env.state.rotateDevice(entry, direction);
+    if (direction === "auto") env.Toast.Info(env.I18n.T("toast.rotate.auto"));
+  } catch (err) {
+    env.Toast.Error(env.I18n.T("toast.action.failed"), errorMessage(err));
   }
 }
 
@@ -806,6 +871,7 @@ async function openOverflowMenu(env, entry, anchorKey) {
   const attached = entry.attached && !!entry.device;
   const agent = agentControlState(env, entry);
   const blocked = attached && entry.device.agentPolicy === "blocked";
+  const interactive = canInteract(entry);
   /** @type {MenuEntry[]} */
   const items = [
     {
@@ -836,6 +902,16 @@ async function openOverflowMenu(env, entry, anchorKey) {
       danger: true,
     },
     { kind: "separator" },
+    { id: "rotate-left", title: I18n.T("menu.rotateLeft"), icon: "outline-undo", enabled: interactive },
+    {
+      id: "rotate-right",
+      title: I18n.T("menu.rotateRight"),
+      icon: "outline-rotate-clockwise",
+      enabled: interactive,
+    },
+    { id: "rotate-auto", title: I18n.T("menu.rotateAuto"), icon: "reset", enabled: interactive },
+    { id: "paste", title: I18n.T("menu.paste"), icon: "keyboard", enabled: interactive },
+    { kind: "separator" },
     { id: "refresh", title: I18n.T("menu.refresh"), icon: "refresh" },
     { id: "wireless", title: I18n.T("menu.wireless"), icon: "link" },
     { id: "manage", title: I18n.T("menu.manageDevices"), icon: "android-device" },
@@ -856,12 +932,15 @@ async function openOverflowMenu(env, entry, anchorKey) {
   } else if (picked === "filmstrip") {
     env.state.setFilmstripOpen(entry.sessionId, !entry.filmstripOpen);
   } else if (picked === "detach") {
-    try {
-      await env.state.detachDevice(entry);
-      env.Toast.Info(env.I18n.T("toast.detached"));
-    } catch (err) {
-      env.Toast.Error(env.I18n.T("toast.detachFailed"), errorMessage(err));
-    }
+    await detachWithToast(env, entry);
+  } else if (picked === "rotate-left") {
+    await rotateWithToast(env, entry, "left");
+  } else if (picked === "rotate-right") {
+    await rotateWithToast(env, entry, "right");
+  } else if (picked === "rotate-auto") {
+    await rotateWithToast(env, entry, "auto");
+  } else if (picked === "paste") {
+    await env.state.pasteClipboard(entry);
   } else if (picked === "refresh") {
     void refreshNow(env, entry);
   } else if (picked === "wireless") {
@@ -907,19 +986,68 @@ function agentBannerText(env, entry) {
 }
 
 /**
+ * The live readout of the attached device's display: its size in pixels and which way it
+ * is turned, both as the live frame shows them.
+ * @param {any} env
+ * @param {any} entry
+ * @param {boolean} [short] Only the size, for a narrow panel.
+ * @returns {string}
+ */
+function displayReadout(env, entry, short) {
+  if (!entry.attached || !entry.device) return "";
+  const size = env.state.inputSize(entry);
+  if (!(size.width > 0 && size.height > 0)) return "";
+  const orientation =
+    size.width > size.height
+      ? env.I18n.T("screen.orientation.landscape")
+      : env.I18n.T("screen.orientation.portrait");
+  return short
+    ? env.I18n.T("screen.readout.size", { width: size.width, height: size.height })
+    : env.I18n.T("screen.readout", { width: size.width, height: size.height, orientation });
+}
+
+/**
+ * Pointer, wheel and key handlers of the live screen. What a gesture has done so far is
+ * kept on the session, so handlers from different renders continue each other.
  * @param {any} env
  * @param {any} entry
  * @returns {{ down: (event: any) => void, move: (event: any) => void, up: (event: any) => void, scroll: (event: any) => void, keyDown: (event: any) => void }}
  */
 function createSurfaceHandlers(env, entry) {
+  /** The pixel space input is sent in: the device's, as the live frame shows it now. */
+  const space = () => env.state.inputSize(entry);
+
+  /**
+   * Sends what the wheel moved as one swipe. While that swipe runs, further movement
+   * adds up in `entry.scrollPending` and leaves as the next single swipe.
+   */
+  const pumpScroll = () => {
+    if (entry.scrollBusy) return;
+    const pending = entry.scrollPending;
+    if (!pending) return;
+    entry.scrollPending = null;
+    if (!canInteract(entry)) return;
+    const size = space();
+    const swipe = scrollEventToSwipe(pending, size.width, size.height);
+    if (!swipe) return;
+    entry.scrollBusy = true;
+    const done = () => {
+      entry.scrollBusy = false;
+      pumpScroll();
+    };
+    void sendHuman(env, entry, "swipe", swipe).then(done, done);
+  };
+
   return {
     down(event) {
       if (!canInteract(entry)) return;
       if (event && event.button && event.button !== "left" && event.button !== "none") return;
-      const disp = env.state.displaySize(entry);
-      const pt = surfacePointToDevice(event, disp.width, disp.height);
+      const size = space();
+      const pt = surfacePointToDevice(event, size.width, size.height);
       if (!pt) return;
-      entry.pointerState = {
+      env.state.cancelPointer(entry);
+      /** @type {any} */
+      const st = {
         x: pt.x,
         y: pt.y,
         nx: pt.nx,
@@ -929,26 +1057,59 @@ function createSurfaceHandlers(env, entry) {
         nx2: pt.nx,
         ny2: pt.ny,
         downAt: env.System.Now(),
+        moved: false,
+        fired: false,
+        timer: null,
       };
+      // Held still for LONG_PRESS_MS, the press becomes a long press right then, with the
+      // button still down, as a finger's does.
+      st.timer = task.delay(LONG_PRESS_MS / 1000, () => {
+        st.timer = null;
+        if (entry.pointerState !== st || st.moved || st.fired) return;
+        if (!canInteract(entry)) {
+          entry.pointerState = null;
+          return;
+        }
+        st.fired = true;
+        void sendHuman(env, entry, "longPress", { x: st.x, y: st.y, durationMs: LONG_PRESS_HOLD_MS });
+      });
+      entry.pointerState = st;
     },
     move(event) {
       const st = entry.pointerState;
-      if (!st) return;
-      const disp = env.state.displaySize(entry);
-      const pt = surfacePointToDevice(event, disp.width, disp.height);
+      if (!st || st.fired) return;
+      const size = space();
+      const pt = surfacePointToDevice(event, size.width, size.height);
       if (!pt) return;
       st.x2 = pt.x;
       st.y2 = pt.y;
       st.nx2 = pt.nx;
       st.ny2 = pt.ny;
+      if (st.moved) return;
+      const dx = pt.nx - st.nx;
+      const dy = pt.ny - st.ny;
+      if (Math.sqrt(dx * dx + dy * dy) > SWIPE_THRESHOLD_NORMALIZED) {
+        // A drag is a swipe however long it takes: it no longer turns into a long press.
+        st.moved = true;
+        if (st.timer) {
+          try {
+            task.cancel(st.timer);
+          } catch {
+            // already fired
+          }
+          st.timer = null;
+        }
+      }
     },
     up(event) {
       const st = entry.pointerState;
-      entry.pointerState = null;
       if (!st) return;
+      env.state.cancelPointer(entry);
+      // The long press went out while the button was down: letting go adds nothing.
+      if (st.fired) return;
       if (!canInteract(entry)) return;
-      const disp = env.state.displaySize(entry);
-      const upPt = surfacePointToDevice(event, disp.width, disp.height);
+      const size = space();
+      const upPt = surfacePointToDevice(event, size.width, size.height);
       const end = upPt || { x: st.x2, y: st.y2, nx: st.nx2, ny: st.ny2 };
       const elapsed = Math.max(0, env.System.Now() - st.downAt);
       const gesture = classifyPointerGesture(
@@ -964,11 +1125,12 @@ function createSurfaceHandlers(env, entry) {
           y2: gesture.y2,
           durationMs: Math.max(120, Math.min(1500, gesture.durationMs)),
         });
-      } else if (gesture.kind === "long-press") {
+      } else if (gesture.kind === "long-press" && !st.moved) {
+        // Let go in the instant before the timer ran.
         void sendHuman(env, entry, "longPress", {
           x: gesture.x2,
           y: gesture.y2,
-          durationMs: Math.max(550, gesture.durationMs),
+          durationMs: LONG_PRESS_HOLD_MS,
         });
       } else {
         void sendHuman(env, entry, "tap", { x: gesture.x2, y: gesture.y2 });
@@ -977,13 +1139,18 @@ function createSurfaceHandlers(env, entry) {
     scroll(event) {
       if (!canInteract(entry)) return;
       if (entry.pointerState) return;
-      const current = env.System.Now();
-      if (entry.lastScrollAt && current - entry.lastScrollAt < 110) return;
-      const disp = env.state.displaySize(entry);
-      const swipe = scrollEventToSwipe(event, disp.width, disp.height);
-      if (!swipe) return;
-      entry.lastScrollAt = current;
-      void sendHuman(env, entry, "swipe", swipe);
+      if (!event || typeof event !== "object" || event.inside === false) return;
+      const dx = typeof event.dx === "number" && Number.isFinite(event.dx) ? event.dx : 0;
+      const dy = typeof event.dy === "number" && Number.isFinite(event.dy) ? event.dy : 0;
+      if (dx === 0 && dy === 0) return;
+      const pending = entry.scrollPending;
+      // The newest position and the summed movement make the one swipe still to send.
+      entry.scrollPending = {
+        ...event,
+        dx: (pending ? pending.dx : 0) + dx,
+        dy: (pending ? pending.dy : 0) + dy,
+      };
+      pumpScroll();
     },
     keyDown(event) {
       if (!canInteract(entry)) return;
@@ -1006,7 +1173,7 @@ function createSurfaceHandlers(env, entry) {
 function buildHeader(env, entry, dims) {
   const I18n = env.I18n;
   const sid = entry.sessionId;
-  const narrow = dims.width > 0 && dims.width < 360;
+  const narrow = dims.width > 0 && dims.width < NARROW_WIDTH;
   const device = entry.device;
   const attached = entry.attached && !!device;
   const pickerKey = `android-picker-${sid}`;
@@ -1460,15 +1627,17 @@ function buildEmptyStage(env, entry, dims) {
   const I18n = env.I18n;
   const adb = env.localAdb;
   const tools = adb ? adb.tools() : null;
+  const lost = entry.reattach;
   const children = [
     ui.icon("android-device", { size: 36, color: "icon-weaker" }),
-    ui.text(I18n.T("screen.empty.title"), {
+    ui.text(lost ? I18n.T("screen.reattach.title", { name: lost.name }) : I18n.T("screen.empty.title"), {
       size: 15,
       weight: "semibold",
       color: "text-strong",
       textAlign: "center",
+      wrap: true,
     }),
-    ui.text(I18n.T("screen.empty.body"), {
+    ui.text(lost ? I18n.T("screen.reattach.body") : I18n.T("screen.empty.body"), {
       size: 12,
       lineHeight: 18,
       color: "text-muted",
@@ -1476,6 +1645,20 @@ function buildEmptyStage(env, entry, dims) {
       wrap: true,
     }),
   ];
+  if (lost) {
+    children.push(
+      ui.button({
+        key: "empty-reattach",
+        text: I18n.T("screen.reattach.action", { name: lost.name }),
+        icon: "link",
+        variant: "contrast",
+        size: "small",
+        onPress: () => {
+          void reattachDevice(env, entry);
+        },
+      }),
+    );
+  }
   if (tools && !tools.adb.runnable) {
     children.push(
       ui.col(
@@ -1515,7 +1698,7 @@ function buildEmptyStage(env, entry, dims) {
         key: "empty-start",
         text: I18n.T("screen.empty.startEmulator"),
         icon: "android-play",
-        variant: "contrast",
+        variant: lost ? "neutral" : "contrast",
         size: "small",
         onPress: () => {
           void startFirstStoppedAvd(env, entry);
@@ -1555,6 +1738,88 @@ function buildEmptyStage(env, entry, dims) {
 }
 
 /**
+ * The stage while a first device is being attached: nothing was on screen before it.
+ * @param {any} env
+ * @param {{ name: string }} target
+ */
+function buildConnectingStage(env, target) {
+  const I18n = env.I18n;
+  return ui.col(
+    {
+      key: "android-connecting-stage",
+      w: "full",
+      maxW: 340,
+      center: true,
+      gap: 10,
+      pad: 16,
+      role: "status",
+    },
+    [
+      ui.loader({ size: 24 }),
+      ui.shimmer(I18n.T("screen.connecting", { name: target.name }), {
+        size: 14,
+        weight: "semibold",
+        color: "text-strong",
+        textAlign: "center",
+      }),
+    ],
+  );
+}
+
+/**
+ * Shown over the screen while the session moves to another device: the frame of the device
+ * being left stays visible, dimmed, until the new device's first frame replaces it.
+ * @param {any} env
+ * @param {{ name: string }} target
+ * @returns {any[]}
+ */
+function buildSwitchOverlay(env, target) {
+  const I18n = env.I18n;
+  return [
+    ui.box({
+      key: "android-switch-dim",
+      pin: { left: 0, top: 0, right: 0, bottom: 0 },
+      fill: "bg-base",
+      opacity: 0.72,
+    }),
+    ui.col(
+      {
+        key: "android-switch-overlay",
+        pin: { left: 0, top: 0, right: 0, bottom: 0 },
+        center: true,
+        pad: 12,
+        role: "status",
+      },
+      [
+        ui.col(
+          {
+            key: "android-switch-card",
+            center: true,
+            gap: 8,
+            px: 12,
+            py: 10,
+            radius: 8,
+            fill: "surface-1",
+            border: "border-weak",
+            borderWidth: 0.5,
+            shadow: "floating",
+          },
+          [
+            ui.loader({ size: 18 }),
+            ui.shimmer(I18n.T("screen.switching", { name: target.name }), {
+              size: 12,
+              weight: "medium",
+              color: "text-strong",
+              textAlign: "center",
+            }),
+          ],
+        ),
+      ],
+    ),
+  ];
+}
+
+/**
  * @param {any} env
  * @param {any} entry
  * @param {{ width: number, height: number }} dims
@@ -1564,10 +1829,88 @@ function buildLiveStage(env, entry, dims, paneH) {
   const I18n = env.I18n;
   const device = entry.device;
   const settings = env.state.getSettings();
-  const interactive = canInteract(entry);
+  const switching = env.state.switchingTarget(entry);
+  // Nothing goes to a device that is on its way out.
+  const interactive = canInteract(entry) && !switching;
   const condition = entry.booting ? "" : screenCondition(device);
   const handlers = createSurfaceHandlers(env, entry);
-  const disp = env.state.displaySize(entry);
+  // The pointer says whether the screen takes input: a hand over a live screen, a
+  // barred circle while the agent (or any other operation) holds the device.
+  /** @type {"pointer" | "not-allowed" | undefined} */
+  const cursor = interactive ? "pointer" : entry.busy && !entry.booting ? "not-allowed" : undefined;
+
+  const rowW = Math.max(200, (dims.width || 440) - 16);
+  const above = [];
+  // Rows above the bezel take height from it, so the bezel is never clipped.
+  let aboveH = 0;
+  if (entry.error) {
+    const errorText = String(entry.error);
+    const perLine = Math.max(20, Math.floor((rowW - 40) / 5.5));
+    const lines = Math.min(4, Math.max(1, Math.ceil(errorText.length / perLine)));
+    aboveH += lines * 14 + 10 + 6;
+    above.push(
+      ui.row(
+        {
+          key: "android-stream-error",
+          maxW: rowW,
+          align: "center",
+          gap: 6,
+          px: 8,
+          py: 5,
+          radius: 6,
+          fill: "status-danger-bg",
+          border: "border-weak",
+          borderWidth: 0.5,
+        },
+        [
+          ui.icon("warning", { size: 12, color: "status-danger" }),
+          ui.text(errorText, {
+            size: 10,
+            lineHeight: 14,
+            color: "status-danger",
+            wrap: true,
+            maxLines: 4,
+            shrink: true,
+            minW: 0,
+          }),
+        ],
+      ),
+    );
+  }
+  if (entry.paused && entry.surfaceImage) {
+    aboveH += 22 + 6;
+    above.push(
+      ui.row(
+        {
+          key: "android-paused-pill",
+          align: "center",
+          gap: 5,
+          px: 8,
+          py: 4,
+          radius: 6,
+          fill: "surface-1",
+          border: "border-weak",
+          borderWidth: 0.5,
+        },
+        [
+          ui.icon("android-pause", { size: 11, color: "icon-weak" }),
+          ui.text(I18n.T("screen.stream.paused"), { size: 11, color: "text-muted", noWrap: true }),
+        ],
+      ),
+    );
+  }
+
+  // The bezel takes the live frame's shape, so a turned or unfolded device reshapes it at
+  // once, whatever the device's metadata still says.
+  const shape = env.state.bezelSize(entry);
+  const layout = computeBezelLayout(
+    dims.width,
+    Math.max(140, paneH - aboveH),
+    shape.width,
+    shape.height,
+    entry.filmstripOpen,
+  );
+
   /** @type {any[]} */
   const screenChildren = [];
 
@@ -1588,12 +1931,13 @@ function buildLiveStage(env, entry, dims, paneH) {
     onScroll: interactive ? handlers.scroll : undefined,
     onKeyDown: interactive ? handlers.keyDown : undefined,
   };
+  if (cursor) surfaceProps.cursor = cursor;
   if (entry.surfaceImage) {
     surfaceProps.image = entry.surfaceImage;
   }
   screenChildren.push(ui.surface(surfaceProps));
 
-  if (!entry.surfaceImage) {
+  if (!entry.surfaceImage && !switching) {
     const failing = !!(entry.stream && Number(entry.stream.consecutiveFailures) >= 3);
     /** @type {any[]} */
     const placeholder = [];
@@ -1666,24 +2010,29 @@ function buildLiveStage(env, entry, dims, paneH) {
     settings.showTouchTrails !== false &&
     entry.surfaceImage &&
     entry.trails.length > 0 &&
-    !entry.booting
+    !entry.booting &&
+    !switching
   ) {
-    const shapes = buildTouchTrailShapes(entry.trails, env.System.Now());
+    // Drawn in the screen box's own points: the canvas covers exactly that box, so a ring
+    // is round on any screen shape and sits where the touch landed.
+    const box = { width: layout.screenW, height: layout.screenH };
+    const shapes = buildTouchTrailShapes(entry.trails, env.System.Now(), box);
     if (shapes.length > 0) {
-      screenChildren.push(
-        ui.canvas({
-          key: "android-trails",
-          pin: { left: 0, top: 0, right: 0, bottom: 0 },
-          w: "full",
-          h: "full",
-          viewBox: [100, 100],
-          shapes,
-          onPointerDown: interactive ? handlers.down : undefined,
-          onPointerMove: interactive ? handlers.move : undefined,
-          onPointerUp: interactive ? handlers.up : undefined,
-          onScroll: interactive ? handlers.scroll : undefined,
-        }),
-      );
+      /** @type {UiCanvasProps} */
+      const canvasProps = {
+        key: "android-trails",
+        pin: { left: 0, top: 0, right: 0, bottom: 0 },
+        w: "full",
+        h: "full",
+        viewBox: [box.width, box.height],
+        shapes,
+        onPointerDown: interactive ? handlers.down : undefined,
+        onPointerMove: interactive ? handlers.move : undefined,
+        onPointerUp: interactive ? handlers.up : undefined,
+        onScroll: interactive ? handlers.scroll : undefined,
+      };
+      if (cursor) canvasProps.cursor = cursor;
+      screenChildren.push(ui.canvas(canvasProps));
     }
   }
 
@@ -1718,8 +2067,12 @@ function buildLiveStage(env, entry, dims, paneH) {
   }
 
   // With frames showing, the off or locked notice sits over the bottom of the screen.
-  if (condition && entry.surfaceImage) {
+  if (condition && entry.surfaceImage && !switching) {
     screenChildren.push(buildScreenNotice(env, entry, condition));
+  }
+
+  if (switching && !entry.booting) {
+    for (const node of buildSwitchOverlay(env, switching)) screenChildren.push(node);
   }
 
   if (entry.booting) {
@@ -1760,74 +2113,6 @@ function buildLiveStage(env, entry, dims, paneH) {
     );
   }
 
-  const rowW = Math.max(200, (dims.width || 440) - 16);
-  const above = [];
-  // Rows above the bezel take height from it, so the bezel is never clipped.
-  let aboveH = 0;
-  if (entry.error) {
-    const errorText = String(entry.error);
-    const perLine = Math.max(20, Math.floor((rowW - 40) / 5.5));
-    const lines = Math.min(4, Math.max(1, Math.ceil(errorText.length / perLine)));
-    aboveH += lines * 14 + 10 + 6;
-    above.push(
-      ui.row(
-        {
-          key: "android-stream-error",
-          maxW: rowW,
-          align: "center",
-          gap: 6,
-          px: 8,
-          py: 5,
-          radius: 6,
-          fill: "status-danger-bg",
-          border: "border-weak",
-          borderWidth: 0.5,
-        },
-        [
-          ui.icon("warning", { size: 12, color: "status-danger" }),
-          ui.text(errorText, {
-            size: 10,
-            lineHeight: 14,
-            color: "status-danger",
-            wrap: true,
-            maxLines: 4,
-            shrink: true,
-            minW: 0,
-          }),
-        ],
-      ),
-    );
-  }
-  if (entry.paused && entry.surfaceImage) {
-    aboveH += 22 + 6;
-    above.push(
-      ui.row(
-        {
-          key: "android-paused-pill",
-          align: "center",
-          gap: 5,
-          px: 8,
-          py: 4,
-          radius: 6,
-          fill: "surface-1",
-          border: "border-weak",
-          borderWidth: 0.5,
-        },
-        [
-          ui.icon("android-pause", { size: 11, color: "icon-weak" }),
-          ui.text(I18n.T("screen.stream.paused"), { size: 11, color: "text-muted", noWrap: true }),
-        ],
-      ),
-    );
-  }
-
-  const layout = computeBezelLayout(
-    dims.width,
-    Math.max(140, paneH - aboveH),
-    disp.width,
-    disp.height,
-    entry.filmstripOpen,
-  );
   const bezel = ui.frame(
     {
       key: "android-bezel",
@@ -1837,9 +2122,11 @@ function buildLiveStage(env, entry, dims, paneH) {
       radius: layout.bezelRadius,
       fill: "bg-strong",
       border: "border-base",
-      borderWidth: 1,
+      borderWidth: layout.bezelBorder,
       shadow: "floating",
       direction: "box",
+      // A turn or a fold changes the bezel's bounds: it moves there instead of jumping.
+      layout: true,
     },
     [
       ui.box(
@@ -1875,7 +2162,7 @@ function buildLiveStage(env, entry, dims, paneH) {
  * @param {any} env
  * @param {any} entry
  * @param {any} item
- * @param {{ width: number, height: number, bezelW: number, bezelH: number, bezelPad: number, bezelRadius: number, screenRadius: number }} layout
+ * @param {{ width: number, height: number, bezelW: number, bezelH: number, bezelPad: number, bezelBorder: number, bezelRadius: number, screenRadius: number }} layout
  */
 function buildPreviewStage(env, entry, item, layout) {
   const I18n = env.I18n;
@@ -1924,9 +2211,10 @@ function buildPreviewStage(env, entry, item, layout) {
       radius: layout.bezelRadius,
       fill: "bg-strong",
       border: "border-base",
-      borderWidth: 1,
+      borderWidth: layout.bezelBorder,
       shadow: "floating",
       direction: "box",
+      layout: true,
     },
     [
       ui.box(
@@ -2154,7 +2442,8 @@ function buildScreenTab(env, entry, dims) {
   const children = [];
   const crashVisible = !!(entry.latestCrash && !entry.crashDismissed);
   if (crashVisible) children.push(buildCrashStrip(env, entry));
-  const disp = env.state.displaySize(entry);
+  const shape = env.state.bezelSize(entry);
+  const switching = env.state.switchingTarget(entry);
   const previewItem = env.state.selectedFilmstripEntry(entry);
   // Header (40) + tab bar (32) + nav dock (44), plus the crash strip when shown.
   const chromeH = 40 + 32 + 44 + (crashVisible ? 82 : 0);
@@ -2165,8 +2454,8 @@ function buildScreenTab(env, entry, dims) {
     const layout = computeBezelLayout(
       dims.width,
       Math.max(140, paneH - 86),
-      previewItem.width || disp.width,
-      previewItem.height || disp.height,
+      previewItem.width || shape.width,
+      previewItem.height || shape.height,
       entry.filmstripOpen,
     );
     stage = buildPreviewStage(env, entry, previewItem, layout);
@@ -2178,6 +2467,8 @@ function buildScreenTab(env, entry, dims) {
         : buildDeviceStateStage(env, entry);
   } else if (entry.booting) {
     stage = buildBootingStage(env, entry);
+  } else if (switching) {
+    stage = buildConnectingStage(env, switching);
   } else {
     stage = buildEmptyStage(env, entry, dims);
   }
@@ -2558,6 +2849,172 @@ function buildCrashCard(env, entry) {
 }
 
 /**
+ * One log line.
+ * @param {any} item
+ */
+function buildLogRow(item) {
+  return ui.text(
+    `${item.timestamp || ""} ${item.level || "I"} ${item.tag || ""}: ${item.message || ""}`.trim(),
+    {
+      key: `log-${item.id}`,
+      size: 11,
+      lineHeight: 16,
+      mono: true,
+      color: logLevelColor(item.level),
+      wrap: true,
+      selectable: true,
+      w: "full",
+    },
+  );
+}
+
+/**
+ * Has the log list show its newest line once it holds the rows of `version`. The host
+ * scrolls when the row index it is given changes, so the last row's index is given a
+ * moment after the rows, which are first shown with the index before it.
+ * @param {any} env
+ * @param {any} entry
+ * @param {string} version
+ */
+function armLogScroll(env, entry, version) {
+  if (entry.logsArmQueued === version) return;
+  entry.logsArmQueued = version;
+  task.delay(0.03, () => {
+    if (env.disposed || entry.logsArmQueued !== version) return;
+    entry.logsArmQueued = "";
+    entry.logsArmedKey = version;
+    entry.uiVersion += 1;
+    env.redraw();
+  });
+}
+
+/**
+ * Forgets where the log list was: the next time it shows, it starts at its newest line.
+ * @param {any} entry
+ */
+function resetLogScroll(entry) {
+  entry.logsArmedKey = "";
+  entry.logsArmQueued = "";
+  entry.logsFollow = true;
+  entry.logsScrollY = null;
+}
+
+/**
+ * The scrolling log view. With a virtual list only the lines in view are built, so it
+ * holds the whole filtered log; without one it draws the newest LOG_DISPLAY_LIMIT lines.
+ * @param {any} env
+ * @param {any} entry
+ * @param {any[]} logs Filtered entries, oldest first.
+ */
+function buildLogViewer(env, entry, logs) {
+  const I18n = env.I18n;
+  if (logs.length === 0 || typeof ui.virtualList !== "function") {
+    return ui.col(
+      {
+        key: "logs-viewer",
+        w: "full",
+        grow: 1,
+        minH: 0,
+        scrollY: true,
+        stickBottom: true,
+        fill: "bg-weak",
+        radius: 6,
+        border: "border-weak",
+        borderWidth: 0.5,
+        px: 8,
+        py: 6,
+      },
+      logs.length > 0
+        ? logs.map(buildLogRow)
+        : [
+            ui.text(
+              entry.loadingLogs
+                ? I18n.T("common.loading")
+                : !entry.attached || !entry.device
+                  ? I18n.T("logs.noDevice")
+                  : I18n.T("logs.empty"),
+              {
+                size: 11,
+                color: "text-muted",
+                textAlign: "center",
+                wrap: true,
+              },
+            ),
+          ],
+    );
+  }
+  const filter = String(env.editors.logFilter.Text() || "").trim().toLowerCase();
+  const filterKey = [entry.logLevel, entry.crashOnly ? 1 : 0, filter].join("|");
+  if (entry.logsFilterKey !== filterKey) {
+    // Another filter shows other lines: start again at the newest of them.
+    entry.logsFilterKey = filterKey;
+    entry.logsFollow = true;
+  }
+  const version = [entry.logsVersion, filterKey, logs.length].join("|");
+  const last = logs.length - 1;
+  /** @type {number | undefined} */
+  let scrollTo;
+  if (entry.logsFollow !== false) {
+    if (entry.logsArmedKey === version) {
+      scrollTo = last;
+    } else {
+      // New rows can end at the index the rows before them did (a full log keeps its
+      // length), and an unchanged index scrolls nothing. So they start one row short.
+      scrollTo = Math.max(0, last - 1);
+      armLogScroll(env, entry, version);
+    }
+  }
+  /** @type {UiVirtualListProps} */
+  const listProps = {
+    key: `logs-list-${entry.sessionId}`,
+    w: "full",
+    h: "full",
+    grow: 1,
+    shrink: true,
+    minH: 0,
+    px: 8,
+    py: 6,
+    count: logs.length,
+    estimatedRowHeight: 16,
+    version,
+    rowKey: (index) => (logs[index] ? `log-${logs[index].id}` : String(index)),
+    renderRow: (index) => (logs[index] ? buildLogRow(logs[index]) : ui.text("", { size: 11, lineHeight: 16 })),
+    onScroll: (/** @type {any} */ event) => {
+      const y = Number(event && event.y);
+      const maxY = Number(event && event.maxY);
+      if (!Number.isFinite(y) || !Number.isFinite(maxY)) return;
+      const before = entry.logsScrollY;
+      entry.logsScrollY = y;
+      if (maxY - y <= LOG_FOLLOW_SLACK) {
+        entry.logsFollow = true;
+      } else if (typeof before === "number" && y < before - 1) {
+        // Scrolled up to read older lines: new ones no longer pull the view down. Lines
+        // that arrive below an unmoved view do not count as leaving the end.
+        entry.logsFollow = false;
+      }
+    },
+  };
+  if (scrollTo !== undefined) listProps.scrollToIndex = scrollTo;
+  // The card around the list carries its fill and border, and keeps the list's own key
+  // when a memo renames its root.
+  return ui.col(
+    {
+      key: "logs-viewer",
+      w: "full",
+      grow: 1,
+      shrink: true,
+      minH: 0,
+      fill: "bg-weak",
+      radius: 6,
+      border: "border-weak",
+      borderWidth: 0.5,
+      clip: 6,
+    },
+    [ui.virtualList(listProps)],
+  );
+}
+
+/**
  * @param {any} env
  * @param {any} entry
  * @param {{ width: number, height: number }} dims
@@ -2574,7 +3031,11 @@ function buildLogsTab(env, entry, dims) {
     { id: "info", icon: "info", label: I18n.T("logs.level.info") },
   ];
   const ready = deviceReady(entry);
-  const logs = filteredLogs(env, entry);
+  const logs = filteredLogs(
+    env,
+    entry,
+    typeof ui.virtualList === "function" ? LOG_VIRTUAL_LIMIT : LOG_DISPLAY_LIMIT,
+  );
   const hasLogs = logs.length > 0;
   children.push(
     ui.row(
@@ -2662,49 +3123,7 @@ function buildLogsTab(env, entry, dims) {
       ],
     ),
   );
-  const rows = logs.map((item) =>
-    ui.text(
-      `${item.timestamp || ""} ${item.level || "I"} ${item.tag || ""}: ${item.message || ""}`.trim(),
-      {
-        key: `log-${item.id}`,
-        size: 11,
-        lineHeight: 16,
-        mono: true,
-        color: logLevelColor(item.level),
-        wrap: true,
-        selectable: true,
-        w: "full",
-      },
-    ),
-  );
-  children.push(
-    ui.col(
-      {
-        key: "logs-viewer",
-        w: "full",
-        grow: 1,
-        minH: 0,
-        scrollY: true,
-        stickBottom: true,
-        fill: "bg-weak",
-        radius: 6,
-        border: "border-weak",
-        borderWidth: 0.5,
-        px: 8,
-        py: 6,
-      },
-      rows.length > 0
-        ? rows
-        : [
-            ui.text(entry.loadingLogs ? I18n.T("common.loading") : I18n.T("logs.empty"), {
-              size: 11,
-              color: "text-muted",
-              textAlign: "center",
-              wrap: true,
-            }),
-          ],
-    ),
-  );
+  children.push(buildLogViewer(env, entry, logs));
   return ui.col({ key: "android-logs-tab", w: "full", grow: 1, minH: 0, gap: 8, px: 10, py: 10 }, children);
 }
 
@@ -3209,11 +3628,16 @@ function buildDevicesTab(env, entry, dims) {
 function buildNavDock(env, entry, dims) {
   const I18n = env.I18n;
   const canAct = canInteract(entry);
+  const narrow = dims.width > 0 && dims.width < NARROW_WIDTH;
+  const turning = entry.rotating === true;
   /** @param {string} key */
   const sendKey = (key) => {
     void sendHuman(env, entry, "key", { key });
   };
   const stats = statsText(env, entry);
+  const readoutFull = displayReadout(env, entry, false);
+  const readout =
+    dims.width > 0 && dims.width < READOUT_FULL_WIDTH ? displayReadout(env, entry, true) : readoutFull;
   /** @type {any[]} */
   const children = [
     ui.iconButton({
@@ -3247,18 +3671,56 @@ function buildNavDock(env, entry, dims) {
       onPress: () => sendKey("recents"),
     }),
     ui.divider({ key: "dock-div-1", vertical: true, h: 20, mx: 3, color: "border-weak" }),
+  ];
+  // A narrow dock keeps one rotate control; the others stay in the header's menu.
+  if (!narrow) {
+    children.push(
+      ui.iconButton({
+        key: "dock-rotate-left",
+        icon: "outline-undo",
+        size: "small",
+        variant: "ghost-muted",
+        label: I18n.T("nav.rotateLeft"),
+        help: I18n.T("nav.rotateLeft"),
+        disabled: !canAct || turning,
+        onPress: () => {
+          void rotateWithToast(env, entry, "left");
+        },
+      }),
+    );
+  }
+  children.push(
     ui.iconButton({
       key: "dock-rotate",
       icon: "outline-rotate-clockwise",
       size: "small",
       variant: "ghost-muted",
-      label: I18n.T("nav.rotate"),
-      help: I18n.T("nav.rotate"),
-      disabled: !canAct,
+      label: I18n.T("nav.rotateRight"),
+      help: I18n.T("nav.rotateRight"),
+      disabled: !canAct || turning,
       onPress: () => {
-        void sendHuman(env, entry, "rotate", { direction: "right" });
+        void rotateWithToast(env, entry, "right");
       },
     }),
+  );
+  if (!narrow) {
+    children.push(
+      ui.button({
+        key: "dock-rotate-auto",
+        text: I18n.T("nav.rotateAutoShort"),
+        variant: "ghost-muted",
+        size: "small",
+        label: I18n.T("nav.rotateAuto"),
+        help: I18n.T("nav.rotateAuto"),
+        disabled: !canAct || turning,
+        onPress: () => {
+          void rotateWithToast(env, entry, "auto");
+        },
+      }),
+    );
+  }
+  children.push(
+    ui.divider({ key: "dock-div-2", vertical: true, h: 20, mx: 3, color: "border-weak" }),
     ui.iconButton({
       key: "dock-power",
       icon: "android-power",
@@ -3281,21 +3743,60 @@ function buildNavDock(env, entry, dims) {
         void env.state.sendScreenshotToChat(entry);
       },
     }),
-    ui.spacer({ grow: 1 }),
-  ];
-  if (stats) {
+  );
+  if (!narrow) {
     children.push(
-      ui.text(stats, {
-        key: "dock-stats",
-        size: 10,
-        lineHeight: 14,
-        mono: true,
-        tabular: true,
-        color: "text-faint",
-        noWrap: true,
-        truncate: true,
-        shrink: true,
+      ui.iconButton({
+        key: "dock-paste",
+        icon: "keyboard",
+        size: "small",
+        variant: "ghost-muted",
+        label: I18n.T("nav.paste"),
+        help: I18n.T("nav.paste"),
+        disabled: !canAct || entry.pasting === true,
+        onPress: () => {
+          void env.state.pasteClipboard(entry);
+        },
       }),
+    );
+  }
+  children.push(ui.spacer({ grow: 1 }));
+  if (readout || stats) {
+    // The display as the live frame shows it, over the stream's own numbers. Each line
+    // spans the column, so a line too long for it ends in an ellipsis instead of spilling.
+    children.push(
+      ui.col({ key: "dock-readout", shrink: true, minW: 0, gap: 0, justify: "center" }, [
+        readout
+          ? ui.text(readout, {
+              key: "dock-display",
+              w: "full",
+              size: 10,
+              lineHeight: 13,
+              mono: true,
+              tabular: true,
+              color: "text-muted",
+              noWrap: true,
+              truncate: true,
+              textAlign: "end",
+              help: readoutFull,
+            })
+          : null,
+        stats
+          ? ui.text(stats, {
+              key: "dock-stats",
+              w: "full",
+              size: 10,
+              lineHeight: 13,
+              mono: true,
+              tabular: true,
+              color: "text-faint",
+              noWrap: true,
+              truncate: true,
+              textAlign: "end",
+              help: stats,
+            })
+          : null,
+      ]),
     );
   }
   return ui.frame(
@@ -3317,40 +3818,26 @@ function buildNavDock(env, entry, dims) {
 }
 
 /**
+ * The active tab. A tab whose build throws is replaced by an error card, so the header,
+ * the tab bar and the dock around it always render and the tab can be left.
  * @param {any} env
- * @param {View} view
- * @param {PanelProps} props
  * @param {any} entry
  * @param {{ width: number, height: number, placement: string, visible: boolean }} dims
  */
-function buildPanel(env, view, props, entry, dims) {
-  void view;
-  void props;
-  // Header, tabs and dock render outside the guard so a failing tab can always be left.
-  /** @type {any} */
-  let body;
+function buildBody(env, entry, dims) {
+  // Leaving the log tab unmounts its list: the next visit starts at the newest line again.
+  if (entry.mode !== "logs") resetLogScroll(entry);
   try {
-    body =
-      entry.mode === "apps"
-        ? buildAppsTab(env, entry, dims)
-        : entry.mode === "logs"
-          ? buildLogsTab(env, entry, dims)
-          : entry.mode === "devices"
-            ? buildDevicesTab(env, entry, dims)
-            : buildScreenTab(env, entry, dims);
+    return entry.mode === "apps"
+      ? buildAppsTab(env, entry, dims)
+      : entry.mode === "logs"
+        ? buildLogsTab(env, entry, dims)
+        : entry.mode === "devices"
+          ? buildDevicesTab(env, entry, dims)
+          : buildScreenTab(env, entry, dims);
   } catch (err) {
-    body = buildTabErrorCard(env, entry, err);
+    return buildTabErrorCard(env, entry, err);
   }
-  return ui.frame(
-    {
-      key: "android-panel-root",
-      direction: "col",
-      w: "full",
-      h: "full",
-      fill: "bg-base",
-    },
-    [buildHeader(env, entry, dims), buildTabs(env, entry), body, buildNavDock(env, entry, dims)],
-  );
 }
 
 /**
@@ -3426,14 +3913,49 @@ function buildTabErrorCard(env, entry, err) {
 }
 
 /**
+ * The panel of a tab that has no session to show a device for.
+ * @param {any} env
+ */
+function buildNoSession(env) {
+  return ui.frame(
+    {
+      key: "android-panel-root",
+      direction: "col",
+      w: "full",
+      h: "full",
+      pad: 16,
+      align: "center",
+      justify: "center",
+      fill: "bg-base",
+    },
+    [
+      ui.text(env.I18n.T("toast.noSession"), {
+        size: 12,
+        lineHeight: 18,
+        color: "text-muted",
+        textAlign: "center",
+        wrap: true,
+      }),
+    ],
+  );
+}
+
+/**
+ * Renders the panel as four sections: header, tab bar, the active tab and the dock.
+ * Each is rebuilt only when what it shows changed, so the stream's once-a-second numbers
+ * redraw the dock and nothing else, and a new frame size redraws only the screen.
  * @param {any} env
  * @param {View} view
  * @param {PanelProps} props
  */
 function renderPanel(env, view, props) {
-  const sid = props.sessionId;
+  const sid = typeof props.sessionId === "string" ? props.sessionId : "";
   const entry = env.state.ensureSession(sid);
+  if (!entry) return buildNoSession(env);
   env.state.setDirectory(sid, props.directory || "");
+  // Read so the host renders again when anything changed. It is in no section's version:
+  // which sections are rebuilt is decided below, each on what it shows.
+  env.changed.Version();
   const locale = env.I18n.Locale().id;
   const dark = view.dark ? "d" : "l";
   const width = typeof props.width === "number" ? Math.round(props.width) : 0;
@@ -3452,18 +3974,45 @@ function renderPanel(env, view, props) {
   const imageKey = collectImageStatusKey(env, entry);
   // Fetching and decoding run after this render, two images at a time.
   if (visible) env.state.requestFilmstripImages(entry, visibleFilmstripIds(entry, width));
-  const version = [
-    env.changed.Version(),
+  const dims = { width, height, placement, visible };
+  // The entry's number is in every version: a session opened again gets a new entry, and
+  // no section built for the old one, with handlers that hold it, may be shown for it.
+  const skin = `${entry.gen}|${locale}|${dark}`;
+  const narrow = width > 0 && width < NARROW_WIDTH;
+  const device = entry.device;
+  const attached = entry.attached && !!device;
+  const interactive = canInteract(entry);
+  const headerVersion = [
+    skin,
+    narrow ? 1 : 0,
+    attached ? 1 : 0,
+    device
+      ? [device.id, device.name, device.state, device.kind, device.connection, device.source, device.agentPolicy].join(":")
+      : "",
+    entry.busy ? 1 : 0,
+    entry.loadingDevices ? 1 : 0,
+    entry.paused ? 1 : 0,
+    entry.filmstripOpen ? 1 : 0,
+    entry.agentAccess ? 1 : 0,
+  ].join("|");
+  const tabsVersion = [skin, entry.mode, entry.apks.length, entry.latestCrash ? 1 : 0].join("|");
+  const bodyVersion = [
+    skin,
+    entry.mode,
     entry.uiVersion,
-    entry.statsVersion,
+    // Only the Devices tab shows the stream's numbers.
+    entry.mode === "devices" ? entry.statsVersion : 0,
     entry.active ? 1 : 0,
-    locale,
-    dark,
+    // The stream bumps `uiVersion` on a new frame size; reading it here too means the
+    // bezel follows the frame even if a size ever changes without that.
+    entry.frameW,
+    entry.frameH,
     width,
     height,
     placement,
     compact,
     visible ? 1 : 0,
+    env.isLocalServer() ? 1 : 0,
     env.settingsStore.Version(),
     env.localAdb ? env.localAdb.version() : 0,
     env.editors.package.Version(),
@@ -3473,8 +4022,34 @@ function renderPanel(env, view, props) {
     env.editors.wirelessCode.Version(),
     imageKey,
   ].join("|");
-  return view.Memo(`android-panel-${sid}`, version, () =>
-    buildPanel(env, view, props, entry, { width, height, placement, visible }),
+  const dockVersion = [
+    skin,
+    narrow ? 1 : 0,
+    width > 0 && width < READOUT_FULL_WIDTH ? 1 : 0,
+    interactive ? 1 : 0,
+    entry.rotating ? 1 : 0,
+    entry.pasting ? 1 : 0,
+    displayReadout(env, entry, false),
+    statsText(env, entry),
+  ].join("|");
+  return ui.frame(
+    {
+      key: "android-panel-root",
+      direction: "col",
+      w: "full",
+      h: "full",
+      fill: "bg-base",
+      // An APK dropped anywhere on the panel is installed on the attached device.
+      onFileDrop: (/** @type {any} */ event) => {
+        void env.state.installDroppedFiles(entry, event ? event.paths : null);
+      },
+    },
+    [
+      view.Memo(`android-header-${sid}`, headerVersion, () => buildHeader(env, entry, dims)),
+      view.Memo(`android-tabs-${sid}`, tabsVersion, () => buildTabs(env, entry)),
+      view.Memo(`android-body-${sid}`, bodyVersion, () => buildBody(env, entry, dims)),
+      view.Memo(`android-dock-${sid}`, dockVersion, () => buildNavDock(env, entry, dims)),
+    ],
   );
 }
 
@@ -3745,7 +4320,8 @@ function buildDevicePicker(env, entry) {
         "close",
         I18n.T("picker.detachNamed", { name: entry.device.name }),
         () => {
-          void pickDevice(env, entry, entry.device);
+          env.Popover.Close();
+          void detachWithToast(env, entry);
         },
         { disabled: !!entry.busy },
       ),
@@ -3781,14 +4357,31 @@ function renderDevicePicker(env, view, props) {
   const data = props && props.data ? props.data : {};
   const sessionId = typeof data.sessionId === "string" ? data.sessionId : "";
   const entry = env.state.ensureSession(sessionId);
+  // Read so the host renders again on a change; the list's own version is below.
+  env.changed.Version();
+  if (!entry) {
+    return ui.frame(
+      { key: "android-device-picker", direction: "col", w: 316, pad: 14, radius: 8, fill: "surface-1" },
+      [
+        ui.text(env.I18n.T("toast.noSession"), {
+          size: 12,
+          lineHeight: 18,
+          color: "text-muted",
+          wrap: true,
+        }),
+      ],
+    );
+  }
   const version = [
-    env.changed.Version(),
+    entry.gen,
     env.I18n.Locale().id,
     view.dark ? "d" : "l",
+    // Moves with the session's lists, its attachment and its busy state.
     entry.uiVersion,
     entry.devices.length,
     entry.avds.length,
     entry.attached ? 1 : 0,
+    env.isLocalServer() ? 1 : 0,
     env.localAdb ? env.localAdb.version() : 0,
   ].join("|");
   return view.Memo(`android-device-picker-${sessionId}`, version, () =>
@@ -3805,7 +4398,9 @@ function onClose(env, props) {
   if (!entry) return;
   entry.active = false;
   entry.selectedFilmstripId = null;
-  entry.pointerState = null;
+  env.state.cancelPointer(entry);
+  entry.scrollPending = null;
+  resetLogScroll(entry);
   if (entry.streamCtrl) {
     try {
       entry.streamCtrl.stop();
@@ -3825,6 +4420,7 @@ function onClose(env, props) {
  */
 function onFocus(env, props) {
   const entry = env.state.ensureSession(props.sessionId);
+  if (!entry) return;
   entry.active = true;
   task.defer(() => {
     if (entry.active) void env.state.activateEntry(entry);
@@ -3841,6 +4437,10 @@ async function commandScreenshot(env) {
     return;
   }
   const entry = env.state.ensureSession(session.id);
+  if (!entry) {
+    env.Toast.Info(env.I18n.T("toast.noSession"));
+    return;
+  }
   if (!entry.attached || !entry.device) {
     await env.state.refreshState(session.id);
   }
@@ -3861,6 +4461,10 @@ async function commandInstallLatest(env) {
     return;
   }
   const entry = env.state.ensureSession(session.id);
+  if (!entry) {
+    env.Toast.Info(env.I18n.T("toast.noSession"));
+    return;
+  }
   if (!entry.attached) {
     await env.state.refreshState(session.id);
   }

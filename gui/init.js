@@ -39,6 +39,14 @@ module.exports = plugin.defineWindow((ctx) => {
   } catch {
     WebSocket = null;
   }
+  /** @type {TabsService | null} */
+  let Tabs = null;
+  try {
+    const tabs = ctx.GetService("Tabs");
+    if (tabs && tabs.Changed && typeof tabs.Changed.Connect === "function") Tabs = tabs;
+  } catch {
+    Tabs = null;
+  }
   void Workspace;
   void Commands;
 
@@ -100,7 +108,7 @@ module.exports = plugin.defineWindow((ctx) => {
   /**
    * @param {string} method
    * @param {Record<string, any>} [input]
-   * @param {ServerRequestOptions} [opts]
+   * @param {import("./rpc").RpcCallOptions} [opts] The host's request options, or `{ timeoutMs }`.
    */
   env.rpc = (method, input, opts) => rpcMod.callRpc(Server, method, input, opts);
 
@@ -408,7 +416,8 @@ module.exports = plugin.defineWindow((ctx) => {
     if (!data || typeof data !== "object") return;
     const sessionID = typeof data.sessionID === "string" ? data.sessionID : "";
     if (!sessionID) return;
-    if (data.state && typeof data.state === "object") {
+    // Only a real panel state is applied. An event without one asks for the state instead.
+    if (stateMod.extractPanel(data.state)) {
       env.state.applyPanelState(sessionID, data.state);
     } else {
       void env.state.refreshState(sessionID);
@@ -465,6 +474,7 @@ module.exports = plugin.defineWindow((ctx) => {
     if (!sessionID || !crash) return;
     env.state.applyCrash(sessionID, crash);
     const entry = env.state.ensureSession(sessionID);
+    if (!entry) return;
     const exception = String(crash.exception || "");
     // Announce and toast each crash once, however often the server repeats it.
     if (entry.lastCrashToastId !== crash.id) {
@@ -523,13 +533,44 @@ module.exports = plugin.defineWindow((ctx) => {
     env.redraw();
   });
 
+  // Losing the keyboard to another window does not pause the stream: the device stays
+  // live beside an editor or a terminal. It only ends a press still being held.
   ctx.FocusChanged.Connect((focused) => {
     env.state.setFocused(focused === true);
   });
 
+  // A hidden or minimized app shows no frame to anyone, so its streams rest until it is back.
   App.VisibilityChanged.Connect((visible) => {
     env.state.setVisible(visible === true);
   });
+
+  /**
+   * Forgets the sessions whose tab was closed, with their streams, timers and images.
+   * A session still open in a tab, routed in this window or showing the panel is kept.
+   */
+  function pruneClosedSessions() {
+    /** @type {Set<string>} */
+    const open = new Set();
+    try {
+      const sessions = Sessions.Open();
+      // Without a list of open sessions nothing can be called closed.
+      if (!Array.isArray(sessions)) return;
+      for (const session of sessions) {
+        if (session && typeof session.id === "string" && session.id) open.add(session.id);
+      }
+      const routed = Sessions.Routed();
+      if (routed && typeof routed.id === "string" && routed.id) open.add(routed.id);
+    } catch {
+      return;
+    }
+    if (env.state.pruneSessions(open) > 0) env.redraw();
+  }
+
+  if (Tabs) {
+    Tabs.Changed.Connect(() => {
+      pruneClosedSessions();
+    });
+  }
 
   Sessions.RoutedChanged.Connect(() => {
     for (const entry of env.state.bySession.values()) {
@@ -547,12 +588,15 @@ module.exports = plugin.defineWindow((ctx) => {
 
   Server.Connected.Connect((up) => {
     if (up) {
+      // A server that restarted numbers its states from the start again.
+      env.state.resetStateRevs();
       void env.state.refreshAll(false);
       if (env.localAdb) void env.localAdb.configure();
     }
   });
 
   Servers.Changed.Connect(() => {
+    env.state.resetStateRevs();
     if (env.localAdb) void env.localAdb.configure();
     env.redraw();
   });

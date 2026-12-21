@@ -5,8 +5,14 @@
 /** @typedef {import("./types.js").TouchTrailEvent} TouchTrailEvent */
 
 const TRAIL_LIFETIME_MS = 1100;
+/** Age at which a trail switches to its fading color. */
+const TRAIL_FADE_MS = 520;
 const SWIPE_THRESHOLD_NORMALIZED = 0.02;
 const LONG_PRESS_MS = 500;
+/** Two sizes count as the same shape when their aspect ratios differ by at most this share. */
+const ASPECT_TOLERANCE = 0.05;
+/** Border the bezel frame draws; a `ui.frame` border takes room in layout. */
+const BEZEL_BORDER = 1;
 
 /**
  * @typedef {{ x: number, y: number, nx: number, ny: number }} PointerPoint
@@ -23,9 +29,11 @@ const LONG_PRESS_MS = 500;
  *   width: number, height: number,
  *   screenW: number, screenH: number,
  *   bezelW: number, bezelH: number,
- *   bezelPad: number, bezelRadius: number, screenRadius: number,
+ *   bezelPad: number, bezelBorder: number, bezelRadius: number, screenRadius: number,
  *   frameRatio: number,
  * }} BezelLayout
+ * @typedef {{ width: number, height: number }} PixelSize
+ * @typedef {{ width: number, height: number, stale: boolean }} InputSpace
  */
 
 /**
@@ -113,11 +121,13 @@ function computeBezelLayout(paneW, paneH, frameW, frameH, filmstripOpen) {
       ? frameW / frameH
       : 9 / 19.5;
   const pad = 8;
+  // Padding and border both sit between the bezel's edge and the screen box.
+  const inset = (pad + BEZEL_BORDER) * 2;
   const tray = filmstripOpen ? 164 : 0;
   const availW = Math.max(120, width - 28);
   const availH = Math.max(140, height - 18 - tray);
-  const maxScreenW = availW - pad * 2;
-  const maxScreenH = availH - pad * 2;
+  const maxScreenW = availW - inset;
+  const maxScreenH = availH - inset;
   // Fit the frame's aspect ratio inside the available box. Both sides scale together:
   // clamping one side on its own would stretch the frame and skew the bezel.
   let screenW = maxScreenW;
@@ -128,8 +138,10 @@ function computeBezelLayout(paneW, paneH, frameW, frameH, filmstripOpen) {
   }
   screenW = Math.max(1, Math.min(maxScreenW, Math.floor(screenW)));
   screenH = Math.max(1, Math.min(maxScreenH, Math.floor(screenH)));
-  const bezelW = screenW + pad * 2;
-  const bezelH = screenH + pad * 2;
+  // The screen box inside the bezel is exactly screenW x screenH points, so an overlay
+  // drawn in those points lines up with the frame under it.
+  const bezelW = screenW + inset;
+  const bezelH = screenH + inset;
   const bezelRadius = Math.round(clamp(Math.min(bezelW, bezelH) * 0.07, 12, 28));
   const screenRadius = Math.max(6, bezelRadius - 6);
   return {
@@ -140,9 +152,103 @@ function computeBezelLayout(paneW, paneH, frameW, frameH, filmstripOpen) {
     bezelW,
     bezelH,
     bezelPad: pad,
+    bezelBorder: BEZEL_BORDER,
     bezelRadius,
     screenRadius,
     frameRatio: ratio,
+  };
+}
+
+/**
+ * Reads a positive `{ width, height }` (or `{ w, h }`) size, or null.
+ * @param {unknown} value
+ * @returns {PixelSize | null}
+ */
+function toPixelSize(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+  const record = /** @type {Record<string, unknown>} */ (value);
+  const width = finiteOr0(record.width !== undefined ? record.width : record.w);
+  const height = finiteOr0(record.height !== undefined ? record.height : record.h);
+  if (width <= 0 || height <= 0) {
+    return null;
+  }
+  return { width, height };
+}
+
+/**
+ * Whether two sizes have the same aspect ratio, within ASPECT_TOLERANCE.
+ * @param {PixelSize} a
+ * @param {PixelSize} b
+ * @returns {boolean}
+ */
+function sameAspect(a, b) {
+  const ratioA = a.width / a.height;
+  const ratioB = b.width / b.height;
+  return Math.abs(ratioA - ratioB) <= Math.max(ratioA, ratioB) * ASPECT_TOLERANCE;
+}
+
+/**
+ * Picks the pixel space pointer input is sent in. `hint` is the display size from device
+ * metadata, which lags behind a rotation or a fold; `frame` is the size of the live frame
+ * on screen, which never does but is usually scaled down; `fullRes` is the device size the
+ * stream reported with that frame (or, as a number, its longer side).
+ *
+ * - No valid frame: the hint as is.
+ * - The hint has the frame's aspect ratio (within 5%): the hint.
+ * - The hint turned sideways has it: the hint with width and height swapped, `stale`.
+ * - Otherwise (folded, resized, or no hint): the frame scaled up to full resolution, `stale`.
+ *
+ * `stale` tells the caller its metadata is out of date and worth reading again.
+ * @param {unknown} hint
+ * @param {unknown} frame
+ * @param {unknown} [fullRes]
+ * @returns {InputSpace}
+ */
+function resolveInputSpace(hint, frame, fullRes) {
+  const hintSize = toPixelSize(hint);
+  const frameSize = toPixelSize(frame);
+  const fullSize = toPixelSize(fullRes);
+  if (!frameSize) {
+    const base = hintSize || fullSize || { width: 1080, height: 2400 };
+    return { width: Math.round(base.width), height: Math.round(base.height), stale: false };
+  }
+  if (hintSize) {
+    if (sameAspect(hintSize, frameSize)) {
+      return { width: Math.round(hintSize.width), height: Math.round(hintSize.height), stale: false };
+    }
+    const turned = { width: hintSize.height, height: hintSize.width };
+    if (sameAspect(turned, frameSize)) {
+      return { width: Math.round(turned.width), height: Math.round(turned.height), stale: true };
+    }
+  }
+  const frameLong = Math.max(frameSize.width, frameSize.height);
+  if (
+    fullSize &&
+    sameAspect(fullSize, frameSize) &&
+    Math.max(fullSize.width, fullSize.height) >= frameLong
+  ) {
+    // The stream's own device size has the frame's shape: it is what the frame was scaled from.
+    return { width: Math.round(fullSize.width), height: Math.round(fullSize.height), stale: true };
+  }
+  let scale = 1;
+  if (typeof fullRes === "number" && Number.isFinite(fullRes) && fullRes > 0) {
+    scale = fullRes / frameLong;
+  } else {
+    // Nothing has the frame's shape. Keep the frame's shape at the last known pixel scale.
+    const reference = fullSize || hintSize;
+    if (reference) {
+      scale = Math.max(reference.width, reference.height) / frameLong;
+    }
+  }
+  if (!Number.isFinite(scale) || scale < 1) {
+    scale = 1;
+  }
+  return {
+    width: Math.max(1, Math.round(frameSize.width * scale)),
+    height: Math.max(1, Math.round(frameSize.height * scale)),
+    stale: true,
   };
 }
 
@@ -354,18 +460,28 @@ function mapSurfaceKeyEvent(ev) {
 }
 
 /**
- * Builds declarative `ui.canvas` shapes for active touch trails in a 100x100 viewBox.
+ * Builds declarative `ui.canvas` shapes for active touch trails.
  * Agent trails use accent tokens; human trails use success tokens; fading trails use weak ink.
+ *
+ * With `box` (the canvas's size in points, also given to it as its `viewBox`) the shapes
+ * are placed in those points, so a tap ring is a circle on any screen shape and sits where
+ * the touch landed. Without it they are placed in a 100x100 square.
  * @param {Array<Partial<TouchTrailEvent>>} trails
  * @param {number} nowMs
+ * @param {unknown} [box]
  * @returns {CanvasOp[]}
  */
-function buildTouchTrailShapes(trails, nowMs) {
+function buildTouchTrailShapes(trails, nowMs, box) {
   /** @type {CanvasOp[]} */
   const shapes = [];
   if (!Array.isArray(trails) || trails.length === 0) {
     return shapes;
   }
+  const boxSize = toPixelSize(box);
+  const boxW = boxSize ? boxSize.width : 100;
+  const boxH = boxSize ? boxSize.height : 100;
+  // One unit is a hundredth of the shorter side, held to a size that reads on any panel.
+  const unit = boxSize ? clamp(Math.min(boxW, boxH) / 100, 1.6, 4.2) : 1;
   const now = Number.isFinite(nowMs) ? nowMs : 0;
   for (const trail of trails) {
     if (!trail || typeof trail !== "object") {
@@ -376,7 +492,7 @@ function buildTouchTrailShapes(trails, nowMs) {
     if (age > TRAIL_LIFETIME_MS) {
       continue;
     }
-    const fading = age > 520;
+    const fading = age > TRAIL_FADE_MS;
     /** @type {"accent" | "status-success" | "text-weaker"} */
     const color = fading
       ? "text-weaker"
@@ -385,38 +501,38 @@ function buildTouchTrailShapes(trails, nowMs) {
         : "accent";
     const nx = typeof trail.nx === "number" && Number.isFinite(trail.nx) ? clamp(trail.nx, 0, 1) : 0.5;
     const ny = typeof trail.ny === "number" && Number.isFinite(trail.ny) ? clamp(trail.ny, 0, 1) : 0.5;
-    const x = nx * 100;
-    const y = ny * 100;
+    const x = nx * boxW;
+    const y = ny * boxH;
     const kind = trail.kind === "swipe" || trail.kind === "long-press" || trail.kind === "tap" || trail.kind === "key"
       ? trail.kind
       : "tap";
     if (kind === "swipe" && typeof trail.nx2 === "number" && typeof trail.ny2 === "number") {
       const nx2 = clamp(trail.nx2, 0, 1);
       const ny2 = clamp(trail.ny2, 0, 1);
-      const x2 = nx2 * 100;
-      const y2 = ny2 * 100;
+      const x2 = nx2 * boxW;
+      const y2 = ny2 * boxH;
       shapes.push({
         kind: "line",
         from: [x, y],
         to: [x2, y2],
         color,
-        width: 1.5,
+        width: 1.5 * unit,
         cap: "round",
       });
       shapes.push({
         kind: "circle",
         center: [x, y],
-        radius: 2.2,
+        radius: 2.2 * unit,
         fill: color,
       });
       const dx = x2 - x;
       const dy = y2 - y;
       const len = Math.sqrt(dx * dx + dy * dy);
-      if (len > 0.5) {
+      if (len > 0.5 * unit) {
         const ux = dx / len;
         const uy = dy / len;
-        const headLength = 5.5;
-        const headWidth = 2.8;
+        const headLength = 5.5 * unit;
+        const headWidth = 2.8 * unit;
         const bx = x2 - ux * headLength;
         const by = y2 - uy * headLength;
         shapes.push({
@@ -433,36 +549,36 @@ function buildTouchTrailShapes(trails, nowMs) {
       shapes.push({
         kind: "circle",
         center: [x, y],
-        radius: 5.2,
+        radius: 5.2 * unit,
         stroke: color,
-        strokeWidth: 1.2,
+        strokeWidth: 1.2 * unit,
       });
       shapes.push({
         kind: "circle",
         center: [x, y],
-        radius: 2.8,
+        radius: 2.8 * unit,
         stroke: color,
-        strokeWidth: 0.8,
-        dash: [2.4, 1.8],
+        strokeWidth: 0.8 * unit,
+        dash: [2.4 * unit, 1.8 * unit],
       });
       shapes.push({
         kind: "circle",
         center: [x, y],
-        radius: 1.6,
+        radius: 1.6 * unit,
         fill: color,
       });
     } else {
       shapes.push({
         kind: "circle",
         center: [x, y],
-        radius: 4.2,
+        radius: 4.2 * unit,
         stroke: color,
-        strokeWidth: 1.2,
+        strokeWidth: 1.2 * unit,
       });
       shapes.push({
         kind: "circle",
         center: [x, y],
-        radius: 1.7,
+        radius: 1.7 * unit,
         fill: color,
       });
     }
@@ -474,13 +590,16 @@ function buildTouchTrailShapes(trails, nowMs) {
 }
 
 module.exports = {
+  ASPECT_TOLERANCE,
   LONG_PRESS_MS,
   SWIPE_THRESHOLD_NORMALIZED,
+  TRAIL_FADE_MS,
   TRAIL_LIFETIME_MS,
   buildTouchTrailShapes,
   classifyPointerGesture,
   computeBezelLayout,
   mapSurfaceKeyEvent,
+  resolveInputSpace,
   scrollEventToSwipe,
   surfacePointToDevice,
 };

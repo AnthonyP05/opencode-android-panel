@@ -6,7 +6,7 @@ contract = "1.22"
 description = "Live Android emulator and physical device side panel for OpenCode Desktop, shared by you and your coding agent."
 entry = "init.js"
 license = "MIT"
-capabilities = ["process", "network", "server-write"]
+capabilities = ["process", "network", "server-write", "clipboard-read"]
 
 [[stores]]
 name = "settings"

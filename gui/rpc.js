@@ -4,6 +4,14 @@
 
 const RPC_ID = "android-panel";
 
+/** The host accepts request timeouts in whole seconds, within this range. */
+const TIMEOUT_MIN_SECONDS = 1;
+const TIMEOUT_MAX_SECONDS = 300;
+/** Reads the panel refreshes all the time: a server that has not answered by now is stuck. */
+const QUICK_TIMEOUT_MS = 15000;
+/** Attaching can boot an emulator and an install pushes a whole APK. */
+const LONG_TIMEOUT_MS = 300000;
+
 /**
  * @typedef {Error & {
  *   name: "RpcError",
@@ -12,6 +20,12 @@ const RPC_ID = "android-panel";
  *   mayHaveExecuted: boolean,
  *   details?: Record<string, any>,
  * }} RpcError
+ */
+
+/**
+ * Request options: the host's own, plus `timeoutMs` in milliseconds. The host's
+ * `timeout` is in seconds.
+ * @typedef {ServerRequestOptions & { timeoutMs?: number }} RpcCallOptions
  */
 
 /**
@@ -263,11 +277,64 @@ function isLocalServer(Server, Servers) {
 }
 
 /**
+ * @param {unknown} value
+ * @returns {value is number}
+ */
+function isPositive(value) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+/**
+ * The timeout a method gets when its caller names none, in milliseconds, or 0 for
+ * the host's default: 15 s for `state` and `devices`, 300 s for `attach` and for an
+ * APK install.
+ * @param {string} method
+ * @param {Record<string, any> | undefined} input
+ * @returns {number}
+ */
+function defaultTimeoutMs(method, input) {
+  if (method === "state" || method === "devices") return QUICK_TIMEOUT_MS;
+  if (method === "attach") return LONG_TIMEOUT_MS;
+  if (method === "apk" && isRecord(input) && input.action === "install") return LONG_TIMEOUT_MS;
+  return 0;
+}
+
+/**
+ * Turns call options into the host's request options. An explicit `timeoutMs`
+ * wins, then an explicit `timeout` (seconds), then the method's default. The host
+ * takes whole seconds from 1 to 300, so milliseconds are rounded up into that range.
+ * @param {string} method
+ * @param {Record<string, any> | undefined} input
+ * @param {RpcCallOptions | undefined} opts
+ * @returns {ServerRequestOptions | undefined}
+ */
+function requestOptions(method, input, opts) {
+  const given = isRecord(opts) ? /** @type {RpcCallOptions} */ (opts) : undefined;
+  /** @type {ServerRequestOptions} */
+  const out = {};
+  if (given) {
+    if (typeof given.server === "string") out.server = given.server;
+    if (typeof given.directory === "string") out.directory = given.directory;
+    if (isRecord(given.headers)) out.headers = given.headers;
+  }
+  let timeoutMs = 0;
+  if (given && isPositive(given.timeoutMs)) timeoutMs = given.timeoutMs;
+  else if (given && isPositive(given.timeout)) out.timeout = given.timeout;
+  else timeoutMs = defaultTimeoutMs(method, input);
+  if (timeoutMs > 0) {
+    out.timeout = Math.min(TIMEOUT_MAX_SECONDS, Math.max(TIMEOUT_MIN_SECONDS, Math.ceil(timeoutMs / 1000)));
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
  * Calls one `android-panel` RPC method and returns its unwrapped output.
+ * `opts.timeoutMs` bounds the request; without it `state`, `devices`, `attach` and
+ * APK installs get a default (see `defaultTimeoutMs`).
  * @param {ServerService | any} Server
  * @param {string} method
  * @param {Record<string, any>} [input]
- * @param {ServerRequestOptions} [opts]
+ * @param {RpcCallOptions} [opts]
  * @returns {Promise<any>}
  */
 async function callRpc(Server, method, input, opts) {
@@ -276,7 +343,7 @@ async function callRpc(Server, method, input, opts) {
   }
   let res;
   try {
-    res = await Server.RpcAsync(RPC_ID, method, input || {}, opts);
+    res = await Server.RpcAsync(RPC_ID, method, input || {}, requestOptions(method, input, opts));
   } catch (err) {
     if (isRpcError(err)) {
       throw err;
@@ -295,35 +362,44 @@ async function callRpc(Server, method, input, opts) {
 }
 
 /**
- * Creates a bound RPC caller plus a session-scoped helper.
+ * Creates a bound RPC caller plus a session-scoped helper. Both take
+ * `{ timeoutMs }` (milliseconds) next to the host's request options.
  * @param {ServerService | any} Server
  * @returns {{
- *   call: (method: string, input?: Record<string, any>, opts?: ServerRequestOptions) => Promise<any>,
- *   forSession: (sessionID: string, baseOptions?: ServerRequestOptions) => (method: string, input?: Record<string, any>, opts?: ServerRequestOptions) => Promise<any>,
+ *   call: (method: string, input?: Record<string, any>, opts?: RpcCallOptions) => Promise<any>,
+ *   forSession: (sessionID: string, baseOptions?: RpcCallOptions) => (method: string, input?: Record<string, any>, opts?: RpcCallOptions) => Promise<any>,
  * }}
  */
 function createRpc(Server) {
   /**
    * @param {string} method
    * @param {Record<string, any>} [input]
-   * @param {ServerRequestOptions} [opts]
+   * @param {RpcCallOptions} [opts]
    */
   function call(method, input, opts) {
     return callRpc(Server, method, input, opts);
   }
   /**
    * @param {string} sessionID
-   * @param {ServerRequestOptions} [baseOptions]
+   * @param {RpcCallOptions} [baseOptions]
    */
   function forSession(sessionID, baseOptions) {
     /**
      * @param {string} method
      * @param {Record<string, any>} [input]
-     * @param {ServerRequestOptions} [opts]
+     * @param {RpcCallOptions} [opts]
      */
     return function sessionCall(method, input, opts) {
-      const mergedOptions =
-        baseOptions || opts ? { ...(baseOptions || {}), ...(opts || {}) } : undefined;
+      /** @type {RpcCallOptions | undefined} */
+      let mergedOptions;
+      if (baseOptions || opts) {
+        mergedOptions = { ...(baseOptions || {}), ...(opts || {}) };
+        // A per-call timeout replaces the base timeout, whichever unit each one used.
+        if (opts && (opts.timeoutMs !== undefined || opts.timeout !== undefined)) {
+          if (opts.timeoutMs === undefined) delete mergedOptions.timeoutMs;
+          if (opts.timeout === undefined) delete mergedOptions.timeout;
+        }
+      }
       return callRpc(
         Server,
         method,

@@ -4,6 +4,7 @@
 "use strict";
 
 const { base64ToBytesAsync } = require("./shared/encoding");
+const { TRAIL_FADE_MS, TRAIL_LIFETIME_MS, resolveInputSpace } = require("./shared/geometry");
 const { errorCode, errorMessage, makeRpcError } = require("./rpc");
 const { createStreamController } = require("./stream");
 
@@ -13,6 +14,7 @@ const { createStreamController } = require("./stream");
  *   streamMode: "auto" | "mjpeg" | "screencap",
  *   fps: number,
  *   maxWidth: number,
+ *   jpegQuality: number,
  *   headless: boolean,
  *   autoOpen: boolean,
  *   adbPath: string,
@@ -28,6 +30,14 @@ const { createStreamController } = require("./stream");
  *   nameKey: string,
  *   descKey: string,
  * }} FormFactorPreset
+ * @typedef {{
+ *   id: "smooth" | "balanced" | "crisp",
+ *   fps: number,
+ *   maxWidth: number,
+ *   jpegQuality: number,
+ * }} StreamPreset
+ * @typedef {{ width: number, height: number, stale: boolean }} InputSize
+ * @typedef {{ width: number, height: number, rotation?: number, orientation?: string, at: number }} LiveDisplay
  */
 
 /** @type {Settings} */
@@ -36,6 +46,7 @@ const DEFAULT_SETTINGS = {
   streamMode: "auto",
   fps: 15,
   maxWidth: 540,
+  jpegQuality: 5,
   headless: true,
   autoOpen: true,
   adbPath: "",
@@ -107,6 +118,16 @@ const FORM_FACTOR_PRESETS = [
   },
 ];
 
+/**
+ * One-press stream tunings. `jpegQuality` is ffmpeg's scale: 2 is sharpest, 20 smallest.
+ * @type {readonly StreamPreset[]}
+ */
+const STREAM_PRESETS = [
+  { id: "smooth", fps: 30, maxWidth: 480, jpegQuality: 8 },
+  { id: "balanced", fps: 15, maxWidth: 540, jpegQuality: 5 },
+  { id: "crisp", fps: 15, maxWidth: 1080, jpegQuality: 2 },
+];
+
 const PANEL_MODES = ["screen", "apps", "logs", "devices"];
 
 /** Server busy actions that mean an emulator is (re)booting. */
@@ -120,6 +141,20 @@ const FILMSTRIP_IMAGE_CONCURRENCY = 2;
 const FILMSTRIP_IMAGE_CACHE = 8;
 /** Human inputs that may wait behind the running one before new ones are dropped. */
 const INPUT_QUEUE_LIMIT = 32;
+/** How long after a gesture this panel made the server's report of it counts as its echo. */
+const TRAIL_ECHO_MS = 1500;
+/** Trail ids remembered so a repeated event never draws the same trail twice. */
+const TRAIL_ID_MEMORY = 48;
+/** First wait between two reads of a display whose metadata disagrees with the live frame. */
+const STALE_PROBE_BASE_MS = 750;
+/** Longest wait between those reads while the disagreement lasts. */
+const STALE_PROBE_MAX_MS = 30000;
+/** How long the "Switching to" overlay may wait for the new device's first frame. */
+const SWITCH_FRAME_WAIT_MS = 8000;
+/** APK files installed from one drop. */
+const DROP_INSTALL_LIMIT = 5;
+/** Characters typed from one clipboard paste. */
+const PASTE_TEXT_LIMIT = 4000;
 
 /**
  * @param {unknown} value
@@ -148,11 +183,15 @@ function normalizeSettings(value) {
     clamp(record.maxWidth === undefined ? DEFAULT_SETTINGS.maxWidth : record.maxWidth, 240, 1080),
   );
   if (maxWidth % 2 !== 0) maxWidth -= 1;
+  const jpegQuality = Math.round(
+    clamp(record.jpegQuality === undefined ? DEFAULT_SETTINGS.jpegQuality : record.jpegQuality, 2, 20),
+  );
   return {
     hostMode,
     streamMode,
     fps,
     maxWidth,
+    jpegQuality,
     headless: typeof record.headless === "boolean" ? record.headless : DEFAULT_SETTINGS.headless,
     autoOpen: typeof record.autoOpen === "boolean" ? record.autoOpen : DEFAULT_SETTINGS.autoOpen,
     adbPath: typeof record.adbPath === "string" ? record.adbPath.trim() : "",
@@ -165,6 +204,25 @@ function normalizeSettings(value) {
         ? record.showFilmstrip
         : DEFAULT_SETTINGS.showFilmstrip,
   };
+}
+
+/**
+ * The preset whose frame rate, width and quality the settings match, or "".
+ * @param {unknown} value
+ * @returns {"smooth" | "balanced" | "crisp" | ""}
+ */
+function matchStreamPreset(value) {
+  const settings = normalizeSettings(value);
+  for (const preset of STREAM_PRESETS) {
+    if (
+      preset.fps === settings.fps &&
+      preset.maxWidth === settings.maxWidth &&
+      preset.jpegQuality === settings.jpegQuality
+    ) {
+      return preset.id;
+    }
+  }
+  return "";
 }
 
 /**
@@ -206,8 +264,13 @@ function unwrapEventPayload(payload) {
   return current;
 }
 
+/**
+ * The SessionPanelState fields the panel reads. A device list's `tools` is not one of
+ * them: only a session's state may change what the panel thinks is attached.
+ */
 const PANEL_KEYS = [
   "sessionID",
+  "rev",
   "attached",
   "device",
   "activeFormFactor",
@@ -216,12 +279,25 @@ const PANEL_KEYS = [
   "stream",
   "latestCrash",
   "filmstripCount",
-  "tools",
   "streamSettings",
+  "bridge",
 ];
 
 /**
- * Finds the SessionPanelState inside an RPC output, however it is wrapped.
+ * Whether `value` is a session's panel state: it says whether a device is attached, names
+ * that device (or null), and carries one of the fields only a session's state has.
+ * @param {any} value
+ * @returns {boolean}
+ */
+function isPanelState(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  if (typeof value.attached !== "boolean" || !("device" in value)) return false;
+  return typeof value.sessionID === "string" || "agentAccess" in value || "stream" in value;
+}
+
+/**
+ * Finds the SessionPanelState inside an RPC output, however it is wrapped. Returns null
+ * for anything else, such as a device list, so it can never be applied as state.
  * @param {any} raw
  * @param {number} [depth]
  * @returns {any}
@@ -229,9 +305,7 @@ const PANEL_KEYS = [
 function extractPanel(raw, depth) {
   const level = depth || 0;
   if (!raw || typeof raw !== "object" || Array.isArray(raw) || level > 3) return null;
-  for (const key of PANEL_KEYS) {
-    if (key in raw) return raw;
-  }
+  if (isPanelState(raw)) return raw;
   for (const key of ["state", "panel", "result", "data"]) {
     if (key in raw) {
       const nested = extractPanel(raw[key], level + 1);
@@ -239,6 +313,54 @@ function extractPanel(raw, depth) {
     }
   }
   return null;
+}
+
+/**
+ * A display's pixel size from whatever a metadata read returned: device metadata, a device
+ * record, or the display itself.
+ * @param {any} value
+ * @returns {{ width: number, height: number, rotation?: number, orientation?: string } | null}
+ */
+function findDisplay(value) {
+  if (!value || typeof value !== "object") return null;
+  const candidates = [value.display, value.metadata && value.metadata.display, value];
+  for (const candidate of candidates) {
+    if (!candidate || typeof candidate !== "object") continue;
+    const width = Number(candidate.width);
+    const height = Number(candidate.height);
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) continue;
+    /** @type {{ width: number, height: number, rotation?: number, orientation?: string }} */
+    const display = { width: Math.round(width), height: Math.round(height) };
+    if (typeof candidate.rotation === "number") display.rotation = candidate.rotation;
+    if (typeof candidate.orientation === "string") display.orientation = candidate.orientation;
+    return display;
+  }
+  return null;
+}
+
+/**
+ * The part of `filePath` below `directory`, with forward slashes, or "" when it is not inside.
+ * @param {string} directory
+ * @param {string} filePath
+ * @param {boolean} ignoreCase
+ * @returns {string}
+ */
+function pathInside(directory, filePath, ignoreCase) {
+  const base = String(directory || "").replace(/\\/g, "/").replace(/\/+$/, "");
+  const full = String(filePath || "").replace(/\\/g, "/");
+  if (!base || full.length <= base.length + 1) return "";
+  const head = full.slice(0, base.length + 1);
+  const same = ignoreCase ? head.toLowerCase() === `${base}/`.toLowerCase() : head === `${base}/`;
+  return same ? full.slice(base.length + 1) : "";
+}
+
+/**
+ * @param {string} filePath
+ * @returns {string}
+ */
+function baseName(filePath) {
+  const parts = String(filePath || "").split(/[\\/]/);
+  return parts[parts.length - 1] || String(filePath || "");
 }
 
 /**
@@ -423,7 +545,6 @@ function normalizeFilmstripEntry(raw, sessionId, nowMs) {
 function createState(env) {
   /** @type {Map<string, any>} */
   const bySession = new Map();
-  let focused = true;
   let visible = true;
   let disposed = false;
   let lastSettingsKey = "";
@@ -435,6 +556,14 @@ function createState(env) {
    * @type {Partial<Settings> | null}
    */
   let draftSettings = null;
+  /** Counts changes to the uncommitted values, so their preview redraws on its own. */
+  let draftVersion = 0;
+  /** The attached sessions last reported to the local ADB module. */
+  let activeSessionsKey = "";
+  /** Makes the ids of the trails this panel draws itself unique. */
+  let trailCounter = 0;
+  /** Numbers the entries made, so one made again for a session is told from the one before. */
+  let entryCounter = 0;
 
   function redraw() {
     if (!disposed) {
@@ -467,20 +596,74 @@ function createState(env) {
   }
 
   /**
+   * Whether `entry` is still the live entry of its session.
+   * @param {any} entry
+   * @returns {boolean}
+   */
+  function isCurrent(entry) {
+    return !disposed && !!entry && bySession.get(entry.sessionId) === entry;
+  }
+
+  /**
+   * The stream settings in the server's terms.
+   * @param {Settings} settings
+   * @returns {{ width: number, jpegQuality: number, maxFps: number, mode: string }}
+   */
+  function serverStreamSettings(settings) {
+    return {
+      width: settings.maxWidth,
+      jpegQuality: settings.jpegQuality,
+      maxFps: settings.fps,
+      mode: settings.streamMode,
+    };
+  }
+
+  /**
+   * Sends one session's stream settings to the server.
+   * @param {any} entry
+   * @param {Settings} settings
+   */
+  function sendStreamSettings(entry, settings) {
+    const wanted = serverStreamSettings(settings);
+    entry.pushedSettingsKey = `${entry.device ? entry.device.id : ""}|${JSON.stringify(wanted)}`;
+    void env.rpc("setSettings", { sessionID: entry.sessionId, ...wanted }).catch(() => {});
+  }
+
+  /**
    * @param {Settings} settings
    */
   function pushServerStreamSettings(settings) {
     for (const entry of bySession.values()) {
       if (!entry.attached) continue;
-      void env
-        .rpc("setSettings", {
-          sessionID: entry.sessionId,
-          width: settings.maxWidth,
-          maxFps: settings.fps,
-          mode: settings.streamMode,
-        })
-        .catch(() => {});
+      sendStreamSettings(entry, settings);
     }
+  }
+
+  /**
+   * Sends stream settings the user chose to a session whose server runs with others: a
+   * device attached after they were chosen, or a server that restarted and forgot them.
+   * Settings never changed from the defaults are left to the server's own configuration.
+   * Sent once per device and set of values, so a server that rounds them is not asked twice.
+   * @param {any} entry
+   */
+  function reconcileStreamSettings(entry) {
+    if (!entry.attached || !entry.device) return;
+    const current = entry.streamSettings;
+    if (!current || typeof current !== "object") return;
+    const settings = normalizeSettings(env.settingsStore.Get());
+    const wanted = serverStreamSettings(settings);
+    const untouched = serverStreamSettings(DEFAULT_SETTINGS);
+    if (JSON.stringify(wanted) === JSON.stringify(untouched)) return;
+    if (
+      current.width === wanted.width &&
+      current.jpegQuality === wanted.jpegQuality &&
+      current.maxFps === wanted.maxFps &&
+      current.mode === wanted.mode
+    ) {
+      return;
+    }
+    if (entry.pushedSettingsKey === `${entry.device.id}|${JSON.stringify(wanted)}`) return;
+    sendStreamSettings(entry, settings);
   }
 
   /**
@@ -512,12 +695,14 @@ function createState(env) {
     const commit = !opts || opts.commit !== false;
     if (!commit) {
       draftSettings = { ...(draftSettings || {}), ...(patch || {}) };
+      draftVersion += 1;
       redraw();
       return;
     }
     const draftKeys = draftSettings ? Object.keys(draftSettings) : [];
     const stored = normalizeSettings(env.settingsStore.Get());
     const next = normalizeSettings({ ...stored, ...(draftSettings || {}), ...(patch || {}) });
+    if (draftSettings) draftVersion += 1;
     draftSettings = null;
     const changed = JSON.stringify(next) !== JSON.stringify(stored);
     if (changed) env.settingsStore.Set(next);
@@ -527,11 +712,30 @@ function createState(env) {
     }
     onSettingsChanged(next);
     if (changed) {
-      const serverKeys = ["fps", "maxWidth", "streamMode"];
+      const serverKeys = ["fps", "maxWidth", "jpegQuality", "streamMode"];
       const keys = Object.keys(patch || {}).concat(draftKeys);
       if (keys.some((k) => serverKeys.includes(k))) pushServerStreamSettings(next);
     }
     redraw();
+  }
+
+  /**
+   * Counts changes to the uncommitted settings. A render that shows them reads it, so a
+   * slider being dragged redraws its own page and nothing else.
+   * @returns {number}
+   */
+  function settingsDraftVersion() {
+    return draftVersion;
+  }
+
+  /**
+   * Sets frame rate, width and quality to one of STREAM_PRESETS.
+   * @param {string} id
+   */
+  function applyStreamPreset(id) {
+    const preset = STREAM_PRESETS.find((p) => p.id === id);
+    if (!preset) return;
+    updateSettings({ fps: preset.fps, maxWidth: preset.maxWidth, jpegQuality: preset.jpegQuality });
   }
 
   /**
@@ -540,25 +744,32 @@ function createState(env) {
    */
   function setDirectory(sessionId, directory) {
     const entry = ensureSession(sessionId);
+    if (!entry) return;
     if (typeof directory === "string" && directory && entry.directory !== directory) {
       entry.directory = directory;
     }
   }
 
   /**
+   * The session's entry, created on first use. Null without a session id: an entry under
+   * "" would be shared by every caller that has no session.
    * @param {string} sessionId
    * @returns {any}
    */
   function ensureSession(sessionId) {
     const sid = String(sessionId || "");
+    if (!sid) return null;
     const existing = bySession.get(sid);
     if (existing) return existing;
     const settings = getSettings();
     const prefs = normalizePanelPrefs(env.panelStateStore.Get(sid));
     const now = env.System.Now();
+    entryCounter += 1;
     /** @type {any} */
     const entry = {
       sessionId: sid,
+      /** This entry's own number: views built for an earlier entry of the session are not its. */
+      gen: entryCounter,
       directory: "",
       active: false,
       attached: false,
@@ -576,6 +787,19 @@ function createState(env) {
       avds: [],
       apks: [],
       logs: [],
+      /** Counts changes to `logs`, for the list that shows them. */
+      logsVersion: 1,
+      /** The device `logs` were read from. */
+      logsDeviceId: "",
+      /** Whether the log list keeps its newest line in view. */
+      logsFollow: true,
+      /** The log rows the list was told to scroll to the end of, and those it is about to be. */
+      logsArmedKey: "",
+      logsArmQueued: "",
+      /** The log filter the list last showed, and how far down it was scrolled. */
+      logsFilterKey: "",
+      /** @type {number | null} */
+      logsScrollY: null,
       logLevel: "all",
       crashOnly: false,
       latestCrash: null,
@@ -587,6 +811,10 @@ function createState(env) {
       filmstripCount: 0,
       selectedFilmstripId: null,
       trails: [],
+      /** @type {string[]} Ids of trails already drawn, newest last. */
+      trailIds: [],
+      /** @type {{ family: string, until: number }[]} Gestures made here whose echo is still due. */
+      trailMarks: [],
       surfaceImage: null,
       frameW: 0,
       frameH: 0,
@@ -600,16 +828,46 @@ function createState(env) {
       statsVersion: 1,
       streamCtrl: null,
       pointerState: null,
+      /** Wheel movement not yet sent: the newest wheel event, its deltas summed with the ones before it. */
+      scrollPending: null,
+      /** Whether a swipe made from the wheel is on its way to the device. */
+      scrollBusy: false,
       stream: null,
       tools: null,
+      /** The server's tool report from the latest device list. */
+      serverTools: null,
       streamSettings: null,
+      /** The stream settings last sent to the server, with the device they were sent for. */
+      pushedSettingsKey: "",
       settings,
+      /** Highest state revision applied, when the server numbers its states. */
+      lastRev: -1,
+      /** Counts applied states, to tell a response that was overtaken while on its way. */
+      stateAppliedSeq: 0,
+      /** @type {LiveDisplay | null} The display as last read from the device itself. */
+      liveDisplay: null,
+      /** The server's reading of the display, and when it last changed. */
+      metaDisplayKey: "",
+      metaDisplayAt: 0,
+      /** @type {{ key: string, at: number, waitMs: number, attempts: number, running: boolean, queued: boolean } | null} */
+      staleProbe: null,
+      /** @type {{ id: string, name: string, from: string, at: number, pending: boolean } | null} */
+      switchingTo: null,
+      switchTask: null,
+      /** @type {{ id: string, name: string } | null} The device lost without this panel asking. */
+      reattach: null,
+      detachRequested: false,
+      rotating: false,
+      pasting: false,
+      dropInstalling: false,
       fetchingState: false,
       /** @type {Promise<boolean> | null} */
       statePromise: null,
       loadingDevices: false,
       /** @type {Promise<boolean> | null} */
       devicesPromise: null,
+      devicesForced: false,
+      devicesForceQueued: false,
       lastDevicesAt: 0,
       loadingApks: false,
       loadingLogs: false,
@@ -623,7 +881,6 @@ function createState(env) {
       inputDepth: 0,
       /** @type {{ deviceId: string, text: string, started: boolean, promise: Promise<any> | null } | null} */
       pendingType: null,
-      lastScrollAt: 0,
       trailTask: null,
       sentCrashIds: new Set(),
       installingPath: "",
@@ -682,6 +939,9 @@ function createState(env) {
   }
 
   /**
+   * Runs or stops a session's stream. It runs while its panel shows the screen of an
+   * attached device, the app window is on screen, and nobody paused it. Which window has
+   * the keyboard plays no part: the device stays live beside an editor or a terminal.
    * @param {any} entry
    */
   function syncStream(entry) {
@@ -689,7 +949,6 @@ function createState(env) {
     const settings = entry.settings || getSettings();
     const run =
       entry.active === true &&
-      focused &&
       visible &&
       entry.paused !== true &&
       entry.attached === true &&
@@ -713,6 +972,7 @@ function createState(env) {
    */
   function setEntryActive(sessionId, active) {
     const entry = ensureSession(sessionId);
+    if (!entry) return;
     const next = active === true;
     if (entry.active === next) return;
     entry.active = next;
@@ -747,13 +1007,32 @@ function createState(env) {
   }
 
   /**
+   * Ends a press that is still being held, with its long-press timer.
+   * @param {any} entry
+   */
+  function cancelPointer(entry) {
+    const pointer = entry ? entry.pointerState : null;
+    if (!pointer) return;
+    entry.pointerState = null;
+    if (pointer.timer) {
+      try {
+        task.cancel(pointer.timer);
+      } catch {
+        // already fired
+      }
+      pointer.timer = null;
+    }
+  }
+
+  /**
+   * The window gained or lost the keyboard. That never pauses a stream (see `syncStream`).
+   * Losing it only ends a press still being held, which could otherwise turn into a long
+   * press after the pointer left with the window.
    * @param {boolean} value
    */
   function setFocused(value) {
-    const next = value === true;
-    if (focused === next) return;
-    focused = next;
-    syncAllStreams();
+    if (value === true) return;
+    for (const entry of bySession.values()) cancelPointer(entry);
   }
 
   /**
@@ -772,9 +1051,12 @@ function createState(env) {
    */
   function setMode(sessionId, mode) {
     const entry = ensureSession(sessionId);
-    if (!PANEL_MODES.includes(mode) || entry.mode === mode) return;
+    if (!entry || !PANEL_MODES.includes(mode) || entry.mode === mode) return;
     entry.mode = mode;
-    if (mode !== "screen") clearFilmstripSelection(entry);
+    if (mode !== "screen") {
+      clearFilmstripSelection(entry);
+      if (entry.switchingTo && !entry.switchingTo.pending) endSwitch(entry);
+    }
     savePanelPrefs(entry);
     entry.uiVersion += 1;
     if (mode === "apps") void loadApks(entry);
@@ -794,6 +1076,7 @@ function createState(env) {
    */
   function setFilmstripOpen(sessionId, open) {
     const entry = ensureSession(sessionId);
+    if (!entry) return;
     const next = open === true;
     if (entry.filmstripOpen === next) return;
     entry.filmstripOpen = next;
@@ -811,6 +1094,7 @@ function createState(env) {
    */
   function setPaused(sessionId, paused) {
     const entry = ensureSession(sessionId);
+    if (!entry) return;
     const next = paused === true;
     if (entry.paused === next) return;
     entry.paused = next;
@@ -820,16 +1104,137 @@ function createState(env) {
   }
 
   /**
+   * Tells the local ADB module which sessions have a device attached, when that set changes.
+   */
+  function syncActiveSessions() {
+    const adb = localAdb();
+    if (!adb || typeof adb.setActiveSessions !== "function") return;
+    /** @type {string[]} */
+    const ids = [];
+    for (const entry of bySession.values()) {
+      if (entry.attached && entry.device) ids.push(entry.sessionId);
+    }
+    ids.sort();
+    const key = ids.join("\n");
+    if (key === activeSessionsKey) return;
+    activeSessionsKey = key;
+    try {
+      const result = adb.setActiveSessions(ids);
+      if (result && typeof result.then === "function") result.then(undefined, () => {});
+    } catch {
+      // the module keeps what it had
+    }
+  }
+
+  /**
+   * Stops showing a switch to another device.
+   * @param {any} entry
+   */
+  function endSwitch(entry) {
+    if (entry.switchTask) {
+      try {
+        task.cancel(entry.switchTask);
+      } catch {
+        // already fired
+      }
+      entry.switchTask = null;
+    }
+    if (!entry.switchingTo) return;
+    entry.switchingTo = null;
+    entry.uiVersion += 1;
+    redraw();
+  }
+
+  /**
+   * Marks the session as on its way to `device`, shown over the stage until that device's
+   * first frame is in.
+   * @param {any} entry
+   * @param {{ id?: string, name?: string, serial?: string }} device
+   */
+  function beginSwitch(entry, device) {
+    endSwitch(entry);
+    const id = String((device && device.id) || "");
+    entry.switchingTo = {
+      id,
+      name: String((device && (device.name || device.serial)) || id),
+      from: entry.attached && entry.device ? String(entry.device.id || "") : "",
+      at: env.System.Now(),
+      pending: true,
+    };
+    entry.reattach = null;
+    entry.uiVersion += 1;
+    redraw();
+  }
+
+  /**
+   * The attach call behind a switch finished. On success the mark stays until the new
+   * device's first frame, but no longer than SWITCH_FRAME_WAIT_MS.
+   * @param {any} entry
+   * @param {boolean} ok
+   */
+  function settleSwitch(entry, ok) {
+    const target = entry.switchingTo;
+    if (!target) return;
+    if (!ok || !isCurrent(entry)) {
+      endSwitch(entry);
+      return;
+    }
+    target.pending = false;
+    entry.switchTask = task.delay(SWITCH_FRAME_WAIT_MS / 1000, () => {
+      entry.switchTask = null;
+      if (entry.switchingTo === target) endSwitch(entry);
+    });
+    entry.uiVersion += 1;
+    redraw();
+  }
+
+  /**
+   * The device a session is switching to, while that is worth showing: during the attach
+   * call, then until the device's first frame arrives. Null otherwise. Safe in a render.
+   * @param {any} entry
+   * @returns {{ id: string, name: string, from: string, at: number, pending: boolean } | null}
+   */
+  function switchingTarget(entry) {
+    const target = entry ? entry.switchingTo : null;
+    if (!target) return null;
+    if (target.pending) return target;
+    const landed = entry.attached === true && !!entry.device && String(entry.device.id || "") === target.id;
+    if (!landed || entry.paused === true || entry.booting === true || entry.mode !== "screen") return null;
+    return entry.frameW > 0 && entry.frameH > 0 ? null : target;
+  }
+
+  /**
+   * Applies a session's panel state. Anything else (a device list, an action's bare
+   * result, another session's state) is ignored and leaves the session as it was.
    * @param {string} sessionId
    * @param {any} raw
+   * @returns {boolean} Whether a state was applied.
    */
   function applyPanelState(sessionId, raw) {
-    const entry = ensureSession(sessionId);
-    const state = extractPanel(raw) || (raw && typeof raw === "object" ? raw : null);
-    if (!state || typeof state !== "object") return;
-    const prevDeviceId = entry.device ? entry.device.id : "";
+    const sid = String(sessionId || "");
+    const state = extractPanel(raw);
+    if (!sid || !state) return false;
+    // A state names its session. One meant for another session never lands on this one.
+    if (typeof state.sessionID === "string" && state.sessionID && state.sessionID !== sid) return false;
+    const entry = ensureSession(sid);
+    if (!entry) return false;
+    if (typeof state.rev === "number" && Number.isFinite(state.rev)) {
+      // Events and responses travel apart and can overtake each other: never step back.
+      if (state.rev < entry.lastRev) {
+        // Older than what is held, unless the server started counting again. Its own
+        // answer settles which: `fetchState` takes a lower revision when nothing overtook it.
+        if (!entry.statePromise && isCurrent(entry)) void refreshState(sid);
+        return false;
+      }
+      entry.lastRev = state.rev;
+    }
+    entry.stateAppliedSeq += 1;
+    const wasAttached = entry.attached === true && !!entry.device;
+    const prevDevice = entry.device;
+    const prevDeviceId = prevDevice ? String(prevDevice.id || "") : "";
     const nextDevice = state.device && typeof state.device === "object" ? state.device : null;
-    const deviceChanged = (nextDevice ? nextDevice.id : "") !== prevDeviceId;
+    const nextDeviceId = nextDevice ? String(nextDevice.id || "") : "";
+    const deviceChanged = nextDeviceId !== prevDeviceId;
     entry.attached = state.attached === true && !!nextDevice;
     entry.device = nextDevice;
     if (typeof state.activeFormFactor === "string" && state.activeFormFactor) {
@@ -862,20 +1267,39 @@ function createState(env) {
     if (state.streamSettings && typeof state.streamSettings === "object") {
       entry.streamSettings = state.streamSettings;
     }
+    const display = findDisplay(nextDevice);
+    const displayKey = display
+      ? `${nextDeviceId}|${display.width}x${display.height}|${display.rotation === undefined ? "" : display.rotation}`
+      : "";
+    if (displayKey !== entry.metaDisplayKey) {
+      // The server's reading of the display changed: it is now the newest reading there is.
+      entry.metaDisplayKey = displayKey;
+      entry.metaDisplayAt = display ? env.System.Now() : 0;
+    }
     if (deviceChanged) {
       entry.frameW = 0;
       entry.frameH = 0;
       entry.deviceWidth = 0;
       entry.deviceHeight = 0;
       clearFilmstripSelection(entry);
-      entry.pointerState = null;
+      cancelPointer(entry);
+      entry.scrollPending = null;
       // Typing queued for the old device must not continue on the new one.
       entry.pendingType = null;
       entry.error = null;
+      // What was read from the old device's display says nothing about this one.
+      entry.liveDisplay = null;
+      entry.staleProbe = null;
       if (!state.latestCrash) {
         entry.latestCrash = null;
         entry.crashDismissed = false;
       }
+    }
+    if (entry.attached && entry.logsDeviceId && entry.logsDeviceId !== nextDeviceId && entry.logs.length > 0) {
+      // Another device's log is not this device's.
+      entry.logs = [];
+      entry.logsDeviceId = "";
+      entry.logsVersion += 1;
     }
     // Only an explicit emulator boot counts; app launches and installs never do.
     const action = entry.busy ? String(entry.busy.action || "").toLowerCase() : "";
@@ -891,23 +1315,103 @@ function createState(env) {
       entry.booting = false;
       entry.bootingAvd = "";
     }
+    const switching = entry.switchingTo;
+    if (entry.attached) {
+      // `detachRequested` stays: a state still attached (the detach's own busy state, say)
+      // can come before the detach itself. `detachDevice` and `cancelBoot` clear it.
+      entry.reattach = null;
+    } else if (wasAttached) {
+      // Detached. Offer the way back, unless this panel asked for it or is moving on to
+      // another device.
+      const expected =
+        entry.detachRequested === true || entry.booting === true || !!(switching && switching.pending);
+      entry.reattach =
+        expected || !prevDeviceId
+          ? null
+          : { id: prevDeviceId, name: String(prevDevice.name || prevDevice.serial || prevDeviceId) };
+      entry.detachRequested = false;
+    }
+    const logsDue =
+      entry.attached && (deviceChanged || !wasAttached) && entry.active === true && entry.mode === "logs";
+    reconcileStreamSettings(entry);
     entry.uiVersion += 1;
     redraw();
     syncStream(entry);
+    syncActiveSessions();
+    // The log tab was open with no device to read: read the one that just arrived.
+    if (logsDue) void loadLogcat(entry);
+    return true;
   }
 
   /**
+   * Applies an RPC answer's panel state to `entry`, unless its session was closed meanwhile.
    * @param {any} entry
-   * @returns {Promise<boolean>}
+   * @param {any} raw
+   * @returns {boolean} Whether a state was applied.
    */
-  async function fetchState(entry) {
+  function applyEntryState(entry, raw) {
+    if (!isCurrent(entry)) return false;
+    return applyPanelState(entry.sessionId, raw);
+  }
+
+  /**
+   * Whether `panel` disagrees with what the session holds on anything the panel acts on.
+   * @param {any} entry
+   * @param {any} panel
+   * @returns {boolean}
+   */
+  function panelDiffers(entry, panel) {
+    const device = panel.device && typeof panel.device === "object" ? panel.device : null;
+    const attached = panel.attached === true && !!device;
+    if (attached !== (entry.attached === true)) return true;
+    const held = entry.device;
+    if ((device ? String(device.id || "") : "") !== (held ? String(held.id || "") : "")) return true;
+    if ((device ? String(device.state || "") : "") !== (held ? String(held.state || "") : "")) return true;
+    const busy = panel.busy && typeof panel.busy === "object" ? panel.busy : null;
+    const busyKey = busy ? String(busy.opId || busy.action || "busy") : "";
+    const heldBusyKey = entry.busy ? String(entry.busy.opId || entry.busy.action || "busy") : "";
+    if (busyKey !== heldBusyKey) return true;
+    if (typeof panel.agentAccess === "boolean" && panel.agentAccess !== entry.agentAccess) return true;
+    return (
+      typeof panel.activeFormFactor === "string" &&
+      panel.activeFormFactor !== "" &&
+      panel.activeFormFactor !== entry.activeFormFactor
+    );
+  }
+
+  /**
+   * Fetches the session's state and applies it unless a newer one was applied while the
+   * request was on its way.
+   * @param {any} entry
+   * @param {boolean} followUp Whether this request follows an answer that came too late.
+   * @returns {Promise<"applied" | "late" | "failed">}
+   */
+  async function fetchState(entry, followUp) {
+    const seq = entry.stateAppliedSeq;
     try {
       const out = await env.rpc("state", { sessionID: entry.sessionId });
-      applyPanelState(entry.sessionId, extractPanel(out) || out);
-      return true;
+      if (!isCurrent(entry)) return "failed";
+      const panel = extractPanel(out);
+      if (!panel) return "failed";
+      const hasRev = typeof panel.rev === "number" && Number.isFinite(panel.rev);
+      if (entry.stateAppliedSeq === seq) {
+        // Nothing was applied while this was on its way, so nothing held is newer. A lower
+        // revision can then only mean the server started counting again.
+        if (hasRev && panel.rev < entry.lastRev) entry.lastRev = -1;
+        return applyPanelState(entry.sessionId, panel) ? "applied" : "failed";
+      }
+      if (hasRev) {
+        // The revision tells which is newer: this answer, or what was applied meanwhile.
+        applyPanelState(entry.sessionId, panel);
+        return "applied";
+      }
+      // A state was applied while this one was on its way (an event, or an action's answer)
+      // and nothing tells which is newer. What was applied stays. Ask once more only when
+      // the two disagree on something the panel shows.
+      return !followUp && panelDiffers(entry, panel) ? "late" : "applied";
     } catch (err) {
       entry.lastRefreshError = errorMessage(err);
-      return false;
+      return "failed";
     } finally {
       entry.fetchingState = false;
     }
@@ -916,22 +1420,36 @@ function createState(env) {
   /**
    * Refreshes the session's panel state; concurrent calls share one request.
    * @param {string} sessionId
-   * @returns {Promise<boolean>} Whether the state was fetched.
+   * @param {boolean} [followUp] Internal: set on the one request that follows a late answer.
+   * @returns {Promise<boolean>} Whether the session holds a fresh state.
    */
-  function refreshState(sessionId) {
+  function refreshState(sessionId, followUp) {
     const entry = ensureSession(sessionId);
+    if (!entry) return Promise.resolve(false);
     if (entry.statePromise) return entry.statePromise;
     entry.fetchingState = true;
     /** @type {Promise<boolean>} */
-    const promise = fetchState(entry).then((ok) => {
+    const promise = fetchState(entry, followUp === true).then((result) => {
       if (entry.statePromise === promise) entry.statePromise = null;
-      return ok;
+      if (result === "late" && isCurrent(entry)) return refreshState(entry.sessionId, true);
+      return result === "applied";
     });
     entry.statePromise = promise;
     return promise;
   }
 
   /**
+   * Forgets the state revisions seen so far: a server that restarted counts from the start.
+   */
+  function resetStateRevs() {
+    for (const entry of bySession.values()) {
+      entry.lastRev = -1;
+    }
+  }
+
+  /**
+   * Fetches the device and AVD lists. The answer is a list and nothing more: it is never
+   * read as panel state, so it cannot attach or detach anything.
    * @param {any} entry
    * @param {boolean} force
    * @returns {Promise<boolean>}
@@ -947,8 +1465,15 @@ function createState(env) {
         const avds = findArray(out, ["avds"]);
         if (devices) entry.devices = devices;
         if (avds) entry.avds = avds;
-        const panel = extractPanel(out);
-        if (panel) applyPanelState(sessionId, panel);
+        if (out.tools && typeof out.tools === "object" && !Array.isArray(out.tools)) {
+          entry.serverTools = out.tools;
+        }
+        if (Object.prototype.hasOwnProperty.call(out, "activeDeviceId")) {
+          const listed = typeof out.activeDeviceId === "string" && out.activeDeviceId ? out.activeDeviceId : null;
+          const held = entry.attached && entry.device ? entry.device.id : null;
+          // The list and the panel disagree on what is attached: ask for the state itself.
+          if (listed !== held && isCurrent(entry)) void refreshState(sessionId);
+        }
       }
       entry.lastDevicesAt = env.System.Now();
       entry.lastRefreshError = "";
@@ -957,32 +1482,43 @@ function createState(env) {
       entry.lastRefreshError = errorMessage(err);
       return false;
     } finally {
-      entry.loadingDevices = false;
-      const adb = localAdb();
-      if (adb) void adb.refresh(force);
+      // A forced refresh waiting for this one keeps the list marked as loading.
+      entry.loadingDevices = entry.devicesForceQueued === true;
       entry.uiVersion += 1;
       redraw();
     }
   }
 
   /**
-   * Refreshes the device and AVD lists; concurrent calls share one request.
+   * Refreshes the device and AVD lists; concurrent calls share one request. A forced
+   * refresh asked for while an unforced one runs is run right after it.
    * @param {string} sessionId
    * @param {boolean} [force]
    * @returns {Promise<boolean>} Whether the lists are fresh.
    */
   function refreshDevices(sessionId, force) {
     const entry = ensureSession(sessionId);
-    if (entry.devicesPromise) return entry.devicesPromise;
+    if (!entry) return Promise.resolve(false);
+    const forced = force === true;
+    if (entry.devicesPromise) {
+      if (forced && !entry.devicesForced) entry.devicesForceQueued = true;
+      return entry.devicesPromise;
+    }
     const now = env.System.Now();
     // lastDevicesAt only moves on success, so a throttled call reports fresh lists.
-    if (force !== true && now - entry.lastDevicesAt < 1500) return Promise.resolve(true);
+    if (!forced && now - entry.lastDevicesAt < 1500) return Promise.resolve(true);
     entry.loadingDevices = true;
+    entry.devicesForced = forced;
     entry.uiVersion += 1;
     redraw();
     /** @type {Promise<boolean>} */
-    const promise = fetchDevices(entry, force === true).then((ok) => {
+    const promise = fetchDevices(entry, forced).then((ok) => {
       if (entry.devicesPromise === promise) entry.devicesPromise = null;
+      if (entry.devicesForceQueued) {
+        entry.devicesForceQueued = false;
+        if (isCurrent(entry)) return refreshDevices(entry.sessionId, true);
+        entry.loadingDevices = false;
+      }
       return ok;
     });
     entry.devicesPromise = promise;
@@ -1322,6 +1858,7 @@ function createState(env) {
    */
   function pushFilmstripEvent(sessionId, payload) {
     const entry = ensureSession(sessionId);
+    if (!entry) return;
     const data = payload && typeof payload === "object" ? payload : {};
     if (typeof data.count === "number") {
       entry.filmstripCount = data.count;
@@ -1397,8 +1934,7 @@ function createState(env) {
         latest: false,
         launch: launch === true,
       });
-      if (out && typeof out === "object" && out.state) applyPanelState(entry.sessionId, out.state);
-      else void refreshState(entry.sessionId);
+      if (!applyEntryState(entry, out) && isCurrent(entry)) void refreshState(entry.sessionId);
       return out;
     } finally {
       entry.installingPath = "";
@@ -1413,11 +1949,20 @@ function createState(env) {
    */
   async function loadLogcat(entry) {
     if (!entry || entry.loadingLogs || disposed) return;
+    // Without a device there is no log to read: ask the server nothing and show none.
+    if (!entry.attached || !entry.device) return;
+    const deviceId = String(entry.device.id || "");
+    /** Whether the session moved to another device while this read ran. */
+    let moved = false;
     entry.loadingLogs = true;
+    entry.uiVersion += 1;
+    redraw();
     try {
       let out = null;
       let lastErr = null;
       for (const action of ["recent", "list", "tail", "dump"]) {
+        // The device can leave while an earlier read is refused: ask nothing without one.
+        if (!entry.attached || !entry.device) return;
         try {
           out = await env.rpc("logcat", { sessionID: entry.sessionId, action, tail: 400 });
           lastErr = null;
@@ -1433,6 +1978,12 @@ function createState(env) {
         }
       }
       if (lastErr) throw lastErr;
+      // A read that finished after the session moved to another device (or lost it, or was
+      // closed) is that device's log, not this one's.
+      if (!isCurrent(entry) || !entry.attached || !entry.device || String(entry.device.id || "") !== deviceId) {
+        moved = isCurrent(entry);
+        return;
+      }
       const list = findArray(out, ["entries", "lines", "logs"]);
       if (out && typeof out === "object" && !Array.isArray(out)) {
         if (out.crash && typeof out.crash === "object") applyCrash(entry.sessionId, out.crash);
@@ -1462,6 +2013,8 @@ function createState(env) {
         }
       }
       entry.logs = entries;
+      entry.logsDeviceId = deviceId;
+      entry.logsVersion += 1;
       entry.lastRefreshError = "";
     } catch (err) {
       entry.lastRefreshError = errorMessage(err);
@@ -1469,6 +2022,10 @@ function createState(env) {
       entry.loadingLogs = false;
       entry.uiVersion += 1;
       redraw();
+      // The read in flight kept the new device's own read from starting: start it now.
+      if (moved && entry.attached && entry.device && entry.active === true && entry.mode === "logs") {
+        void loadLogcat(entry);
+      }
     }
   }
 
@@ -1478,8 +2035,12 @@ function createState(env) {
    */
   async function clearLogcat(entry) {
     try {
-      await env.rpc("logcat", { sessionID: entry.sessionId, action: "clear" });
+      // Only an attached device has a log on the server to clear.
+      if (entry.attached && entry.device) {
+        await env.rpc("logcat", { sessionID: entry.sessionId, action: "clear" });
+      }
       entry.logs = [];
+      entry.logsVersion += 1;
       entry.uiVersion += 1;
       redraw();
       return true;
@@ -1538,16 +2099,13 @@ function createState(env) {
       try {
         // Not refreshState: an in-flight request may predate the crash too.
         const out = await env.rpc("state", { sessionID: entry.sessionId });
-        const panel = extractPanel(out) || out;
+        const panel = extractPanel(out);
         cleared =
-          !!panel &&
-          typeof panel === "object" &&
-          Object.prototype.hasOwnProperty.call(panel, "latestCrash") &&
-          !panel.latestCrash;
+          !!panel && Object.prototype.hasOwnProperty.call(panel, "latestCrash") && !panel.latestCrash;
       } catch {
         cleared = false;
       }
-      if (disposed || entry.crashClearCheck !== id) return;
+      if (!isCurrent(entry) || entry.crashClearCheck !== id) return;
       entry.crashClearCheck = null;
       if (cleared && entry.latestCrash && String(entry.latestCrash.id || "") === id) {
         entry.latestCrash = null;
@@ -1564,7 +2122,7 @@ function createState(env) {
    */
   function applyCrash(sessionId, crash) {
     const entry = ensureSession(sessionId);
-    if (!crash || typeof crash !== "object") return;
+    if (!entry || !crash || typeof crash !== "object") return;
     setLatestCrash(entry, crash);
     entry.uiVersion += 1;
     redraw();
@@ -1581,35 +2139,12 @@ function createState(env) {
   }
 
   /**
-   * @param {string} sessionId
-   * @param {any} trail
+   * Redraws the trails when the next of them starts to fade or is gone, dropping those
+   * that are gone. `sweeps` bounds the redraws one trail can cause.
+   * @param {any} entry
+   * @param {number} [sweeps]
    */
-  function pushTrail(sessionId, trail) {
-    const entry = ensureSession(sessionId);
-    if (!trail || typeof trail !== "object") return;
-    const current = env.System.Now();
-    /** @type {any} */
-    const item = {
-      id: typeof trail.id === "string" && trail.id ? trail.id : `trail-${current}`,
-      sessionID: sessionId,
-      deviceId: typeof trail.deviceId === "string" ? trail.deviceId : "",
-      kind:
-        trail.kind === "swipe" || trail.kind === "long-press" || trail.kind === "key"
-          ? trail.kind
-          : "tap",
-      actor: trail.actor === "human" ? "human" : "agent",
-      nx: typeof trail.nx === "number" ? clamp(trail.nx, 0, 1) : 0.5,
-      ny: typeof trail.ny === "number" ? clamp(trail.ny, 0, 1) : 0.5,
-      at: current,
-    };
-    if (typeof trail.nx2 === "number") item.nx2 = clamp(trail.nx2, 0, 1);
-    if (typeof trail.ny2 === "number") item.ny2 = clamp(trail.ny2, 0, 1);
-    if (typeof trail.label === "string" && trail.label) item.label = trail.label;
-    if (typeof trail.durationMs === "number") item.durationMs = trail.durationMs;
-    entry.trails = entry.trails
-      .filter((/** @type {any} */ t) => current - (t.at || 0) < 1200)
-      .concat([item])
-      .slice(-24);
+  function scheduleTrailSweep(entry, sweeps) {
     if (entry.trailTask) {
       try {
         task.cancel(entry.trailTask);
@@ -1618,19 +2153,239 @@ function createState(env) {
       }
       entry.trailTask = null;
     }
-    entry.trailTask = task.delay(1.25, () => {
+    if (disposed || entry.trails.length === 0) return;
+    const left = typeof sweeps === "number" ? sweeps : 4;
+    const now = env.System.Now();
+    let wait = TRAIL_LIFETIME_MS;
+    for (const trail of entry.trails) {
+      const age = now - (trail.at || 0);
+      const next = age < TRAIL_FADE_MS ? TRAIL_FADE_MS - age : TRAIL_LIFETIME_MS - age;
+      if (next < wait) wait = next;
+    }
+    entry.trailTask = task.delay(Math.max(40, wait + 30) / 1000, () => {
       entry.trailTask = null;
       if (disposed) return;
       const t = env.System.Now();
-      const before = entry.trails.length;
-      entry.trails = entry.trails.filter((/** @type {any} */ tr) => t - (tr.at || 0) < 1250);
-      if (before > 0) {
-        entry.uiVersion += 1;
-        redraw();
-      }
+      entry.trails =
+        left <= 1
+          ? []
+          : entry.trails.filter((/** @type {any} */ tr) => t - (tr.at || 0) <= TRAIL_LIFETIME_MS);
+      entry.uiVersion += 1;
+      redraw();
+      scheduleTrailSweep(entry, left - 1);
     });
+  }
+
+  /**
+   * @param {any} entry
+   * @param {string} id
+   */
+  function rememberTrailId(entry, id) {
+    entry.trailIds.push(id);
+    if (entry.trailIds.length > TRAIL_ID_MEMORY) {
+      entry.trailIds.splice(0, entry.trailIds.length - TRAIL_ID_MEMORY);
+    }
+  }
+
+  /**
+   * Draws a trail and schedules its fading.
+   * @param {any} entry
+   * @param {any} item
+   */
+  function addTrail(entry, item) {
+    const now = env.System.Now();
+    rememberTrailId(entry, item.id);
+    entry.trails = entry.trails
+      .filter((/** @type {any} */ t) => now - (t.at || 0) <= TRAIL_LIFETIME_MS)
+      .concat([item])
+      .slice(-24);
+    scheduleTrailSweep(entry);
     entry.uiVersion += 1;
     redraw();
+  }
+
+  /**
+   * Whether a human trail reported by the server is the echo of a gesture this panel made
+   * and already drew. Each gesture answers for one echo of its family.
+   * @param {any} entry
+   * @param {string} family
+   * @param {number} now
+   * @returns {boolean}
+   */
+  function takeTrailEcho(entry, family, now) {
+    entry.trailMarks = entry.trailMarks.filter((/** @type {any} */ m) => m.until > now);
+    const index = entry.trailMarks.findIndex((/** @type {any} */ m) => m.family === family);
+    if (index < 0) return false;
+    entry.trailMarks.splice(index, 1);
+    return true;
+  }
+
+  /**
+   * Draws a touch trail the server reported. A trail is drawn once however often it is
+   * delivered, and the server's report of a gesture made on this panel within the last
+   * 1.5 s is skipped: the panel drew that one when it was made.
+   * @param {string} sessionId
+   * @param {any} trail
+   */
+  function pushTrail(sessionId, trail) {
+    const entry = ensureSession(sessionId);
+    if (!entry || !trail || typeof trail !== "object") return;
+    const current = env.System.Now();
+    const kind =
+      trail.kind === "swipe" || trail.kind === "long-press" || trail.kind === "key" ? trail.kind : "tap";
+    const actor = trail.actor === "human" ? "human" : "agent";
+    let id = typeof trail.id === "string" ? trail.id : "";
+    if (id) {
+      if (entry.trailIds.includes(id)) return;
+    } else {
+      trailCounter += 1;
+      id = `trail-${current}-${trailCounter}`;
+    }
+    if (actor === "human" && takeTrailEcho(entry, kind === "swipe" ? "swipe" : kind === "key" ? "key" : "press", current)) {
+      rememberTrailId(entry, id);
+      return;
+    }
+    /** @type {any} */
+    const item = {
+      id,
+      sessionID: sessionId,
+      deviceId: typeof trail.deviceId === "string" ? trail.deviceId : "",
+      kind,
+      actor,
+      nx: typeof trail.nx === "number" ? clamp(trail.nx, 0, 1) : 0.5,
+      ny: typeof trail.ny === "number" ? clamp(trail.ny, 0, 1) : 0.5,
+      at: current,
+    };
+    if (typeof trail.nx2 === "number") item.nx2 = clamp(trail.nx2, 0, 1);
+    if (typeof trail.ny2 === "number") item.ny2 = clamp(trail.ny2, 0, 1);
+    if (typeof trail.label === "string" && trail.label) item.label = trail.label;
+    if (typeof trail.durationMs === "number") item.durationMs = trail.durationMs;
+    addTrail(entry, item);
+  }
+
+  /**
+   * Reads the attached device's display again, after `inputSize` found the last reading at
+   * odds with the live frame: from the device itself when local ADB reaches it, else
+   * through the server.
+   * @param {any} entry
+   * @param {{ key: string, at: number, waitMs: number, attempts: number, running: boolean, queued: boolean }} probe
+   * @returns {Promise<void>}
+   */
+  async function runDisplayProbe(entry, probe) {
+    if (!isCurrent(entry) || entry.staleProbe !== probe || !entry.attached || !entry.device) return;
+    const device = entry.device;
+    const deviceId = String(device.id || "");
+    const serial = String(device.serial || (device.key && device.key.serial) || "");
+    probe.running = true;
+    probe.at = env.System.Now();
+    probe.attempts += 1;
+    // The longer the two stay at odds, the less often the device is asked.
+    probe.waitMs = Math.min(STALE_PROBE_MAX_MS, probe.waitMs * 2);
+    try {
+      const adb = localAdb();
+      if (serial && adb && typeof adb.reprobe === "function" && canUseLocalInput(entry)) {
+        const out = await adb.reprobe(serial);
+        if (!isCurrent(entry) || !entry.device || String(entry.device.id || "") !== deviceId) return;
+        let display = findDisplay(out);
+        if (!display && typeof adb.cachedDevices === "function") {
+          const cached = adb.cachedDevices().find((/** @type {any} */ d) => d && d.serial === serial);
+          display = findDisplay(cached);
+        }
+        if (display) {
+          entry.liveDisplay = { ...display, at: env.System.Now() };
+          entry.uiVersion += 1;
+          redraw();
+        }
+        return;
+      }
+      // A second miss means the server answers from its cache: have it read the device again.
+      if (probe.attempts > 1) await refreshDevices(entry.sessionId, true);
+      if (isCurrent(entry)) await refreshState(entry.sessionId);
+    } catch {
+      // a failed read is tried again after the wait
+    } finally {
+      probe.running = false;
+    }
+  }
+
+  /**
+   * Asks for a fresh reading of the display, at most once per STALE_PROBE_BASE_MS and less
+   * often while the same disagreement lasts. Safe in a render: the reading starts after it.
+   * @param {any} entry
+   * @param {string} key What disagrees: device, metadata size and frame size.
+   */
+  function requestDisplayProbe(entry, key) {
+    if (disposed || !entry.attached || !entry.device) return;
+    let probe = entry.staleProbe;
+    if (!probe || probe.key !== key) {
+      probe = { key, at: 0, waitMs: STALE_PROBE_BASE_MS, attempts: 0, running: false, queued: false };
+      entry.staleProbe = probe;
+    }
+    if (probe.running || probe.queued) return;
+    if (probe.at > 0 && env.System.Now() - probe.at < probe.waitMs) return;
+    probe.queued = true;
+    const queued = probe;
+    task.defer(() => {
+      queued.queued = false;
+      void runDisplayProbe(entry, queued);
+    });
+  }
+
+  /**
+   * The size the device bezel is drawn for: the live frame's whenever one is on screen, so
+   * a rotation or a fold reshapes the bezel with the picture; else the display's known size.
+   * @param {any} entry
+   * @returns {{ width: number, height: number }}
+   */
+  function bezelSize(entry) {
+    if (entry && entry.frameW > 0 && entry.frameH > 0) {
+      return { width: entry.frameW, height: entry.frameH };
+    }
+    const size = inputSize(entry);
+    return { width: size.width, height: size.height };
+  }
+
+  /**
+   * The pixel space taps and swipes are sent in. Device metadata gives the size but lags a
+   * rotation or a fold; the live frame never lags but is scaled down. `resolveInputSpace`
+   * settles the two, and when it finds the metadata out of date (`stale`) a fresh reading
+   * of the display is asked for.
+   * @param {any} entry
+   * @returns {InputSize}
+   */
+  function inputSize(entry) {
+    if (!entry) return { width: 1080, height: 2400, stale: false };
+    const frame = entry.frameW > 0 && entry.frameH > 0 ? { width: entry.frameW, height: entry.frameH } : null;
+    const meta = findDisplay(entry.device);
+    const live = entry.liveDisplay && entry.liveDisplay.width > 0 && entry.liveDisplay.height > 0 ? entry.liveDisplay : null;
+    let full =
+      entry.deviceWidth > 0 && entry.deviceHeight > 0
+        ? { width: entry.deviceWidth, height: entry.deviceHeight }
+        : null;
+    if (full && frame && full.width === frame.width && full.height === frame.height) {
+      // A stream that reports no device size gives the frame's own. That is no device size
+      // when the frame is plainly scaled down from the display: taps sent in it would land
+      // at a fraction of the distance. A full-size frame (local capture) still counts.
+      const known = live || meta;
+      const knownLong = known ? Math.max(known.width, known.height) : 0;
+      if (knownLong > 0 && Math.max(frame.width, frame.height) < knownLong * 0.75) full = null;
+    }
+    // The newer reading leads; the older one is heard only when the newer is at odds with the frame.
+    const liveLeads = !!live && (!meta || live.at >= (entry.metaDisplayAt || 0));
+    const first = liveLeads ? live : meta;
+    const second = liveLeads ? meta : live;
+    let space = resolveInputSpace(first, frame, full);
+    if (space.stale && second) {
+      const other = resolveInputSpace(second, frame, full);
+      if (!other.stale) space = other;
+    }
+    if (space.stale && frame && entry.attached && entry.device) {
+      requestDisplayProbe(
+        entry,
+        `${entry.device.id}|${first ? `${first.width}x${first.height}` : "none"}|${frame.width}x${frame.height}`,
+      );
+    }
+    return space;
   }
 
   /**
@@ -1638,17 +2393,8 @@ function createState(env) {
    * @returns {{ width: number, height: number }}
    */
   function displaySize(entry) {
-    const disp = entry.device && entry.device.metadata && entry.device.metadata.display;
-    if (disp && disp.width > 0 && disp.height > 0) {
-      return { width: disp.width, height: disp.height };
-    }
-    if (entry.deviceWidth > 0 && entry.deviceHeight > 0) {
-      return { width: entry.deviceWidth, height: entry.deviceHeight };
-    }
-    if (entry.frameW > 0 && entry.frameH > 0) {
-      return { width: entry.frameW, height: entry.frameH };
-    }
-    return { width: 1080, height: 2400 };
+    const size = inputSize(entry);
+    return { width: size.width, height: size.height };
   }
 
   /**
@@ -1673,12 +2419,13 @@ function createState(env) {
    * @returns {any}
    */
   function buildHumanTrail(entry, kind, params) {
-    const size = displaySize(entry);
+    const size = inputSize(entry);
     const w = size.width || 1;
     const h = size.height || 1;
+    trailCounter += 1;
     /** @type {any} */
     const trail = {
-      id: `human-${env.System.Now()}`,
+      id: `human-${env.System.Now()}-${trailCounter}`,
       sessionID: entry.sessionId,
       deviceId: entry.device ? entry.device.id : "",
       kind: kind === "swipe" ? "swipe" : kind === "longPress" || kind === "long-press" ? "long-press" : "tap",
@@ -1716,6 +2463,8 @@ function createState(env) {
       const serial = dev.serial || (dev.key && dev.key.serial) || "";
       const adb = localAdb();
       await adb.input(serial, kind, params);
+      // A turned display is worth reading again at once.
+      if (kind === "rotate") entry.staleProbe = null;
       if (trail && dev.source === "desktop" && adb.bridgeStatus().registered) {
         adb.postBridgeEvent({
           sessionID: entry.sessionId,
@@ -1797,12 +2546,104 @@ function createState(env) {
       });
       return op.promise;
     }
+    /** @type {any} */
     let trail = null;
+    /** @type {{ family: string, until: number } | null} */
+    let mark = null;
     if (kind === "tap" || kind === "swipe" || kind === "longPress") {
       trail = buildHumanTrail(entry, kind, inputParams);
-      pushTrail(entry.sessionId, trail);
+      // The server reports the gesture back once it ran. That echo must not draw it again.
+      mark = { family: trail.kind === "swipe" ? "swipe" : "press", until: Number.POSITIVE_INFINITY };
+      entry.trailMarks.push(mark);
+      if (entry.trailMarks.length > INPUT_QUEUE_LIMIT) entry.trailMarks.shift();
+      addTrail(entry, trail);
     }
-    return enqueueHumanInput(entry, () => executeHumanInput(entry, deviceId, kind, inputParams, trail));
+    return enqueueHumanInput(entry, async () => {
+      try {
+        return await executeHumanInput(entry, deviceId, kind, inputParams, trail);
+      } finally {
+        if (mark) mark.until = env.System.Now() + TRAIL_ECHO_MS;
+      }
+    });
+  }
+
+  /**
+   * Turns the attached device a quarter left or right, or (`auto`) lifts the rotation lock
+   * so the device follows its sensor again.
+   * @param {any} entry
+   * @param {"left" | "right" | "auto"} direction
+   * @returns {Promise<any>}
+   */
+  async function rotateDevice(entry, direction) {
+    if (!entry || !entry.device || !entry.attached) {
+      throw makeRpcError(env.I18n.T("error.noDeviceAttached"), "DEVICE_NOT_ATTACHED", 0, false, undefined);
+    }
+    entry.rotating = true;
+    entry.uiVersion += 1;
+    redraw();
+    try {
+      if (direction === "auto") {
+        entry.pendingType = null;
+        // Local input only knows fixed rotations; the server (or the bridge behind it) frees it.
+        return await enqueueHumanInput(entry, () => runAction(entry, "rotate", { orientation: "auto" }));
+      }
+      return await performHumanInput(entry, "rotate", { direction: direction === "left" ? "left" : "right" });
+    } finally {
+      entry.rotating = false;
+      entry.staleProbe = null;
+      entry.uiVersion += 1;
+      redraw();
+    }
+  }
+
+  /**
+   * Types the clipboard's text on the attached device.
+   * @param {any} entry
+   * @returns {Promise<boolean>} Whether text was typed.
+   */
+  async function pasteClipboard(entry) {
+    if (!entry || !entry.device || !entry.attached) {
+      env.Toast.Error(env.I18n.T("toast.paste.failed"), env.I18n.T("error.noDeviceAttached"));
+      return false;
+    }
+    if (entry.pasting) return false;
+    entry.pasting = true;
+    entry.uiVersion += 1;
+    redraw();
+    try {
+      const clip = await env.System.ClipboardTextAsync();
+      let text = typeof clip === "string" ? clip : "";
+      if (!text) {
+        env.Toast.Info(env.I18n.T("toast.paste.empty.title"), env.I18n.T("toast.paste.empty.detail"));
+        return false;
+      }
+      const cut = text.length > PASTE_TEXT_LIMIT;
+      if (cut) {
+        text = text.slice(0, PASTE_TEXT_LIMIT);
+        // Never end on half of a character that takes two code units.
+        const last = text.charCodeAt(text.length - 1);
+        if (last >= 0xd800 && last <= 0xdbff) text = text.slice(0, -1);
+      }
+      const out = await performHumanInput(entry, "type", { text });
+      if (out && (out.dropped === true || out.skipped === true)) {
+        env.Toast.Error(env.I18n.T("toast.paste.failed"), env.I18n.T("toast.paste.busy"));
+        return false;
+      }
+      if (cut) {
+        env.Toast.Info(
+          env.I18n.T("toast.paste.truncated.title"),
+          env.I18n.T("toast.paste.truncated.detail", { count: PASTE_TEXT_LIMIT }),
+        );
+      }
+      return true;
+    } catch (err) {
+      env.Toast.Error(env.I18n.T("toast.paste.failed"), errorMessage(err));
+      return false;
+    } finally {
+      entry.pasting = false;
+      entry.uiVersion += 1;
+      redraw();
+    }
   }
 
   /**
@@ -1814,13 +2655,8 @@ function createState(env) {
   async function runAction(entry, kind, params) {
     const payload = { sessionID: entry.sessionId, kind, ...(params || {}) };
     const out = await env.rpc("action", payload);
-    if (out && typeof out === "object") {
-      if (out.state && typeof out.state === "object") {
-        applyPanelState(entry.sessionId, out.state);
-      } else if (out.attached !== undefined || out.agentAccess !== undefined || out.busy !== undefined) {
-        applyPanelState(entry.sessionId, out);
-      }
-    }
+    // An action answers with its outcome and, when it has one, the state after it.
+    applyEntryState(entry, out);
     return out;
   }
 
@@ -1834,9 +2670,7 @@ function createState(env) {
       sessionID: entry.sessionId,
       enabled: enabled === true,
     });
-    if (out && typeof out === "object") {
-      applyPanelState(entry.sessionId, out.state || out);
-    } else {
+    if (!applyEntryState(entry, out)) {
       entry.agentAccess = enabled === true;
       entry.uiVersion += 1;
       redraw();
@@ -1860,9 +2694,9 @@ function createState(env) {
       if (custom.density) input.density = custom.density;
     }
     const out = await env.rpc("formFactor", input);
-    if (out && typeof out === "object") {
-      applyPanelState(entry.sessionId, out.state || out);
-    } else {
+    // A resized display is worth reading again at once.
+    entry.staleProbe = null;
+    if (!applyEntryState(entry, out)) {
       entry.activeFormFactor = custom ? "custom" : preset;
       entry.uiVersion += 1;
       redraw();
@@ -1935,43 +2769,67 @@ function createState(env) {
   }
 
   /**
+   * Detaches the session's device because the user asked to.
    * @param {any} entry
    * @returns {Promise<any>}
    */
   async function detachDevice(entry) {
-    const out = await env.rpc("detach", { sessionID: entry.sessionId });
-    if (out && typeof out === "object") applyPanelState(entry.sessionId, out.state || out);
-    else {
+    // Asked for: the stage must not offer to undo it.
+    entry.detachRequested = true;
+    entry.reattach = null;
+    endSwitch(entry);
+    let out;
+    try {
+      out = await env.rpc("detach", { sessionID: entry.sessionId });
+    } catch (err) {
+      entry.detachRequested = false;
+      throw err;
+    }
+    if (!applyEntryState(entry, out) && isCurrent(entry)) {
+      // The server answered without a state: it detached, so show that.
       entry.attached = false;
       entry.device = null;
+      entry.liveDisplay = null;
+      entry.staleProbe = null;
       entry.uiVersion += 1;
       redraw();
       syncStream(entry);
+      syncActiveSessions();
     }
+    entry.detachRequested = false;
+    entry.reattach = null;
     return out;
   }
 
   /**
+   * Attaches a device to the session. With `opts.target` (the device being attached, when
+   * it is a running one) the stage shows the switch until that device's first frame.
    * @param {any} entry
    * @param {Record<string, any>} input
+   * @param {{ target?: { id?: string, name?: string, serial?: string } | null }} [opts]
    * @returns {Promise<any>}
    */
-  async function attachDevice(entry, input) {
+  async function attachDevice(entry, input, opts) {
     /** @type {Record<string, any>} */
     const payload = { sessionID: entry.sessionId, ...(input || {}) };
+    entry.reattach = null;
     if (payload.avdName || payload.boot === true) {
       entry.booting = true;
       entry.bootingAvd = String(payload.avdName || payload.deviceId || "");
       entry.uiVersion += 1;
       redraw();
+    } else if (opts && opts.target) {
+      beginSwitch(entry, opts.target);
     }
     try {
       const out = await env.rpc("attach", payload);
-      if (out && typeof out === "object") applyPanelState(entry.sessionId, out.state || out);
+      if (!applyEntryState(entry, out) && isCurrent(entry)) void refreshState(entry.sessionId);
+      settleSwitch(entry, true);
       return out;
     } catch (err) {
       entry.booting = false;
       entry.bootingAvd = "";
+      settleSwitch(entry, false);
       entry.uiVersion += 1;
       redraw();
       throw err;
@@ -1985,15 +2843,125 @@ function createState(env) {
   async function cancelBoot(entry) {
     entry.booting = false;
     entry.bootingAvd = "";
+    entry.detachRequested = true;
+    entry.reattach = null;
+    endSwitch(entry);
     entry.uiVersion += 1;
     redraw();
     try {
       const out = await env.rpc("detach", { sessionID: entry.sessionId });
-      if (out && typeof out === "object") applyPanelState(entry.sessionId, out.state || out);
+      applyEntryState(entry, out);
       return out;
     } catch {
       return null;
+    } finally {
+      entry.detachRequested = false;
     }
+  }
+
+  /**
+   * Installs one dropped APK: through the server when it runs here and the file is in the
+   * session's workspace, else straight through local ADB when that reaches the device.
+   * @param {any} entry
+   * @param {string} filePath
+   * @returns {Promise<any>}
+   */
+  async function installDroppedApk(entry, filePath) {
+    const local = env.isLocalServer() === true;
+    const windows = String(env.App.Platform || "") === "windows";
+    // The Apps tab lists a workspace APK by its path below the workspace: install it under
+    // the same path, so its card shows the install too.
+    const inside = local ? pathInside(entry.directory, filePath, windows) : "";
+    if (inside) return installApk(entry, inside, false);
+    if (canUseLocalInput(entry)) {
+      const dev = entry.device;
+      const serial = dev.serial || (dev.key && dev.key.serial) || "";
+      return localAdb().installApk(serial, filePath, false, "");
+    }
+    if (local) {
+      // Outside the workspace: the server refuses, and says so better than a guess would.
+      return installApk(entry, filePath, false);
+    }
+    // A path on this computer means nothing to another machine's server.
+    throw makeRpcError(env.I18n.T("toast.drop.remote"), "INVALID_ARGUMENT", 0, false, undefined);
+  }
+
+  /**
+   * Installs the APK files dropped on the panel on the attached device, one after another.
+   * @param {any} entry
+   * @param {unknown} paths
+   * @returns {Promise<{ installed: number, failed: number }>}
+   */
+  async function installDroppedFiles(entry, paths) {
+    const result = { installed: 0, failed: 0 };
+    /** @type {string[]} */
+    const files = Array.isArray(paths)
+      ? paths.filter((/** @type {unknown} */ value) => typeof value === "string" && value !== "")
+      : [];
+    const apks = files.filter((file) => /\.apk$/i.test(file));
+    if (apks.length === 0) {
+      if (files.length > 0) {
+        env.Toast.Error(env.I18n.T("toast.drop.notApk.title"), env.I18n.T("toast.drop.notApk.detail"));
+      }
+      return result;
+    }
+    if (!entry || !entry.attached || !entry.device) {
+      env.Toast.Error(env.I18n.T("toast.drop.noDevice.title"), env.I18n.T("toast.drop.noDevice.detail"));
+      return result;
+    }
+    if (entry.dropInstalling) {
+      env.Toast.Info(env.I18n.T("toast.drop.busy.title"), env.I18n.T("toast.drop.busy.detail"));
+      return result;
+    }
+    const device = String(entry.device.name || entry.device.serial || env.I18n.T("panel.title"));
+    const deviceId = String(entry.device.id || "");
+    entry.dropInstalling = true;
+    entry.uiVersion += 1;
+    redraw();
+    try {
+      for (const file of apks.slice(0, DROP_INSTALL_LIMIT)) {
+        if (!isCurrent(entry) || !entry.attached || !entry.device || String(entry.device.id || "") !== deviceId) {
+          break;
+        }
+        const name = baseName(file);
+        const progress = env.Toast.Show({
+          title: env.I18n.T("toast.drop.installing.title", { name }),
+          description: env.I18n.T("toast.drop.installing.detail", { device }),
+          icon: "download",
+          persistent: true,
+        });
+        /** @type {any} */
+        let failure = null;
+        try {
+          await installDroppedApk(entry, file);
+          result.installed += 1;
+        } catch (err) {
+          failure = err || new Error(env.I18n.T("toast.drop.failed.title", { name }));
+          result.failed += 1;
+        }
+        if (progress && typeof progress.Dismiss === "function") progress.Dismiss();
+        if (failure) {
+          env.Toast.Error(env.I18n.T("toast.drop.failed.title", { name }), errorMessage(failure));
+        } else {
+          env.Toast.Success(
+            env.I18n.T("toast.drop.installed.title"),
+            env.I18n.T("toast.drop.installed.detail", { name, device }),
+          );
+        }
+      }
+      if (apks.length > DROP_INSTALL_LIMIT) {
+        env.Toast.Info(
+          env.I18n.T("toast.drop.limit.title"),
+          env.I18n.T("toast.drop.limit.detail", { count: DROP_INSTALL_LIMIT }),
+        );
+      }
+    } finally {
+      entry.dropInstalling = false;
+      entry.uiVersion += 1;
+      redraw();
+    }
+    if (result.installed > 0 && isCurrent(entry) && entry.mode === "apps") void loadApks(entry);
+    return result;
   }
 
   /**
@@ -2308,6 +3276,7 @@ function createState(env) {
    */
   function applyActivity(sessionId, payload) {
     const entry = ensureSession(sessionId);
+    if (!entry) return;
     const data = payload && typeof payload === "object" ? payload : {};
     entry.activity = {
       active: data.active === true,
@@ -2350,14 +3319,16 @@ function createState(env) {
    * @param {any} entry
    */
   function teardownEntry(entry) {
-    if (entry.trailTask) {
+    for (const key of ["trailTask", "switchTask"]) {
+      if (!entry[key]) continue;
       try {
-        task.cancel(entry.trailTask);
+        task.cancel(entry[key]);
       } catch {
         // already fired
       }
-      entry.trailTask = null;
+      entry[key] = null;
     }
+    cancelPointer(entry);
     try {
       entry.streamCtrl.dispose();
     } catch {
@@ -2365,7 +3336,11 @@ function createState(env) {
     }
     releaseImages(entry);
     entry.pendingType = null;
-    entry.pointerState = null;
+    entry.scrollPending = null;
+    entry.switchingTo = null;
+    entry.staleProbe = null;
+    entry.trails = [];
+    entry.trailMarks = [];
   }
 
   /**
@@ -2374,10 +3349,29 @@ function createState(env) {
    */
   function disposeSession(sessionId) {
     const sid = String(sessionId || "");
+    // No entry is ever made under "": there is nothing to forget.
+    if (!sid) return;
     const entry = bySession.get(sid);
     if (!entry) return;
     bySession.delete(sid);
     teardownEntry(entry);
+    syncActiveSessions();
+  }
+
+  /**
+   * Forgets every session that is neither open in the app nor showing its panel.
+   * @param {Iterable<string>} openIds The sessions that are still open.
+   * @returns {number} How many were forgotten.
+   */
+  function pruneSessions(openIds) {
+    const open = new Set(openIds);
+    let removed = 0;
+    for (const [sid, entry] of Array.from(bySession.entries())) {
+      if (entry.active === true || open.has(sid)) continue;
+      disposeSession(sid);
+      removed += 1;
+    }
+    return removed;
   }
 
   function dispose() {
@@ -2394,6 +3388,9 @@ function createState(env) {
    */
   function attachLocalAdb(instance) {
     localAdbInstance = instance;
+    // A module attached after sessions were already attached learns of them now.
+    activeSessionsKey = "";
+    syncActiveSessions();
   }
 
   return {
@@ -2401,6 +3398,8 @@ function createState(env) {
     attachLocalAdb,
     getSettings,
     updateSettings,
+    settingsDraftVersion,
+    applyStreamPreset,
     onSettingsChanged,
     onPanelStoreChanged,
     ensureSession,
@@ -2415,6 +3414,7 @@ function createState(env) {
     setFilmstripOpen,
     setPaused,
     applyPanelState,
+    resetStateRevs,
     refreshState,
     refreshDevices,
     refreshAll,
@@ -2438,9 +3438,16 @@ function createState(env) {
     applyCrash,
     dismissCrash,
     pushTrail,
+    bezelSize,
+    inputSize,
     displaySize,
     canUseLocalInput,
+    cancelPointer,
     performHumanInput,
+    rotateDevice,
+    pasteClipboard,
+    installDroppedFiles,
+    switchingTarget,
     runAction,
     setAgentAccess,
     applyFormFactor,
@@ -2461,6 +3468,7 @@ function createState(env) {
     syncStream,
     syncAllStreams,
     disposeSession,
+    pruneSessions,
     dispose,
   };
 }
@@ -2468,15 +3476,21 @@ function createState(env) {
 module.exports = {
   DEFAULT_SETTINGS,
   FORM_FACTOR_PRESETS,
+  PANEL_KEYS,
   PANEL_MODES,
+  PASTE_TEXT_LIMIT,
+  STREAM_PRESETS,
   createState,
   extractFilmstripData,
   extractFramePayloadAsync,
   extractPanel,
   findArray,
+  findDisplay,
   formatAge,
   formatSize,
+  isPanelState,
   joinTempPath,
+  matchStreamPreset,
   normalizeFilmstripEntry,
   normalizePanelPrefs,
   normalizeSettings,

@@ -3,7 +3,12 @@
 
 "use strict";
 
-/** @typedef {import("./shared/types.js").DeviceRecord} DeviceRecord */
+/**
+ * @typedef {import("./shared/types.js").DeviceRecord} DeviceRecord
+ * @typedef {import("./local-adb").LocalStreamHandle} LocalStreamHandle
+ * @typedef {import("./local-adb").LocalStreamFrame} LocalStreamFrame
+ * @typedef {import("./local-adb").LocalStreamBackend} LocalStreamBackend
+ */
 
 const { base64ToBytesAsync, detectImageSize } = require("./shared/encoding");
 const { errorCode, errorMessage } = require("./rpc");
@@ -15,6 +20,7 @@ const { errorCode, errorMessage } = require("./rpc");
  *   settings: Record<string, any>,
  * }} StreamSyncOptions
  * @typedef {{
+ *   kind?: "encoded" | "rgba",
  *   bytes: Uint8Array,
  *   width: number,
  *   height: number,
@@ -57,6 +63,12 @@ const IDLE_BACKOFF_MAX_SECONDS = 2;
 const HOST_ONLY_RECHECK_SECONDS = 3;
 /** Largest frame side accepted. */
 const MAX_FRAME_SIDE = 8192;
+/** The frame rate shown is measured over this long, so a stalled stream shows 0 within it. */
+const STATS_TICK_SECONDS = 1;
+/** The server idle-detaches a lease nobody touched for minutes; a viewer heartbeat touches it. */
+const VIEWER_HEARTBEAT_SECONDS = 10;
+/** A stream that fell back from the loopback WebSocket to RPC tries the socket again this often. */
+const WS_RETRY_SECONDS = 10;
 
 /**
  * @param {unknown} value
@@ -327,10 +339,25 @@ function createStreamController(env, entry) {
   let heartbeatHandle = null;
   /** @type {TaskHandle | null} */
   let frameCheckHandle = null;
+  /** @type {TaskHandle | null} */
+  let statsHandle = null;
+  /**
+   * Heartbeat the viewer even though none was opened: a Desktop-hosted device streamed
+   * here never opens one, and its lease would idle out on the server.
+   */
+  let heartbeatAlways = false;
+  /** When the loopback WebSocket was last tried. */
+  let lastWsTryAt = 0;
   /** Every pending sleep; pause() wakes them all. @type {Set<Sleeper>} */
   const sleepers = new Set();
   /** @type {import("./local-adb").CaptureHandle | null} */
   let localCapture = null;
+  /** The running local stream (`localAdb.startStream`). @type {LocalStreamHandle | null} */
+  let localStream = null;
+  /** The settings the local stream started with, to restart it when they change. */
+  let localStreamKey = "";
+  /** Local capture errors since the last frame. */
+  let localErrors = 0;
   /** @type {WsConnection | null} */
   let wsCurrent = null;
   /** @type {WsInit | null} */
@@ -440,38 +467,94 @@ function createStreamController(env, entry) {
     }
   }
 
+  /**
+   * What the frames really are: "H264" (a local `screenrecord`), "RGBA" (raw local
+   * pixels), "PNG", or "MJPEG" (JPEG frames from the server), or "" before the first.
+   * @returns {string}
+   */
   function codecLabel() {
-    if (transport === "local") return "PNG";
     const mime = String(lastMime || "").toLowerCase();
-    if (mime.includes("png")) return "PNG";
-    if (mime.includes("jpeg") || mime.includes("jpg")) return "JPEG";
     const backend = String(lastBackend || "").toLowerCase();
-    if (backend.includes("png")) return "PNG";
-    if (backend) return "JPEG";
+    if (transport === "local") {
+      if (backend === "screenrecord") return "H264";
+      if (backend === "screencap-rgba") return "RGBA";
+      if (mime.includes("jpeg") || mime.includes("jpg")) return "MJPEG";
+      return backend || mime ? "PNG" : "";
+    }
+    if (transport === "ws" || transport === "rpc") {
+      if (mime.includes("png")) return "PNG";
+      if (mime.includes("jpeg") || mime.includes("jpg")) return "MJPEG";
+      if (backend.includes("png")) return "PNG";
+      if (backend) return "MJPEG";
+    }
     return "";
   }
 
-  function maybeUpdateStats() {
-    const current = now();
-    if (!statsWindowStart) {
-      statsWindowStart = current;
-      frames = 0;
-      return;
-    }
-    const elapsed = current - statsWindowStart;
-    if (elapsed < 1000) return;
-    const fps = Math.round((frames * 1000) / elapsed);
-    frames = 0;
-    statsWindowStart = current;
+  /**
+   * @param {number} fps
+   */
+  function publishStats(fps) {
     const codec = codecLabel();
     const mode = transportLabel();
-    if (entry.fps !== fps || entry.codec !== codec || entry.modeLabel !== mode) {
-      entry.fps = fps;
-      entry.codec = codec;
-      entry.modeLabel = mode;
-      entry.statsVersion = (entry.statsVersion || 0) + 1;
-      env.redraw();
-    }
+    if (entry.fps === fps && entry.codec === codec && entry.modeLabel === mode) return;
+    entry.fps = fps;
+    entry.codec = codec;
+    entry.modeLabel = mode;
+    entry.statsVersion = (entry.statsVersion || 0) + 1;
+    env.redraw();
+  }
+
+  /** Publishes the frame rate of the last second; a second without frames shows 0. */
+  function tickStats() {
+    const current = now();
+    const elapsed = statsWindowStart > 0 ? current - statsWindowStart : 0;
+    const fps = elapsed > 0 ? Math.round((frames * 1000) / elapsed) : 0;
+    frames = 0;
+    statsWindowStart = current;
+    publishStats(fps);
+  }
+
+  /**
+   * Measures the frame rate once a second for as long as the run lasts.
+   * @param {number} gen
+   */
+  function startStatsTicker(gen) {
+    cancelHandle(statsHandle);
+    statsHandle = null;
+    if (!alive(gen)) return;
+    statsWindowStart = now();
+    frames = 0;
+    statsHandle = task.spawn(async () => {
+      while (alive(gen)) {
+        await sleep(STATS_TICK_SECONDS, gen);
+        if (!alive(gen)) return;
+        tickStats();
+      }
+    });
+  }
+
+  /**
+   * @param {DeviceRecord | null} dev
+   * @returns {string}
+   */
+  function serialOf(dev) {
+    return dev ? String(dev.serial || (dev.key && dev.key.serial) || "") : "";
+  }
+
+  /** @returns {boolean} */
+  function wsAvailable() {
+    return !!(env.WebSocket && typeof env.WebSocket.Connect === "function");
+  }
+
+  /**
+   * Whether the device's frames should come over the server's loopback WebSocket: a
+   * server-side device on a server that runs on this machine. Its stream is the
+   * server's own capture, which the agent's screenshots share.
+   * @param {DeviceRecord | null} dev
+   * @returns {boolean}
+   */
+  function prefersServerWs(dev) {
+    return !!dev && dev.source === "server" && !!env.isLocalServer() && wsAvailable();
   }
 
   /**
@@ -481,7 +564,7 @@ function createStreamController(env, entry) {
   function canLocalCapture(dev) {
     if (!dev || !env.localAdb || typeof env.localAdb.isAvailable !== "function") return false;
     if (!env.localAdb.isAvailable()) return false;
-    const serial = dev.serial || (dev.key && dev.key.serial) || "";
+    const serial = serialOf(dev);
     if (!serial) return false;
     if (dev.source === "desktop") {
       const hostId = dev.key && dev.key.hostId;
@@ -551,6 +634,7 @@ function createStreamController(env, entry) {
         entry.frameH = 0;
         entry.deviceWidth = 0;
         entry.deviceHeight = 0;
+        entry.frameRotation = 0;
         bumpUi();
       }
     }
@@ -570,8 +654,12 @@ function createStreamController(env, entry) {
   }
 
   /**
-   * Paints one frame. A frame of a new size goes into a new surface that replaces the
-   * old one only once it decoded, so a bad frame never blanks the screen.
+   * Paints one frame into the one surface this controller keeps. Encoded frames
+   * (JPEG, PNG) decode into it in place whatever their size, so a rotation or a fold
+   * never allocates a second surface and the plugin stays far inside the host's image
+   * budget. Raw RGBA pixels need a surface of their size: one of another size gets a
+   * new surface, which replaces the old one only once it holds the frame, so a bad
+   * frame never blanks the screen.
    * @param {QueuedFrame} item
    * @param {number} token
    * @returns {Promise<void>}
@@ -581,33 +669,41 @@ function createStreamController(env, entry) {
     const frame = item.frame;
     const current = () => alive(gen) && token === drainToken;
     if (!current() || !frame.bytes || frame.bytes.length === 0) return;
+    const rgba = frame.kind === "rgba";
     let bytes = frame.bytes;
     let width = frame.width;
     let height = frame.height;
     let mime = frame.mime;
-    if (!validSize(width, height)) {
-      const info = detectImageSize(bytes);
-      if (info) {
-        width = info.width;
-        height = info.height;
-        if (!mime) mime = info.mime;
-        if (info.bytes) bytes = info.bytes;
+    if (rgba) {
+      if (!validSize(width, height) || bytes.length < width * height * 4) {
+        noteDecodeFailure(gen);
+        return;
       }
-    }
-    if (!validSize(width, height)) {
-      const disp = device && device.metadata && device.metadata.display ? device.metadata.display : null;
-      if (disp) {
-        width = disp.width;
-        height = disp.height;
+    } else {
+      if (!validSize(width, height)) {
+        const info = detectImageSize(bytes);
+        if (info) {
+          width = info.width;
+          height = info.height;
+          if (!mime) mime = info.mime;
+          if (info.bytes) bytes = info.bytes;
+        }
       }
-    }
-    if (!validSize(width, height)) {
-      noteDecodeFailure(gen);
-      return;
+      if (!validSize(width, height)) {
+        const disp = device && device.metadata && device.metadata.display ? device.metadata.display : null;
+        if (disp) {
+          width = disp.width;
+          height = disp.height;
+        }
+      }
+      if (!validSize(width, height)) {
+        noteDecodeFailure(gen);
+        return;
+      }
     }
 
     const previous = surface;
-    const needNew = !surface || surfaceW !== width || surfaceH !== height;
+    const needNew = !surface || (rgba && (surfaceW !== width || surfaceH !== height));
     /** @type {ImageId | null} */
     let target = surface;
     if (needNew) {
@@ -623,7 +719,8 @@ function createStreamController(env, entry) {
     }
     let ok = false;
     try {
-      ok = (await env.Images.UpdateEncodedAsync(target, bytes)) === true;
+      if (rgba) ok = env.Images.UpdateRgba(target, bytes, width, height) === true;
+      else ok = (await env.Images.UpdateEncodedAsync(target, bytes)) === true;
     } catch {
       ok = false;
     }
@@ -639,15 +736,14 @@ function createStreamController(env, entry) {
     }
 
     decodeFailures = 0;
-    if (needNew) {
-      surface = target;
-      surfaceW = width;
-      surfaceH = height;
-    }
+    localErrors = 0;
+    surface = target;
+    surfaceW = width;
+    surfaceH = height;
     painted = true;
     runFrames += 1;
     frames += 1;
-    if (mime) lastMime = mime;
+    lastMime = rgba ? "" : mime || lastMime;
     if (frame.backend) lastBackend = frame.backend;
     const shown = entry.surfaceImage;
     let changed = false;
@@ -657,26 +753,31 @@ function createStreamController(env, entry) {
     }
     if (needNew && previous && previous !== surface) releaseImage(previous);
     if (shown && shown !== surface && shown !== previous) releaseImage(shown);
+    // The device's own size and rotation as this frame shows them, so input mapping
+    // follows a rotation or a fold with the very first frame after it.
     const nextDeviceWidth = frame.deviceWidth > 0 ? frame.deviceWidth : width;
     const nextDeviceHeight = frame.deviceHeight > 0 ? frame.deviceHeight : height;
+    const nextRotation = finiteOr0(frame.rotation);
     if (
       changed ||
       entry.frameW !== width ||
       entry.frameH !== height ||
       entry.deviceWidth !== nextDeviceWidth ||
-      entry.deviceHeight !== nextDeviceHeight
+      entry.deviceHeight !== nextDeviceHeight ||
+      entry.frameRotation !== nextRotation
     ) {
       entry.frameW = width;
       entry.frameH = height;
       entry.deviceWidth = nextDeviceWidth;
       entry.deviceHeight = nextDeviceHeight;
+      entry.frameRotation = nextRotation;
       bumpUi();
     }
     if (runFrames === 1) cancelFrameCheck();
     // A painted frame proves the stream works. The server's own error follows the
     // server's state instead, which clears it once the device is usable again.
     if (ownedError && ownedError !== serverError) clearError();
-    maybeUpdateStats();
+    if (entry.codec !== codecLabel() || entry.modeLabel !== transportLabel()) publishStats(entry.fps || 0);
   }
 
   /** Retires the running drain loop; a decode it is waiting on can no longer apply. */
@@ -1013,8 +1114,10 @@ function createStreamController(env, entry) {
         }
         conn.abort();
         if (opened && wasCurrent && alive(gen) && transport === "ws") {
-          // The socket dropped mid-stream: carry on over the RPC long-poll.
+          // The socket dropped mid-stream: carry on over the RPC long-poll, which
+          // tries the socket again after a while.
           transport = "rpc";
+          lastWsTryAt = now();
           reportMode();
           void runRpcLoop(gen);
         }
@@ -1034,16 +1137,19 @@ function createStreamController(env, entry) {
   }
 
   /**
-   * Keeps the server-side viewer (and the attachment) alive while a remote run lasts.
+   * Keeps the server-side viewer and the attachment alive while a run lasts: every
+   * 10 s for the viewer this controller opened, and, with `heartbeatAlways`, for a
+   * Desktop-hosted device captured here, which opens no viewer but whose lease the
+   * server would otherwise detach as idle.
    * @param {number} gen
    */
   function startHeartbeat(gen) {
     if (heartbeatHandle || !alive(gen)) return;
     heartbeatHandle = task.spawn(async () => {
       while (alive(gen)) {
-        await sleep(10, gen);
+        await sleep(VIEWER_HEARTBEAT_SECONDS, gen);
         if (!alive(gen)) return;
-        const id = openViewerId;
+        const id = openViewerId || (heartbeatAlways ? viewerId : "");
         if (!id) continue;
         try {
           await env.rpc("viewerHeartbeat", { sessionID, viewerId: id });
@@ -1052,6 +1158,40 @@ function createStreamController(env, entry) {
         }
       }
     });
+  }
+
+  /** Closes the viewer this controller has open on the server, if any. */
+  function closeViewer() {
+    const id = openViewerId;
+    if (!id) return;
+    openViewerId = "";
+    void env.rpc("viewerClose", { sessionID, viewerId: id }).catch(() => {});
+  }
+
+  /**
+   * Asks the server for a loopback WebSocket ticket and connects with it. True once
+   * the socket is open (and `transport` is "ws").
+   * @param {number} gen
+   * @returns {Promise<boolean>}
+   */
+  async function tryServerWs(gen) {
+    lastWsTryAt = now();
+    const id = viewerId;
+    /** @type {any} */
+    let opened = null;
+    try {
+      opened = await env.rpc("viewerOpen", { sessionID, viewerId: id, preferLocalWs: true });
+    } catch {
+      return false;
+    }
+    if (!alive(gen)) {
+      void env.rpc("viewerClose", { sessionID, viewerId: id }).catch(() => {});
+      return false;
+    }
+    openViewerId = id;
+    const url = extractWsUrl(opened, env);
+    if (!url) return false;
+    return connectWs(url, gen);
   }
 
   /**
@@ -1068,6 +1208,12 @@ function createStreamController(env, entry) {
     let idle = 0;
     try {
       while (alive(gen) && transport === "rpc") {
+        if (prefersServerWs(device) && now() - lastWsTryAt >= WS_RETRY_SECONDS * 1000) {
+          // The socket failed for a passing reason, most likely: try it again. Once it
+          // opens, `transport` is "ws" and this loop ends.
+          await tryServerWs(gen);
+          continue;
+        }
         const startedAt = now();
         let gotFrame = false;
         try {
@@ -1143,10 +1289,8 @@ function createStreamController(env, entry) {
       if (canLocalCapture(device)) {
         hostOnly = false;
         if (ownedError === message) clearError();
-        transport = "local";
-        reportMode();
         scheduleFrameCheck(gen);
-        startLocalLoop(gen);
+        startLocal(gen);
         return;
       }
     }
@@ -1154,11 +1298,14 @@ function createStreamController(env, entry) {
 
   /**
    * Streams through the server: the loopback WebSocket when the server runs on this
-   * machine, else (or when the socket fails) the RPC long-poll.
+   * machine, else (or when the socket fails) the RPC long-poll. With `localFallback`,
+   * a server-side device on a local server that offers no WebSocket is captured here
+   * instead of long-polled.
    * @param {number} gen
+   * @param {boolean} [localFallback]
    * @returns {Promise<void>}
    */
-  async function beginRemote(gen) {
+  async function beginRemote(gen, localFallback) {
     const dev = device;
     if (!alive(gen) || !dev) return;
     if (dev.source === "desktop") {
@@ -1169,11 +1316,11 @@ function createStreamController(env, entry) {
     transport = "rpc";
     reportMode();
     const id = viewerId;
-    const wsApi = env.WebSocket;
-    const tryWs = !!(wsApi && typeof wsApi.Connect === "function") && !!env.isLocalServer();
+    const tryWs = wsAvailable() && !!env.isLocalServer();
     /** @type {any} */
     let opened = null;
     let openOk = false;
+    lastWsTryAt = now();
     try {
       opened = await env.rpc("viewerOpen", { sessionID, viewerId: id, preferLocalWs: tryWs });
       openOk = true;
@@ -1201,6 +1348,13 @@ function createStreamController(env, entry) {
         }
       }
     }
+    if (localFallback && canLocalCapture(dev)) {
+      // This server streams no WebSocket: capturing here beats long-polling base64
+      // frames, and the server need not capture for a viewer that is not there.
+      closeViewer();
+      startLocal(gen);
+      return;
+    }
     transport = "rpc";
     reportMode();
     startHeartbeat(gen);
@@ -1208,15 +1362,182 @@ function createStreamController(env, entry) {
   }
 
   /**
+   * Ends the local stream, if one runs.
+   */
+  function stopLocalStream() {
+    const handle = localStream;
+    localStream = null;
+    localStreamKey = "";
+    if (!handle) return;
+    try {
+      handle.stop();
+    } catch {
+      // already stopped
+    }
+  }
+
+  /** @returns {number} */
+  function targetFps() {
+    return Math.max(1, Math.min(30, Number(settings && settings.fps) || 15));
+  }
+
+  /**
+   * The settings a local stream is started with; when they change it starts again.
+   * @returns {string}
+   */
+  function localSettingsKey() {
+    const s = settings || {};
+    return `${s.streamMode || ""}|${s.maxWidth || ""}|${s.jpegQuality || ""}`;
+  }
+
+  /**
+   * Local capture stopped working for good (adb went away): stream through the
+   * server, which for a Desktop-hosted device explains it is host-only.
    * @param {number} gen
    */
-  function startLocalLoop(gen) {
-    const dev = device;
-    const serial = dev ? dev.serial || (dev.key && dev.key.serial) || "" : "";
+  function leaveLocal(gen) {
+    stopLocalStream();
+    if (!alive(gen)) return;
+    heartbeatAlways = false;
+    void beginRemote(gen).catch((/** @type {unknown} */ e) => reportError(errorMessage(e), gen));
+  }
+
+  /**
+   * A frame from the local stream, painted as raw pixels or decoded, with the
+   * device's real size and rotation from the capture.
+   * @param {LocalStreamFrame} frame
+   * @param {number} gen
+   */
+  function onLocalFrame(frame, gen) {
+    if (!alive(gen) || !frame || !(frame.bytes instanceof Uint8Array) || frame.bytes.length === 0) return;
+    seq += 1;
+    const rgba = frame.kind === "rgba";
+    enqueueFrame(
+      {
+        kind: rgba ? "rgba" : "encoded",
+        bytes: frame.bytes,
+        width: finiteOr0(frame.width),
+        height: finiteOr0(frame.height),
+        mime: rgba ? "" : typeof frame.mime === "string" ? frame.mime : "",
+        seq,
+        deviceWidth: finiteOr0(frame.deviceWidth),
+        deviceHeight: finiteOr0(frame.deviceHeight),
+        rotation: finiteOr0(frame.rotation),
+        backend: typeof frame.backend === "string" ? frame.backend : "",
+        capturedAt: now(),
+      },
+      gen,
+    );
+  }
+
+  /**
+   * An error from the local stream. It keeps running through passing failures; one
+   * is routine (the device is busy, rotating, waking up), two in a row are shown, and
+   * capture being blocked (protected content, display off) is shown at once.
+   * @param {unknown} err
+   * @param {{ fatal: boolean, backend: LocalStreamBackend } | undefined} info
+   * @param {number} gen
+   */
+  function onLocalError(err, info, gen) {
+    if (!alive(gen)) return;
+    if (info && info.fatal) {
+      if (errorCode(err) === "ADB_NOT_FOUND") {
+        leaveLocal(gen);
+        return;
+      }
+      reportError(errorMessage(err), gen);
+      return;
+    }
+    localErrors += 1;
+    if (errorCode(err) === "CAPTURE_BLOCKED" || localErrors >= CAPTURE_FAILURES_BEFORE_ERROR) {
+      reportError(errorMessage(err), gen);
+    }
+  }
+
+  /**
+   * Starts `localAdb.startStream`: H.264 through a local ffmpeg at full frame rate,
+   * else raw screencap pixels, else PNG, whichever works. It restarts by itself after
+   * a rotation or a fold.
+   * @param {number} gen
+   */
+  function startLocalStream(gen) {
+    if (!alive(gen)) return;
+    const serial = serialOf(device);
     if (!serial) {
       reportError(text("error.noDeviceSerial", "No device serial."), gen);
       return;
     }
+    stopLocalStream();
+    localErrors = 0;
+    const images = env.Images;
+    const rgba = !!images && typeof images.UpdateRgba === "function";
+    const s = settings || {};
+    const key = localSettingsKey();
+    /** @type {LocalStreamHandle | null} */
+    let handle = null;
+    try {
+      handle =
+        env.localAdb.startStream(serial, {
+          mode: s.streamMode === "screencap" ? "screencap" : "auto",
+          maxWidth: Number(s.maxWidth) > 0 ? Number(s.maxWidth) : 540,
+          quality: Number(s.jpegQuality) > 0 ? Number(s.jpegQuality) : 5,
+          fps: targetFps,
+          rgba,
+          onFrame: (/** @type {LocalStreamFrame} */ frame) => onLocalFrame(frame, gen),
+          onError: (/** @type {unknown} */ err, /** @type {{ fatal: boolean, backend: LocalStreamBackend }} */ info) =>
+            onLocalError(err, info, gen),
+        }) || null;
+    } catch (err) {
+      handle = null;
+      if (errorCode(err) === "ADB_NOT_FOUND") {
+        leaveLocal(gen);
+        return;
+      }
+    }
+    if (!handle) {
+      // This host could not start a stream; one capture at a time still may work.
+      startLocalLoop(gen);
+      return;
+    }
+    if (!alive(gen)) {
+      handle.stop();
+      return;
+    }
+    localStream = handle;
+    localStreamKey = key;
+  }
+
+  /**
+   * Captures on this computer. A Desktop-hosted device opens no viewer on the server,
+   * so the viewer heartbeat runs regardless: without it the server would detach the
+   * device as idle after ten minutes of watching.
+   * @param {number} gen
+   */
+  function startLocal(gen) {
+    if (!alive(gen)) return;
+    transport = "local";
+    reportMode();
+    if (device && device.source === "desktop") {
+      heartbeatAlways = true;
+      startHeartbeat(gen);
+    }
+    const adb = env.localAdb;
+    if (adb && typeof adb.startStream === "function") startLocalStream(gen);
+    else startLocalLoop(gen);
+  }
+
+  /**
+   * One `screencap -p` capture after another, for a local ADB module without
+   * `startStream` (older builds, test doubles).
+   * @param {number} gen
+   */
+  function startLocalLoop(gen) {
+    const serial = serialOf(device);
+    if (!serial) {
+      reportError(text("error.noDeviceSerial", "No device serial."), gen);
+      return;
+    }
+    cancelHandle(loopHandle);
     const handle = task.spawn(async () => {
       let failures = 0;
       while (alive(gen)) {
@@ -1231,16 +1552,19 @@ function createStreamController(env, entry) {
           if (!alive(gen)) return;
           failures = 0;
           seq += 1;
+          const meta = device && device.metadata && device.metadata.display ? device.metadata.display : null;
           enqueueFrame(
             {
+              kind: "encoded",
               bytes: png.bytes,
               width: png.width,
               height: png.height,
               mime: "image/png",
               seq,
-              deviceWidth: 0,
-              deviceHeight: 0,
-              rotation: 0,
+              // `screencap` captures at the device's full size.
+              deviceWidth: png.width,
+              deviceHeight: png.height,
+              rotation: meta ? finiteOr0(meta.rotation) : 0,
               backend: "screencap-png",
               capturedAt: now(),
             },
@@ -1251,7 +1575,7 @@ function createStreamController(env, entry) {
           if (!alive(gen)) return;
           if (errorCode(err) === "ADB_NOT_FOUND") {
             // adb went away: stream through the server instead.
-            void beginRemote(gen).catch((/** @type {unknown} */ e) => reportError(errorMessage(e), gen));
+            leaveLocal(gen);
             return;
           }
           failures += 1;
@@ -1260,8 +1584,7 @@ function createStreamController(env, entry) {
           await sleep(Math.min(2, 0.25 * failures), gen);
           continue;
         }
-        const fps = Math.max(1, Math.min(30, Number(settings && settings.fps) || 15));
-        const targetMs = 1000 / fps;
+        const targetMs = 1000 / targetFps();
         const elapsed = now() - startedAt;
         if (elapsed < targetMs) {
           await sleep((targetMs - elapsed) / 1000, gen);
@@ -1291,10 +1614,14 @@ function createStreamController(env, entry) {
       }
       if (!alive(gen)) return;
     }
+    if (prefersServerWs(device)) {
+      // The server runs here and streams its own capture over a loopback WebSocket:
+      // use it, and capture locally only when it offers none.
+      await beginRemote(gen, true);
+      return;
+    }
     if (canLocalCapture(device)) {
-      transport = "local";
-      reportMode();
-      startLocalLoop(gen);
+      startLocal(gen);
       return;
     }
     await beginRemote(gen);
@@ -1309,9 +1636,16 @@ function createStreamController(env, entry) {
     frames = 0;
     runFrames = 0;
     decodeFailures = 0;
+    localErrors = 0;
+    heartbeatAlways = false;
+    lastWsTryAt = 0;
+    // The codec is whatever this run's frames turn out to be.
+    lastMime = "";
+    lastBackend = "";
     // A server error from the last run counts again only once the server repeats it.
     serverError = "";
     scheduleFrameCheck(gen);
+    startStatsTicker(gen);
     void beginTransport(gen).catch((/** @type {unknown} */ err) => reportError(errorMessage(err), gen));
   }
 
@@ -1324,8 +1658,12 @@ function createStreamController(env, entry) {
     loopHandle = null;
     cancelHandle(heartbeatHandle);
     heartbeatHandle = null;
+    heartbeatAlways = false;
+    cancelHandle(statsHandle);
+    statsHandle = null;
     cancelFrameCheck();
     wakeSleepers();
+    stopLocalStream();
     if (localCapture) {
       const capture = localCapture;
       localCapture = null;
@@ -1338,16 +1676,13 @@ function createStreamController(env, entry) {
     closeWs();
     pendingFrame = null;
     rawPending = null;
-    if (openViewerId) {
-      const id = openViewerId;
-      openViewerId = "";
-      void env.rpc("viewerClose", { sessionID, viewerId: id }).catch(() => {});
-    }
+    closeViewer();
     transport = "idle";
     hostOnly = false;
-    if (wasActive || entry.modeLabel || entry.fps) {
+    if (wasActive || entry.modeLabel || entry.fps || entry.codec) {
       if (entry.fps !== 0) entry.fps = 0;
       if (entry.modeLabel !== "") entry.modeLabel = "";
+      if (entry.codec) entry.codec = "";
       entry.statsVersion = (entry.statsVersion || 0) + 1;
       env.redraw();
     }
@@ -1396,9 +1731,25 @@ function createStreamController(env, entry) {
     desiredRun = wantRun;
     if (!desiredRun) {
       if (running) pause();
+      // A surface nobody looks at only holds image memory, and every session's panel
+      // draws from the same per-plugin budget. A stream paused on purpose keeps its
+      // last frame on screen.
+      if (entry.paused !== true) {
+        releaseSurface();
+        // The discarded frame cannot be relied on when returning (a static screen never
+        // produces a newer sequence), so ask for the current frame fresh on resume.
+        cursor = 0;
+      }
       return;
     }
-    if (!running) start();
+    if (!running) {
+      start();
+      return;
+    }
+    if (transport === "local" && localStream && localSettingsKey() !== localStreamKey) {
+      // A new width, quality or capture mode takes a new stream.
+      startLocalStream(generation);
+    }
   }
 
   function dispose() {
