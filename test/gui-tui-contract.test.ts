@@ -1424,8 +1424,13 @@ interface GuiPanelHarness {
   switchTab: (mode: string) => void;
 }
 
+interface GuiPanelOptions {
+  /** Runs after the host is built and before gui/init.js loads, to wrap host services. */
+  beforeLoad?: (gui: GuiHost) => void;
+}
+
 /** Loads the GUI against a real server on a fake device; nothing is attached yet. */
-async function setupGuiPanel(sessionID: string): Promise<GuiPanelHarness> {
+async function setupGuiPanel(sessionID: string, options: GuiPanelOptions = {}): Promise<GuiPanelHarness> {
   const env = await createFakeAndroidEnv();
   envs.push(env);
   const workspace = path.join(env.rootDir, "workspace");
@@ -1465,6 +1470,7 @@ async function setupGuiPanel(sessionID: string): Promise<GuiPanelHarness> {
   const gui = createGuiHost({ env, workspaceDir: workspace, pluginHost, sessionID });
   const restoreTask = installTaskGlobal();
   cleanups.push(() => restoreTask());
+  options.beforeLoad?.(gui);
   gui.loadPlugin();
   // Runs before restoreTask (cleanups are LIFO) so the GUI winds down with `task` present.
   cleanups.push(async () => {
@@ -1577,6 +1583,233 @@ describe("GUI panel regressions", () => {
     }, 8000, "interactive screen surface");
     expect(surface.type).toBe("surface");
     expect(surface.props).toMatchObject({ focusable: true, captureKeys: false });
+  });
+
+  it("keeps the attached device through devices refreshes, and picking it again sends no detach or attach", async () => {
+    const { gui, pluginHost, sessionID, renderPanel, switchTab } = await setupGuiPanel("gui-devices-keep-attach");
+    const panelSpec = gui.registrations.panels.find((spec) => spec.id === "main")!;
+    const popoverSpec = gui.registrations.popovers.find((spec) => spec.id === "device-picker")!;
+    const renderPicker = () => popoverSpec.render(gui.view, { data: { sessionId: sessionID } });
+    const callsOf = (method: string) => gui.rpcCalls.filter((call) => call.method === method);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+    // Attach through the picker and the real attach RPC. Rendering the panel activates the
+    // session, which loads the device list.
+    expect(collectUiText(renderPanel())).toContain("No device attached");
+    let pickRow: any = null;
+    await waitForAsync(async () => {
+      pickRow = findAllUi(
+        renderPicker(),
+        (node) =>
+          typeof node.props?.key === "string" &&
+          node.props.key.startsWith("picker-device-") &&
+          typeof node.props.onPress === "function",
+      )[0];
+      return Boolean(pickRow);
+    }, 8000, "picker device row");
+    pickRow.props.onPress();
+    await waitForAsync(async () => {
+      const state = await pluginHost.callRpc("state", { sessionID });
+      return state.attached === true && state.device?.serial === SERIAL;
+    }, 8000, "attached on the server");
+    const deviceId = String((await pluginHost.callRpc("state", { sessionID })).device.id);
+    expect(pickRow.props.key).toBe(`picker-device-${deviceId}`);
+    expect(callsOf("attach")).toHaveLength(1);
+
+    /** What the GUI holds as attached, read without waiting on the stream. */
+    const attachedNow = () => {
+      const picker = renderPicker();
+      const row = findByKey(picker, `picker-device-${deviceId}`);
+      return (
+        panelSpec.tabTitle(sessionID) === "Pixel 8" &&
+        !collectUiText(renderPanel()).includes("No device attached") &&
+        Boolean(findByKey(picker, "picker-detach")) &&
+        !!row &&
+        findAllUi(row, (node) => node.type === "icon" && node.props.name === "check").length === 1
+      );
+    };
+    const interactiveSurface = () =>
+      typeof findByKey(renderPanel(), "android-surface")?.props.onPointerDown === "function";
+    await waitForAsync(async () => attachedNow() && interactiveSurface(), 8000, "panel shows the device attached");
+
+    /** Runs `trigger`, waits for the forced `devices` answer it causes, and lets the GUI apply it. */
+    const forcedRefresh = async (trigger: () => void, label: string) => {
+      const before = callsOf("devices").length;
+      trigger();
+      await waitFor(
+        () =>
+          callsOf("devices")
+            .slice(before)
+            .some((call) => call.input?.refresh === true && call.response.ok),
+        8000,
+        label,
+      );
+      await settle();
+    };
+
+    // The picker's Refresh row.
+    const refreshRow = findByKey(renderPicker(), "picker-refresh")!;
+    expect(refreshRow.props.onPress).toBeTypeOf("function");
+    await forcedRefresh(() => refreshRow.props.onPress(), "forced devices refresh from the picker");
+    expect(attachedNow()).toBe(true);
+
+    // The Devices tab refreshes the lists on entry.
+    await forcedRefresh(() => switchTab("devices"), "forced devices refresh from the Devices tab");
+    expect(attachedNow()).toBe(true);
+    switchTab("screen");
+    expect(attachedNow()).toBe(true);
+
+    // A devices answer that also looks like a detached panel state, and lists no active
+    // device: the GUI reads only the lists from it and asks the server for the state.
+    const realRpc = gui.server.RpcAsync;
+    let poisoned = 0;
+    gui.server.RpcAsync = async (rpcId: string, method: string, input?: any) => {
+      const response = await realRpc.call(gui.server, rpcId, method, input);
+      if (method !== "devices" || !response.ok || poisoned > 0) return response;
+      poisoned += 1;
+      const detached = { sessionID, rev: 1_000_000, attached: false, device: null, agentAccess: true };
+      const output = { ...response.json.output, ...detached, activeDeviceId: null, state: detached };
+      return { ...response, json: { output }, text: JSON.stringify({ output }) };
+    };
+    try {
+      const statesBefore = callsOf("state").length;
+      await forcedRefresh(() => findByKey(renderPicker(), "picker-refresh")!.props.onPress(), "poisoned devices refresh");
+      expect(poisoned).toBe(1);
+      expect(attachedNow()).toBe(true);
+      await waitFor(() => callsOf("state").length > statesBefore, 8000, "state re-read after the list disagreed");
+      await settle();
+      expect(attachedNow()).toBe(true);
+    } finally {
+      gui.server.RpcAsync = realRpc;
+    }
+
+    // Picking the device that is already attached closes the picker and changes nothing.
+    gui.services.Popover.Open({ id: "device-picker", data: { sessionId: sessionID } });
+    const attachedRow = findByKey(renderPicker(), `picker-device-${deviceId}`)!;
+    expect(attachedRow.props.disabled).toBe(false);
+    expect(attachedRow.props.onPress).toBeTypeOf("function");
+    attachedRow.props.onPress();
+    expect(gui.services.Popover.current).toBeNull();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(callsOf("detach")).toEqual([]);
+    expect(callsOf("attach")).toHaveLength(1);
+    expect(attachedNow()).toBe(true);
+    const finalState = await pluginHost.callRpc("state", { sessionID });
+    expect(finalState).toMatchObject({ attached: true, device: { id: deviceId, serial: SERIAL } });
+  });
+
+  it("shapes the bezel from a live landscape frame and maps taps into it while metadata still says portrait", async () => {
+    const { env, gui, pluginHost, sessionID, renderPanel } = await setupGuiPanel("gui-live-rotation");
+    // The device turned: the capture is landscape, the display metadata is still portrait.
+    env.setState({ ffmpegWidth: 2400, ffmpegHeight: 1080 });
+    await pluginHost.callRpc("attach", { sessionID, serial: SERIAL });
+    const attached = await pluginHost.callRpc("state", { sessionID });
+    expect(attached.device.metadata.display).toMatchObject({ width: 1080, height: 2400 });
+
+    let bezel: any = null;
+    await waitForAsync(async () => {
+      const tree = renderPanel();
+      bezel = findByKey(tree, "android-bezel") ?? null;
+      const surface = findByKey(tree, "android-surface");
+      return Boolean(
+        bezel &&
+          bezel.props.w > bezel.props.h &&
+          surface?.props.image &&
+          typeof surface.props.onPointerDown === "function",
+      );
+    }, 10000, "landscape bezel with an interactive surface");
+    expect(
+      gui.rpcCalls.some(
+        (call) =>
+          call.method === "getFrame" &&
+          call.response.json?.output?.frame?.width === 2400 &&
+          call.response.json?.output?.frame?.height === 1080,
+      ),
+    ).toBe(true);
+    // The screen box inside the bezel has the live frame's shape.
+    const inset = 2 * (bezel.props.pad + bezel.props.borderWidth);
+    const screenW = bezel.props.w - inset;
+    const screenH = bezel.props.h - inset;
+    expect(Math.abs(screenW / screenH - 2400 / 1080)).toBeLessThan(0.02);
+    // The readout follows the live frame, not the stale metadata.
+    expect(collectUiText(renderPanel())).toContain("2400×1080");
+
+    const surface = findByKey(renderPanel(), "android-surface")!;
+    surface.props.onPointerDown({ nx: 0.9, ny: 0.5, button: "left", inside: true });
+    surface.props.onPointerUp({ nx: 0.9, ny: 0.5, button: "left", inside: true });
+    await waitFor(
+      () => gui.rpcCalls.some((call) => call.method === "action" && call.input?.kind === "tap"),
+      8000,
+      "landscape tap RPC",
+    );
+    const tap = gui.rpcCalls.find((call) => call.method === "action" && call.input?.kind === "tap")!;
+    expect(tap.input).toMatchObject({ sessionID, kind: "tap", x: 2160, y: 540 });
+  });
+
+  it("draws a server trail delivered twice once, on a canvas whose viewBox is the screen box", async () => {
+    const touchSignals: any[] = [];
+    const { gui, pluginHost, sessionID, renderPanel } = await setupGuiPanel("gui-trail-dedupe", {
+      beforeLoad(host) {
+        const onEvent = host.server.OnEvent;
+        host.server.OnEvent = (prefix: string) => {
+          const signal = onEvent.call(host.server, prefix);
+          if (prefix === "rpc.android-panel.touch") touchSignals.push(signal);
+          return signal;
+        };
+      },
+    });
+    expect(touchSignals).toHaveLength(1);
+    await pluginHost.callRpc("attach", { sessionID, serial: SERIAL });
+    await waitForAsync(async () => {
+      const tree = renderPanel();
+      return Boolean(findByKey(tree, "android-surface")?.props.image && findByKey(tree, "android-bezel"));
+    }, 8000, "live frame on the surface");
+    expect(findByKey(renderPanel(), "android-trails")).toBeUndefined();
+
+    // The agent taps the middle of the 1080x2400 screen; the real server reports the trail.
+    await pluginHost.callTool("tap", { x: 540, y: 1200 }, sessionID);
+    const touch = pluginHost.rpcEvents.filter((event) => event.name === "touch").slice(-1)[0];
+    expect(touch?.data?.trail).toMatchObject({ actor: "agent", kind: "tap", nx: 0.5, ny: 0.5 });
+    expect(typeof touch!.data.trail.id).toBe("string");
+    await waitFor(() => Boolean(findByKey(renderPanel(), "android-trails")), 1000, "trail canvas");
+
+    // The same trail delivered again, twice (a replayed or duplicated event).
+    const event = { type: "rpc.android-panel.touch", data: touch!.data, serverId: "local" };
+    touchSignals[0].Fire(event);
+    touchSignals[0].Fire({ ...event, data: JSON.parse(JSON.stringify(touch!.data)) });
+
+    const tree = renderPanel();
+    const bezel = findByKey(tree, "android-bezel")!;
+    const inset = 2 * (bezel.props.pad + bezel.props.borderWidth);
+    const box = { width: bezel.props.w - inset, height: bezel.props.h - inset };
+    const canvas = findByKey(tree, "android-trails")!;
+    expect(canvas.type).toBe("canvas");
+    expect(canvas.props.viewBox).toEqual([box.width, box.height]);
+    // One tap is a ring and a dot, both centered where the tap landed in the box's points.
+    const unit = Math.min(4.2, Math.max(1.6, Math.min(box.width, box.height) / 100));
+    expect(canvas.props.shapes).toEqual([
+      expect.objectContaining({
+        kind: "circle",
+        center: [box.width / 2, box.height / 2],
+        radius: expect.closeTo(4.2 * unit, 6),
+        stroke: "accent",
+      }),
+      expect.objectContaining({
+        kind: "circle",
+        center: [box.width / 2, box.height / 2],
+        radius: expect.closeTo(1.7 * unit, 6),
+        fill: "accent",
+      }),
+    ]);
+
+    // A different trail is drawn next to it.
+    touchSignals[0].Fire({
+      ...event,
+      data: { sessionID, trail: { ...touch!.data.trail, id: `${touch!.data.trail.id}-next`, nx: 0.25, ny: 0.75 } },
+    });
+    const shapes = findByKey(renderPanel(), "android-trails")!.props.shapes;
+    expect(shapes).toHaveLength(4);
+    expect(shapes[2].center).toEqual([box.width * 0.25, box.height * 0.75]);
   });
 });
 
@@ -1790,6 +2023,244 @@ describe("GUI shared helpers", () => {
     });
     expect(mapSurfaceKeyEvent({ kind: "key-down", key: "a", ctrl: true })).toEqual({ kind: "key", key: "selectAll" });
     expect(mapSurfaceKeyEvent({ kind: "key-up", key: "q", ctrl: true, alt: true, text: "@" })).toBeNull();
+  });
+
+  it("resolveInputSpace follows a rotation or a fold the device metadata has not caught up with", () => {
+    const { resolveInputSpace } = geometry;
+    const portrait = { width: 1080, height: 2400 };
+    // Portrait: the metadata has the live frame's shape, so it is used as is.
+    expect(resolveInputSpace(portrait, { width: 540, height: 1200 })).toEqual({
+      width: 1080,
+      height: 2400,
+      stale: false,
+    });
+    expect(resolveInputSpace({ w: 1080, h: 2400 }, { w: 270, h: 600 }, 2400)).toEqual({
+      width: 1080,
+      height: 2400,
+      stale: false,
+    });
+    // Turned to landscape: the stale portrait metadata, swapped.
+    expect(resolveInputSpace(portrait, { width: 1200, height: 540 })).toEqual({
+      width: 2400,
+      height: 1080,
+      stale: true,
+    });
+    expect(resolveInputSpace(portrait, { width: 2400, height: 1080 }, { width: 1080, height: 2400 })).toEqual({
+      width: 2400,
+      height: 1080,
+      stale: true,
+    });
+    // Unfolded: the 2208x1840 inner display, streamed at a quarter of its size while the
+    // metadata still describes the 1080x2400 cover display.
+    const inner = { width: 552, height: 460 };
+    expect(resolveInputSpace(portrait, inner, { width: 2208, height: 1840 })).toEqual({
+      width: 2208,
+      height: 1840,
+      stale: true,
+    });
+    // ...with only the stream's longer side known.
+    expect(resolveInputSpace(portrait, inner, 2208)).toEqual({ width: 2208, height: 1840, stale: true });
+    // ...with no stream size at all: the frame's shape at the metadata's pixel scale.
+    expect(resolveInputSpace(portrait, inner)).toEqual({ width: 2400, height: 2000, stale: true });
+    // ...with a stream size of another shape: the frame's shape at that size's scale.
+    expect(resolveInputSpace(portrait, { width: 1104, height: 1000 }, { width: 2208, height: 1840 })).toEqual({
+      width: 2208,
+      height: 2000,
+      stale: true,
+    });
+    // A full-size frame is never scaled down.
+    expect(resolveInputSpace(portrait, { width: 2208, height: 1840 }, 1000)).toEqual({
+      width: 2208,
+      height: 1840,
+      stale: true,
+    });
+    // No usable frame: the metadata as is, then the stream size, then a phone default.
+    expect(resolveInputSpace(portrait, null, { width: 2208, height: 1840 })).toEqual({
+      width: 1080,
+      height: 2400,
+      stale: false,
+    });
+    expect(resolveInputSpace({ width: 1080.4, height: 2399.6 }, { width: 0, height: 0 })).toEqual({
+      width: 1080,
+      height: 2400,
+      stale: false,
+    });
+    expect(resolveInputSpace(null, undefined, { width: 1600, height: 2560 })).toEqual({
+      width: 1600,
+      height: 2560,
+      stale: false,
+    });
+    expect(resolveInputSpace(null, null)).toEqual({ width: 1080, height: 2400, stale: false });
+  });
+
+  it("buildTouchTrailShapes places trails in the canvas box's own points", () => {
+    const { buildTouchTrailShapes, TRAIL_FADE_MS, TRAIL_LIFETIME_MS } = geometry;
+    const now = 50_000;
+    const tap = { id: "t1", kind: "tap", actor: "agent", nx: 0.5, ny: 0.25, at: now };
+    // A 300x600 box: one unit is 3 points, and a tap is a ring and a dot where it landed.
+    expect(buildTouchTrailShapes([tap], now, { width: 300, height: 600 })).toEqual([
+      {
+        kind: "circle",
+        center: [150, 150],
+        radius: expect.closeTo(12.6, 6),
+        stroke: "accent",
+        strokeWidth: expect.closeTo(3.6, 6),
+      },
+      { kind: "circle", center: [150, 150], radius: expect.closeTo(5.1, 6), fill: "accent" },
+    ]);
+    // Without a box the shapes sit in a 100x100 square at one point per unit.
+    expect(buildTouchTrailShapes([tap], now)).toEqual([
+      { kind: "circle", center: [50, 25], radius: 4.2, stroke: "accent", strokeWidth: 1.2 },
+      { kind: "circle", center: [50, 25], radius: 1.7, fill: "accent" },
+    ]);
+    // The unit stays readable on tiny and huge boxes.
+    expect(buildTouchTrailShapes([tap], now, { width: 50, height: 80 })[0].radius).toBeCloseTo(4.2 * 1.6, 6);
+    expect(buildTouchTrailShapes([tap], now, { width: 1600, height: 900 })[0].radius).toBeCloseTo(4.2 * 4.2, 6);
+    // Human trails use the success color, older ones fade, and expired ones are gone.
+    const box = { width: 400, height: 800 };
+    expect(buildTouchTrailShapes([{ ...tap, actor: "human" }], now, box)[1].fill).toBe("status-success");
+    expect(buildTouchTrailShapes([{ ...tap, at: now - TRAIL_FADE_MS - 1 }], now, box)[1].fill).toBe("text-weaker");
+    expect(buildTouchTrailShapes([{ ...tap, at: now - TRAIL_LIFETIME_MS - 1 }], now, box)).toEqual([]);
+    // A swipe is a line from its start to its end with an arrow head at the end.
+    const swipe = buildTouchTrailShapes(
+      [{ id: "s1", kind: "swipe", actor: "agent", nx: 0.5, ny: 0.75, nx2: 0.5, ny2: 0.25, at: now }],
+      now,
+      box,
+    );
+    expect(swipe.map((shape: any) => shape.kind)).toEqual(["line", "circle", "polygon"]);
+    expect(swipe[0]).toMatchObject({ from: [200, 600], to: [200, 200] });
+    expect(swipe[2].points[0]).toEqual([200, 200]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// GUI local stream keepalive
+// ---------------------------------------------------------------------------
+
+describe("GUI local stream keepalive", () => {
+  it("sends viewerHeartbeat every 10 s while a Desktop-hosted device streams locally, and stops with the stream", async () => {
+    const req = createRequire(import.meta.url);
+    const { createStreamController } = req(path.join(GUI_DIR, "stream.js"));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const restoreTask = installTaskGlobal();
+    const flush = () => new Promise((resolve) => setImmediate(resolve));
+    let controller: any = null;
+    try {
+      const rpcCalls: Array<{ method: string; input: any }> = [];
+      let failNextHeartbeat = false;
+      const streams: Array<{ serial: string; opts: any; stopped: boolean }> = [];
+      const env = {
+        I18n: { T: (key: string) => key, Has: () => false },
+        System: { RandomId: () => "viewer", Now: () => Date.now() },
+        redraw: () => {},
+        rpc: async (method: string, input: any) => {
+          rpcCalls.push({ method, input });
+          if (method === "viewerHeartbeat" && failNextHeartbeat) {
+            failNextHeartbeat = false;
+            throw new Error("server busy");
+          }
+          return {};
+        },
+        Images: {
+          CreateSurface: () => ({ id: "surface" }),
+          UpdateEncodedAsync: async () => true,
+          UpdateRgba: () => true,
+          Release: () => {},
+        },
+        WebSocket: null,
+        Servers: null,
+        isLocalServer: () => false,
+        localAdb: {
+          isAvailable: () => true,
+          bridgeId: () => "bridge-here",
+          toolsVersion: () => 1,
+          refreshTools: async () => {},
+          startStream(serial: string, opts: any) {
+            const stream = { serial, opts, stopped: false };
+            streams.push(stream);
+            return {
+              stop() {
+                stream.stopped = true;
+              },
+            };
+          },
+          startCapture() {
+            throw new Error("startCapture is not expected while startStream works");
+          },
+        },
+      };
+      const entry: any = { sessionId: "local-heartbeat", uiVersion: 0 };
+      const device = {
+        id: "desktop-SER123456",
+        serial: SERIAL,
+        name: "Pixel 8",
+        state: "device",
+        source: "desktop",
+        key: { hostId: "bridge-here", serial: SERIAL },
+      };
+      controller = createStreamController(env, entry);
+      const heartbeats = () => rpcCalls.filter((call) => call.method === "viewerHeartbeat");
+
+      controller.sync({ run: true, device, settings: { fps: 15 } });
+      await flush();
+      expect(controller.status()).toMatchObject({ running: true, transport: "local" });
+      expect(entry.modeLabel).toBe("Local");
+      expect(streams).toHaveLength(1);
+      expect(streams[0]!.serial).toBe(SERIAL);
+      // Captured here: no viewer is opened on the server and nothing is polled from it.
+      expect(rpcCalls.map((call) => call.method)).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(9_900);
+      await flush();
+      expect(heartbeats()).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(100);
+      await flush();
+      expect(heartbeats()).toHaveLength(1);
+      const firstViewerId = controller.viewerId();
+      expect(firstViewerId).toMatch(/^viewer-\d+$/);
+      expect(heartbeats()[0]!.input).toEqual({ sessionID: "local-heartbeat", viewerId: firstViewerId });
+
+      // A failed heartbeat does not end the keepalive.
+      failNextHeartbeat = true;
+      await vi.advanceTimersByTimeAsync(10_000);
+      await flush();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await flush();
+      expect(heartbeats()).toHaveLength(3);
+      expect(failNextHeartbeat).toBe(false);
+      expect(rpcCalls.every((call) => call.method === "viewerHeartbeat")).toBe(true);
+
+      // Stopping the stream stops the heartbeat.
+      controller.sync({ run: false, device, settings: { fps: 15 } });
+      await flush();
+      expect(streams[0]!.stopped).toBe(true);
+      expect(controller.status()).toMatchObject({ running: false, transport: "idle" });
+      await vi.advanceTimersByTimeAsync(60_000);
+      await flush();
+      expect(heartbeats()).toHaveLength(3);
+
+      // A new run heartbeats again, for its own viewer id.
+      controller.sync({ run: true, device, settings: { fps: 15 } });
+      await flush();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await flush();
+      expect(heartbeats()).toHaveLength(4);
+      expect(controller.viewerId()).not.toBe(firstViewerId);
+      expect(heartbeats()[3]!.input).toEqual({ sessionID: "local-heartbeat", viewerId: controller.viewerId() });
+      controller.dispose();
+      controller = null;
+      await vi.advanceTimersByTimeAsync(30_000);
+      await flush();
+      expect(heartbeats()).toHaveLength(4);
+    } finally {
+      try {
+        controller?.dispose();
+      } catch {
+        // ignore
+      }
+      restoreTask();
+      vi.useRealTimers();
+    }
   });
 });
 

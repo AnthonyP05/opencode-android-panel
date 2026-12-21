@@ -482,6 +482,32 @@ describe("safety and session isolation", () => {
     expect(hasAdbCommand(env, "shell input tap 20 30")).toBe(true);
   });
 
+  it("protects the device when protectedModels is a single string instead of a list", async () => {
+    const { env, host } = await setupPlugin({ protectedModels: "Pixel 8" });
+    const sessionID = "protected-string-1";
+    const attach = await host.callTool("attach", { serial: SERIAL }, sessionID);
+    expect(attach.metadata.state.device).toMatchObject({ protected: true, agentPolicy: "protected" });
+    let tapErr: unknown;
+    try {
+      await host.callTool("tap", { x: 10, y: 20 }, sessionID);
+    } catch (err) {
+      tapErr = err;
+    }
+    expect(extractToolError(tapErr).metadata.code).toBe("DEVICE_PROTECTED");
+    let swipeErr: unknown;
+    try {
+      await host.callTool("swipe", { direction: "up", steps: 2 }, sessionID);
+    } catch (err) {
+      swipeErr = err;
+    }
+    expect(extractToolError(swipeErr).metadata.code).toBe("DEVICE_PROTECTED");
+    expect(hasAdbCommand(env, "shell input tap")).toBe(false);
+    expect(hasAdbCommand(env, "shell input swipe")).toBe(false);
+    // Reading the screen is still fine.
+    const shot = await host.callTool("screenshot", {}, sessionID);
+    expect(shot.content[1].type).toBe("file");
+  });
+
   it("propagates permission rejection without executing the action", async () => {
     const { env, host } = await setupPlugin();
     const sessionID = "permission-1";
@@ -645,6 +671,153 @@ describe("agent tool guards", () => {
       env.getLog().some((entry) => entry.tool === "emulator" && entry.args.includes("-avd")),
     ).toBe(false);
     expect((await host.callRpc("state", { sessionID })).attached).toBe(false);
+  });
+
+  it("moves the finger the same way for android_swipe with and without steps", async () => {
+    const { env, host } = await setupPlugin();
+    const sessionID = "swipe-steps-1";
+    await host.callTool("attach", { serial: SERIAL }, sessionID);
+    const swipesSince = (mark: number) =>
+      adbLog(env)
+        .slice(mark)
+        .map((line) => /shell input swipe (\d+) (\d+) (\d+) (\d+)/.exec(line))
+        .filter((m): m is RegExpExecArray => m !== null)
+        .map((m) => ({ x1: Number(m[1]), y1: Number(m[2]), x2: Number(m[3]), y2: Number(m[4]) }));
+
+    const cases: Array<{ direction: "up" | "down" | "left" | "right"; axis: "x" | "y"; sign: number }> = [
+      // "up": the finger goes up the screen (y shrinks), scrolling a list towards its end.
+      { direction: "up", axis: "y", sign: -1 },
+      { direction: "down", axis: "y", sign: 1 },
+      { direction: "left", axis: "x", sign: -1 },
+      { direction: "right", axis: "x", sign: 1 },
+    ];
+    for (const { direction, axis, sign } of cases) {
+      let mark = adbLog(env).length;
+      const single = await host.callTool("swipe", { direction }, sessionID);
+      const one = swipesSince(mark);
+      mark = adbLog(env).length;
+      const stepped = await host.callTool("swipe", { direction, steps: 2 }, sessionID);
+      const two = swipesSince(mark);
+
+      expect(one, `${direction} single`).toHaveLength(1);
+      expect(two, `${direction} ×2`).toHaveLength(2);
+      const delta = (s: { x1: number; y1: number; x2: number; y2: number }) =>
+        axis === "y" ? s.y2 - s.y1 : s.x2 - s.x1;
+      for (const s of [...one, ...two]) {
+        expect(Math.sign(delta(s)), `${direction}: ${JSON.stringify(s)}`).toBe(sign);
+      }
+      expect(single.metadata).toMatchObject({ action: "swipe", direction });
+      expect(stepped.metadata).toMatchObject({ direction });
+      expect(single.content[0].text).toContain(`finger moved ${direction}`);
+      expect(stepped.content[0].text).toContain(`finger moved ${direction}`);
+    }
+  });
+
+  it("refuses an android_avd name that disagrees with avdId and asks per action and AVD", async () => {
+    const { env, host } = await setupPlugin();
+    const sessionID = "avd-guard-1";
+    const listed = await host.callTool("devices", { refresh: true }, sessionID);
+    const avd = listed.metadata.avds.find((entry: any) => entry.name === "Pixel_8_API_35");
+    expect(avd).toMatchObject({ id: "server:host:avd:Pixel_8_API_35", state: "stopped" });
+
+    // name and avdId must name the same AVD: checked before any prompt or action.
+    const permissionsBefore = host.permissionCalls.length;
+    for (const input of [
+      { action: "start", name: "Other_AVD", avdId: avd.id },
+      { action: "delete", name: "Other_AVD", avdId: avd.id, confirm: true },
+      { action: "wipe", avdName: "Other_AVD", avdId: avd.id, confirm: true },
+    ]) {
+      let caught: unknown;
+      try {
+        await host.callTool("avd", input, sessionID);
+      } catch (err) {
+        caught = err;
+      }
+      const error = extractToolError(caught);
+      expect(error.metadata.code, JSON.stringify(input)).toBe("INVALID_ARGUMENT");
+      expect(error.message).toContain('avdId names the AVD "Pixel_8_API_35", but name is "Other_AVD"');
+    }
+    expect(host.permissionCalls.length).toBe(permissionsBefore);
+
+    // Each action asks for its own resource, so "always allow" for start never grants wipe or delete.
+    host.setPermission(async (input) => {
+      if (input.action === "android_lifecycle") throw new Error("User denied the AVD action");
+    });
+    const actions: Array<{ action: string; extra: Record<string, unknown> }> = [
+      { action: "start", extra: {} },
+      { action: "wipe", extra: { confirm: true } },
+      { action: "delete", extra: { confirm: true } },
+      { action: "snapshot_save", extra: { snapshot: "clean" } },
+    ];
+    for (const { action, extra } of actions) {
+      const before = host.permissionCalls.length;
+      let denied: unknown;
+      try {
+        // Named both ways at once (agreeing): still one AVD.
+        await host.callTool("avd", { action, name: "Pixel_8_API_35", avdId: avd.id, ...extra }, sessionID);
+      } catch (err) {
+        denied = err;
+      }
+      expect((denied as Error).message).toBe("User denied the AVD action");
+      const asked = host.permissionCalls.slice(before);
+      expect(asked).toHaveLength(1);
+      expect(asked[0]).toMatchObject({
+        action: "android_lifecycle",
+        resources: [`avd:${action}:Pixel_8_API_35`],
+        save: [`avd:${action}:Pixel_8_API_35`],
+        metadata: { tool: "android_avd", action, name: "Pixel_8_API_35", avdId: avd.id },
+      });
+    }
+    // Asked by avdId alone: the prompt still names the AVD.
+    const before = host.permissionCalls.length;
+    await host.callTool("avd", { action: "start", avdId: avd.id }, sessionID).catch(() => {});
+    expect(host.permissionCalls.slice(before)[0]).toMatchObject({ resources: ["avd:start:Pixel_8_API_35"] });
+
+    // Nothing ran: no emulator boot, no avdmanager delete.
+    expect(env.getLog().some((entry) => entry.tool === "emulator" && entry.args.includes("-avd"))).toBe(false);
+    expect(env.getLog().some((entry) => entry.tool === "avdmanager" && entry.args.includes("delete"))).toBe(false);
+  });
+
+  it("returns android_screenshot as a scaled JPEG for format: jpeg and maxWidth", async () => {
+    const { env, host } = await setupPlugin();
+    const sessionID = "screenshot-jpeg-1";
+    await host.callTool("attach", { serial: SERIAL }, sessionID);
+    const decode = (shot: any) => {
+      const url: string = shot.content[1].url ?? shot.content[1].uri ?? shot.content[1].data ?? "";
+      const comma = url.indexOf(",");
+      return Buffer.from(url.slice(comma + 1), "base64");
+    };
+
+    // format: "jpeg" alone: the full-size picture as JPEG.
+    const jpeg = await host.callTool("screenshot", { format: "jpeg", recordFilmstrip: false }, sessionID);
+    expect(jpeg.content[1]).toMatchObject({ type: "file", mime: "image/jpeg", name: "android-screen.jpg" });
+    expect(jpeg.content[1].uri).toMatch(/^data:image\/jpeg;base64,/);
+    expect(jpeg.metadata).toMatchObject({ mime: "image/jpeg", width: 108, height: 240, sourceWidth: 108, sourceHeight: 240 });
+    expect([...decode(jpeg).subarray(0, 2)]).toEqual([0xff, 0xd8]);
+
+    // format: "jpeg" + maxWidth: scaled (never below 64 px), with the factor to map positions back.
+    const small = await host.callTool("screenshot", { format: "jpeg", maxWidth: 54, recordFilmstrip: false }, sessionID);
+    expect(small.metadata).toMatchObject({ mime: "image/jpeg", width: 64, height: 142, sourceWidth: 108, sourceHeight: 240 });
+    expect(small.content[0].text).toContain("64x142 (scaled from 108x240");
+    expect([...decode(small).subarray(0, 2)]).toEqual([0xff, 0xd8]);
+    const ffmpegRuns = env.getLog().filter((entry) => entry.tool === "ffmpeg" && entry.args.includes("-frames:v"));
+    expect(ffmpegRuns.some((entry) => entry.args.join(" ").includes("scale=64:142"))).toBe(true);
+
+    // maxWidth alone keeps PNG; a maxWidth at or above the capture never upscales.
+    const png = await host.callTool("screenshot", { maxWidth: 80, recordFilmstrip: false }, sessionID);
+    expect(png.metadata).toMatchObject({ mime: "image/png", width: 80, sourceWidth: 108 });
+    expect(decode(png).subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
+    const same = await host.callTool("screenshot", { format: "png", maxWidth: 4000, recordFilmstrip: false }, sessionID);
+    expect(same.metadata).toMatchObject({ mime: "image/png", width: 108, height: 240 });
+
+    // Unknown formats are refused before capturing.
+    let caught: unknown;
+    try {
+      await host.callTool("screenshot", { format: "webp" }, sessionID);
+    } catch (err) {
+      caught = err;
+    }
+    expect(extractToolError(caught).metadata.code).toBe("INVALID_ARGUMENT");
   });
 
   it("rejects android_apk directories outside the workspace before any permission prompt", async () => {

@@ -460,8 +460,10 @@ describe("adb input actions", () => {
     await expect(setRotation(adb, SERIAL, { orientation: "portrait" })).resolves.toEqual({
       rotation: 0,
     });
+    // The device is at rotation 0: a direction turn steps from the rotation read
+    // fresh from the device, never from a stale remembered `currentRotation`.
     await expect(setRotation(adb, SERIAL, { direction: "right", currentRotation: 3 })).resolves.toEqual({
-      rotation: 0,
+      rotation: 1,
     });
     await expect(setRotation(adb, SERIAL, { orientation: "auto" })).resolves.toEqual({
       rotation: "auto",
@@ -630,6 +632,54 @@ describe("adb input actions", () => {
     const log = adbLog(env);
     expect(log.some((line) => /\bwm rotation\b/.test(line))).toBe(false);
     expect(log.some((line) => /fixed-to-user-rotation|fix-to-user-rotation/.test(line))).toBe(false);
+  });
+
+  it("steps a direction turn from the device's live rotation through every rotation source", async () => {
+    const { env, adb } = await setupEnv();
+    makeDevice(env);
+    const rotationReads = () =>
+      adbLog(env).filter(
+        (line) =>
+          line.includes("shell cmd display get-displays") ||
+          line.includes("shell dumpsys display") ||
+          line.includes("shell dumpsys window displays"),
+      );
+
+    // 1. `cmd display get-displays` (Android 13+): the device is turned by hand
+    //    to 3 behind the panel's back; the remembered 1 is ignored.
+    env.setState({ display: { rotation: 3 } });
+    await expect(setRotation(adb, SERIAL, { direction: "right", currentRotation: 1 })).resolves.toEqual({
+      rotation: 0,
+    });
+    expect(hasAdbCommand(env, "shell wm user-rotation lock 0")).toBe(true);
+    // One cheap command answered: no dumps were needed.
+    expect(rotationReads().every((line) => line.includes("get-displays"))).toBe(true);
+
+    // 2. No get-displays (Android 12): the DisplayInfo of display 0 in `dumpsys
+    //    display` (mOverrideDisplayInfo, not the natural mBaseDisplayInfo's 0).
+    env.setState({ getDisplaysUnsupported: true, display: { rotation: 1 } });
+    await expect(setRotation(adb, SERIAL, { direction: "right", currentRotation: 3 })).resolves.toEqual({
+      rotation: 2,
+    });
+    expect(hasAdbCommand(env, "shell dumpsys display")).toBe(true);
+
+    // 3. Neither answers: the line-leading `mRotation=` of display 0 in `dumpsys
+    //    window displays`, never the TaskSnapshot{… mRotation=0 …} decoy before it.
+    const displayDump = await adb.shell(SERIAL, ["dumpsys", "window", "displays"]);
+    expect(displayDump.stdout).toMatch(/TaskSnapshot\{[^\n]*mRotation=0[^\n]*\}/);
+    expect(displayDump.stdout.indexOf("mRotation=0")).toBeLessThan(displayDump.stdout.indexOf("      mRotation=2"));
+    env.setState({ dumpsys: { display: "DISPLAY MANAGER (dumpsys display)\n  (nothing)\n" } });
+    await expect(setRotation(adb, SERIAL, { direction: "left", currentRotation: 0 })).resolves.toEqual({
+      rotation: 1,
+    });
+    expect(hasAdbCommand(env, "shell dumpsys window displays")).toBe(true);
+
+    // 4. The device reports nothing at all: only then is `currentRotation` used.
+    env.setState({ dumpsys: { display: "nothing\n", window: "nothing\n" } });
+    await expect(setRotation(adb, SERIAL, { direction: "right", currentRotation: 2 })).resolves.toEqual({
+      rotation: 3,
+    });
+    await expect(setRotation(adb, SERIAL, { direction: "right" })).resolves.toEqual({ rotation: 1 });
   });
 
   it("captures PNG screenshots and strips warning noise", async () => {

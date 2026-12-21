@@ -20,11 +20,16 @@ import {
   parseActiveDisplayId,
   parseForeground,
   parseGetpropOutput,
+  parseDisplayRotation,
+  parseGetDisplays,
   parseKeyguard,
   parseRotation,
   parseScreenState,
+  parseUserRotation,
+  parseWindowRotation,
   parseWmDensity,
   parseWmSize,
+  probeDisplayQuick,
 } from "../src/core/adb/metadata.ts";
 import { discoverTools } from "../src/core/tool-discovery.ts";
 import { createFakeAndroidEnv, type FakeAndroidEnv } from "./helpers/fake-adb.ts";
@@ -149,7 +154,7 @@ describe("resolvePluginOptions", () => {
         jpegQuality: 5,
         maxFrameBytes: 262_144,
         localMaxFps: 20,
-        remoteMaxFps: 12,
+        remoteMaxFps: 20,
         idleFps: 1,
         captureIdleStopMs: 15_000,
         localWs: true,
@@ -268,7 +273,8 @@ describe("resolvePluginOptions", () => {
     expect(opts.sdkPath).toBeUndefined();
     expect(opts.emulatorPath).toBeUndefined();
     expect(opts.protectedSerials).toEqual(["SER123456", "emulator-5554"]);
-    expect(opts.protectedModels).toEqual([]);
+    // A single string is one pattern, not "no patterns": protection must never silently vanish.
+    expect(opts.protectedModels).toEqual(["Pixel 8"]);
     expect(opts.protectedAvds).toEqual(["Pixel_8_API_35"]);
     expect(opts.allowedSerials).toEqual(["SER123456"]);
     expect(opts.allowProtectedAgent).toBe(true);
@@ -285,6 +291,32 @@ describe("resolvePluginOptions", () => {
     expect(resolvePluginOptions({ stream: { mode: "screencap" } }).stream.mode).toBe("screencap");
     expect(resolvePluginOptions({ stream: { mode: "bogus" } }).stream.mode).toBe("auto");
     expect(resolvePluginOptions({ allowProtectedAgent: "true" }).allowProtectedAgent).toBe(false);
+  });
+
+  it("coerces a single-string protection/allow option to a one-pattern list for every list option", () => {
+    const opts = resolvePluginOptions({
+      protectedSerials: "  SER123456 ",
+      protectedModels: "Pixel 8",
+      protectedAvds: " Pixel_8_API_* ",
+      allowedSerials: "emulator-5554",
+    });
+    expect(opts.protectedSerials).toEqual(["SER123456"]);
+    expect(opts.protectedModels).toEqual(["Pixel 8"]);
+    expect(opts.protectedAvds).toEqual(["Pixel_8_API_*"]);
+    expect(opts.allowedSerials).toEqual(["emulator-5554"]);
+    // Blank strings and non-string scalars still mean "no patterns".
+    const blank = resolvePluginOptions({ protectedModels: "   ", protectedSerials: 42, protectedAvds: true });
+    expect(blank.protectedModels).toEqual([]);
+    expect(blank.protectedSerials).toEqual([]);
+    expect(blank.protectedAvds).toEqual([]);
+    // Arrays keep their old normalization.
+    expect(resolvePluginOptions({ protectedModels: [" Pixel 8 ", "", 3, "SM-G998B*"] }).protectedModels).toEqual([
+      "Pixel 8",
+      "SM-G998B*",
+    ]);
+    // Remote viewers get the same default frame rate as local ones, clamped at 24.
+    expect(resolvePluginOptions({}).stream.remoteMaxFps).toBe(20);
+    expect(resolvePluginOptions({ stream: { remoteMaxFps: 30 } }).stream.remoteMaxFps).toBe(24);
   });
 });
 
@@ -1036,6 +1068,145 @@ describe("metadata parsers", () => {
     expect(parseActiveDisplayId("")).toBeUndefined();
   });
 
+  it("reads the window manager's own line-leading mRotation, never a TaskSnapshot's mid-line one", () => {
+    // Real Android 14 layout: the recents thumbnail cache of display 0 comes
+    // BEFORE DisplayRotation, and its snapshot was taken in portrait (mRotation=0).
+    const dump = (rotation: number, frames = true) =>
+      [
+        "WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)",
+        "  Display: mDisplayId=0 rootTasks=2",
+        "    init=1080x2400 420dpi cur=2400x1080 app=2400x1017",
+        "    SnapshotCache",
+        "      Entry taskId=42",
+        "        snapshot=TaskSnapshot{ mId=1734567890123 mTopActivityComponent=com.example.recent/.RecentActivity " +
+          "mSnapshot=HardwareBuffer w=1080 h=2400 mOrientation=1 mRotation=0 mTaskSize=Point(1080, 2400) mIsTranslucent=false}",
+        ...(frames ? [`    DisplayFrames w=2400 h=1080 r=${rotation}`] : []),
+        "    DisplayRotation",
+        "      mCurrentAppOrientation=SCREEN_ORIENTATION_UNSPECIFIED",
+        `      mRotation=${rotation} mDeferredRotationPauseCount=0`,
+        "      mUserRotationMode=USER_ROTATION_LOCKED mUserRotation=ROTATION_0",
+      ].join("\n");
+    expect(parseWindowRotation(dump(1))).toBe(1);
+    expect(parseWindowRotation(dump(3))).toBe(3);
+    expect(parseWindowRotation(dump(2), 0)).toBe(2);
+
+    // Only the decoy and an enum-form user preference: nothing trustworthy, except DisplayFrames.
+    const decoyOnly = dump(1).split("\n").filter((line) => !/^\s*mRotation=/.test(line)).join("\n");
+    expect(parseWindowRotation(decoyOnly)).toBe(1); // from `DisplayFrames … r=1`
+    const decoyNoFrames = dump(1, false).split("\n").filter((line) => !/^\s*mRotation=/.test(line)).join("\n");
+    expect(parseWindowRotation(decoyNoFrames)).toBeUndefined();
+    expect(parseWindowRotation("  mUserRotation=ROTATION_90\n")).toBeUndefined();
+
+    // Multi-display dump, newest display first: display 0's own block decides.
+    const multi = [
+      "  Display: mDisplayId=2 rootTasks=1",
+      "    DisplayRotation",
+      "      mRotation=0 mDeferredRotationPauseCount=0",
+      "  Display: mDisplayId=0 rootTasks=2",
+      "        snapshot=TaskSnapshot{ mId=7 mRotation=1 }",
+      "    DisplayRotation",
+      "      mRotation=3 mDeferredRotationPauseCount=0",
+    ].join("\n");
+    expect(parseWindowRotation(multi)).toBe(3);
+    expect(parseWindowRotation(multi, 2)).toBe(0);
+    expect(parseWindowRotation(multi, 5)).toBeUndefined();
+
+    // Old releases: one global `mRotation=N mAltOrientation=…` line, no display blocks.
+    expect(parseWindowRotation("WINDOW MANAGER POLICY STATE\n  mRotation=2 mAltOrientation=false\n")).toBe(2);
+    expect(parseWindowRotation("")).toBeUndefined();
+
+    // The legacy all-purpose parser would have been fooled by the decoy.
+    expect(parseRotation("", decoyNoFrames)).toBe(0);
+  });
+
+  it("reads display 0's current rotation from dumpsys display, skipping the natural mBaseDisplayInfo", () => {
+    const info = (name: string, id: number, rotation: number, real: string) =>
+      `DisplayInfo{"${name}", displayId ${id}, displayGroupId 0, FLAG_SECURE, real ${real}, ` +
+      `rotation ${rotation}, state ON, committedState ON, type INTERNAL, uniqueId "local:4619827259835644672", ` +
+      `app ${real}, density 420 (420.0 x 420.0) dpi, layerStack ${id}}`;
+    const dump = [
+      "DISPLAY MANAGER (dumpsys display)",
+      "Logical Displays: size=2",
+      "  Display 0:",
+      `    mBaseDisplayInfo=${info("Built-in Screen", 0, 0, "1080 x 2400")}`,
+      `    mOverrideDisplayInfo=${info("Built-in Screen", 0, 3, "2400 x 1080")}`,
+      "  Display 4:",
+      // An app-created display whose name imitates the fields of another display.
+      `    mOverrideDisplayInfo=${info("rec, displayId 0, rotation 1", 4, 2, "720 x 1280")}`,
+    ].join("\n");
+    expect(parseDisplayRotation(dump)).toBe(3);
+    // Without the override line, the (non-base) DisplayInfo of display 0 decides; the base line never does.
+    expect(parseDisplayRotation(dump.split("\n").filter((l) => !l.includes("mOverrideDisplayInfo")).join("\n"))).toBeUndefined();
+    // Releases that predate DisplayInfo in the dump.
+    expect(parseDisplayRotation("  mCurrentOrientation=1\n")).toBe(1);
+    expect(parseDisplayRotation("  SurfaceOrientation: 2\n")).toBe(2);
+    expect(parseDisplayRotation("")).toBeUndefined();
+
+    expect(parseUserRotation("lock 1\n")).toEqual({ locked: true, rotation: 1 });
+    expect(parseUserRotation("free\n")).toEqual({ locked: false });
+    expect(parseUserRotation("Rotation: 3\n")).toEqual({ rotation: 3 });
+    expect(parseUserRotation("Unknown command: user-rotation\n")).toBeUndefined();
+  });
+
+  it("parses `cmd display get-displays`, picking the lit local panel and reading fields from the line end", () => {
+    const line = (
+      id: number,
+      opts: { name?: string; real: string; rotation: number; state: string; type?: string; uniqueId: string },
+    ) =>
+      `  Display id ${id}: DisplayInfo{"${opts.name ?? "Built-in Screen"}", displayId ${id}, displayGroupId 0, ` +
+      `FLAG_SECURE, FLAG_SUPPORTS_PROTECTED_BUFFERS, FLAG_TRUSTED, real ${opts.real}, largest app 2400 x 2337, ` +
+      `smallest app 1080 x 1017, appVsyncOff 7500000, presDeadline 11666666, mode 1, defaultMode 1, ` +
+      `modes [{id=1, width=1080, height=2400, fps=60.000004}], rotation ${opts.rotation}, state ${opts.state}, ` +
+      `committedState ${opts.state}, type ${opts.type ?? "INTERNAL"}, uniqueId "${opts.uniqueId}", app ${opts.real}, ` +
+      `density 420 (420.0 x 420.0) dpi, layerStack ${id}, colorMode 0, installOrientation ORIENTATION_0}`;
+
+    const phone = ["Displays:", line(0, { real: "2400 x 1080", rotation: 1, state: "ON", uniqueId: "local:4619827259835644672" })].join("\n");
+    expect(parseGetDisplays(phone)).toEqual({
+      displayId: "4619827259835644672",
+      width: 2400,
+      height: 1080,
+      rotation: 1,
+      screenOn: true,
+      screenState: "on",
+    });
+
+    // Flip phone with the main display off: the lit cover panel is what the user sees.
+    const flip = [
+      "Displays:",
+      line(0, { real: "1080 x 2640", rotation: 0, state: "OFF", uniqueId: "local:4619827259835644672" }),
+      line(1, { name: "Cover Screen", real: "720 x 748", rotation: 0, state: "ON", uniqueId: "local:4619827551948147201" }),
+    ].join("\n");
+    expect(parseGetDisplays(flip)).toMatchObject({ displayId: "4619827551948147201", width: 720, height: 748, screenOn: true });
+    expect(parseGetDisplays(flip, 0)).toMatchObject({ displayId: "4619827259835644672", screenOn: false, screenState: "off" });
+
+    // A lit virtual display (with a name imitating other fields) is never "the screen".
+    const virtual = [
+      "Displays:",
+      line(0, { real: "1080 x 2400", rotation: 0, state: "DOZE", uniqueId: "local:4619827259835644672" }),
+      line(3, {
+        name: "rec, rotation 3, real 1 x 1, state OFF",
+        real: "720 x 1280",
+        rotation: 2,
+        state: "ON",
+        type: "VIRTUAL",
+        uniqueId: "virtual:com.example.rec,10023,rec,0",
+      }),
+    ].join("\n");
+    expect(parseGetDisplays(virtual)).toEqual({
+      displayId: "4619827259835644672",
+      width: 1080,
+      height: 2400,
+      rotation: 0,
+      screenOn: false,
+      screenState: "doze",
+    });
+    expect(parseGetDisplays(virtual, 3)).toEqual({ width: 720, height: 1280, rotation: 2, screenOn: true, screenState: "on" });
+    expect(parseGetDisplays(virtual, 7)).toBeNull();
+
+    expect(parseGetDisplays("Unknown command: get-displays\n")).toBeNull();
+    expect(parseGetDisplays("")).toBeNull();
+  });
+
   it("computes device display with rotation swap, overrides and scale", () => {
     const portrait = computeDeviceDisplay(
       { physicalWidth: 1080, physicalHeight: 2400 },
@@ -1400,6 +1571,120 @@ describe("fetchDeviceMetadata", () => {
     expect(meta.sdkInt).toBe(35);
     expect(meta.display.width).toBe(1080);
     expect(meta.display.height).toBe(2400);
+  });
+
+  it("takes rotation and the active panel from get-displays, then dumpsys display, then the window dump", async () => {
+    const env = await createFakeAndroidEnv();
+    envs.push(env);
+    env.setState({
+      devices: [{ serial: "SER123456", kind: "physical", state: "device", model: "Pixel 8", sdkInt: 35 }],
+      display: { physicalWidth: 1080, physicalHeight: 2400, physicalDensity: 420, rotation: 1 },
+    });
+    const adb = new AdbClient(env.adbPath);
+
+    // The fake answers like a real device: the window dump carries the recents decoy.
+    const windows = await adb.shell("SER123456", ["dumpsys", "window", "windows"]);
+    expect(windows.stdout).toMatch(/TaskSnapshot\{[^\n]*mRotation=0/);
+    const displays = await adb.shell("SER123456", ["cmd", "display", "get-displays"]);
+    expect(displays.stdout).toContain('Display id 0: DisplayInfo{"Built-in Screen", displayId 0');
+    expect(displays.stdout).toContain("real 2400 x 1080");
+    expect(displays.stdout).toContain("rotation 1, state ON");
+    expect(displays.stdout).toContain('uniqueId "local:4619827259835644672"');
+
+    // 1. get-displays (Android 13+).
+    const meta = await fetchDeviceMetadata(adb, "SER123456");
+    expect(meta.display).toMatchObject({ width: 2400, height: 1080, rotation: 1, orientation: "landscape" });
+    expect(meta.activeDisplayId).toBe("4619827259835644672");
+
+    // 2. Without get-displays: display 0's mOverrideDisplayInfo (the base line says 0).
+    env.setState({ getDisplaysUnsupported: true, display: { rotation: 3 } });
+    const legacy = await fetchDeviceMetadata(adb, "SER123456");
+    expect(legacy.display).toMatchObject({ width: 2400, height: 1080, rotation: 3, orientation: "landscape" });
+    expect(legacy.activeDisplayId).toBe("4619827259835644672");
+
+    // 3. Neither display source: the window manager's own mRotation, not the snapshot's 0.
+    env.setState({ dumpsys: { display: "DISPLAY MANAGER (dumpsys display)\n" }, display: { rotation: 1 } });
+    const fromWindow = await fetchDeviceMetadata(adb, "SER123456");
+    expect(fromWindow.display).toMatchObject({ width: 2400, height: 1080, rotation: 1 });
+    expect(fromWindow.activeDisplayId).toBeUndefined();
+  });
+
+  it("follows a fold: the lit panel's id and size from get-displays, also via probeDisplayQuick", async () => {
+    const env = await createFakeAndroidEnv();
+    envs.push(env);
+    const cover = "4619827259835644672";
+    const inner = "4619827551948147201";
+    env.setState({
+      devices: [
+        {
+          serial: "SER123456",
+          kind: "physical",
+          state: "device",
+          model: "Fold Test",
+          sdkInt: 34,
+          // Folded: the cover panel backs logical display 0; the inner panel is off.
+          displays: [
+            { id: 0, physicalId: cover, width: 1080, height: 2092, rotation: 0, state: "ON" },
+            { id: 2, physicalId: inner, width: 1840, height: 2208, rotation: 0, state: "OFF" },
+          ],
+        },
+      ],
+    });
+    const adb = new AdbClient(env.adbPath);
+
+    expect(await probeDisplayQuick(env.adbPath, "SER123456", { keyguard: false })).toEqual({
+      displayId: cover,
+      width: 1080,
+      height: 2092,
+      rotation: 0,
+      screenOn: true,
+      screenState: "on",
+    });
+    expect((await fetchDeviceMetadata(adb, "SER123456")).activeDisplayId).toBe(cover);
+
+    // Unfold and turn sideways: the inner panel is lit, the cover goes dark.
+    env.setState({
+      devices: [
+        {
+          serial: "SER123456",
+          kind: "physical",
+          state: "device",
+          model: "Fold Test",
+          sdkInt: 34,
+          displays: [
+            { id: 0, physicalId: cover, width: 1080, height: 2092, rotation: 0, state: "OFF" },
+            { id: 2, physicalId: inner, width: 1840, height: 2208, rotation: 1, state: "ON" },
+          ],
+        },
+      ],
+    });
+    const before = env.getLog().length;
+    const unfolded = await probeDisplayQuick(adb, "SER123456", { keyguard: false });
+    expect(unfolded).toEqual({
+      displayId: inner,
+      width: 2208,
+      height: 1840,
+      rotation: 1,
+      screenOn: true,
+      screenState: "on",
+    });
+    // One cheap command per probe, no dumps.
+    const probeRuns = env.getLog().slice(before).filter((entry) => entry.tool === "adb");
+    expect(probeRuns.map((entry) => entry.args.join(" "))).toEqual(["-s SER123456 shell cmd display get-displays"]);
+    expect((await fetchDeviceMetadata(adb, "SER123456")).activeDisplayId).toBe(inner);
+    // Asking for logical display 0 reports display 0 even while another one is lit.
+    expect(await probeDisplayQuick(adb, "SER123456", { keyguard: false, logicalDisplayId: 0 })).toMatchObject({
+      displayId: cover,
+      screenOn: false,
+    });
+
+    // Before Android 13 the probe resolves to null (callers fall back to dumpsys display) and never rejects.
+    env.setState({ getDisplaysUnsupported: true });
+    await expect(probeDisplayQuick(adb, "SER123456", { keyguard: false })).resolves.toBeNull();
+    await expect(probeDisplayQuick(env.adbPath, "MISSING123")).resolves.toBeNull();
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(probeDisplayQuick(adb, "SER123456", { signal: aborted.signal })).resolves.toBeNull();
   });
 
   it("surfaces mapped adb errors for unauthorized and missing devices", async () => {

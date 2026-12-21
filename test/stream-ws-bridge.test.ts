@@ -21,7 +21,12 @@ import {
   parsePngScreencap,
   transcodePngToJpeg,
 } from "../src/stream/screencap-source.ts";
-import type { SourceFrame } from "../src/stream/screenrecord-source.ts";
+import {
+  ScreenrecordSource,
+  resetScreenrecordCapabilityCache,
+  type FrameSourceErrorMeta,
+  type SourceFrame,
+} from "../src/stream/screenrecord-source.ts";
 import {
   BRIDGE_BLOB_CHUNK_MAX_BYTES,
   BRIDGE_BLOB_TTL_MS,
@@ -139,6 +144,41 @@ describe("ffmpeg argument builders", () => {
       "scale=540:-2:flags=fast_bilinear",
     );
     expect(fallback[fallback.indexOf("-q:v") + 1]).toBe("5");
+  });
+
+  it("pins every H.264 -> MJPEG stage that can hold a frame back (zero-lag arguments)", () => {
+    const args = buildH264ToMjpegArgs({ fps: 20, width: 540, quality: 5 });
+    const input = args.indexOf("-i");
+    const encoder = args.indexOf("mjpeg");
+    expect(input).toBeGreaterThan(0);
+    expect(args[encoder - 1]).toBe("-c:v");
+    const threads = args.flatMap((arg, i) => (arg === "-threads" ? [i] : []));
+    // Decoder threads before -i (frame threading buffers 6-16 frames before frame 0) ...
+    expect(threads.some((i) => i < input && args[i + 1] === "1")).toBe(true);
+    // ... and encoder threads AFTER -c:v mjpeg (the frame-threaded encoder keeps the newest frame).
+    expect(threads.some((i) => i > encoder && args[i + 1] === "1")).toBe(true);
+    expect(threads).toHaveLength(2);
+    // Probing must not wait for more than the first tiny IDR of a flat/dark screen.
+    expect(args[args.indexOf("-probesize") + 1]).toBe("32");
+    expect(args.indexOf("-probesize")).toBeLessThan(input);
+    expect(args[args.indexOf("-analyzeduration") + 1]).toBe("0");
+    expect(args[args.indexOf("-flags") + 1]).toBe("low_delay");
+    expect(args.indexOf("-flags")).toBeLessThan(input);
+    expect(args[args.indexOf("-flush_packets") + 1]).toBe("1");
+    expect(args.indexOf("-flush_packets")).toBeGreaterThan(encoder);
+    // Nothing that buffers on a static screen or drops the probed SPS/PPS/IDR.
+    expect(args.join(" ")).not.toMatch(/nobuffer|fps=|-r\b|-vsync|-fps_mode/);
+
+    // The letterbox crop runs before scaling, still in one filter.
+    const cropped = buildH264ToMjpegArgs({ fps: 20, width: 540, quality: 5, crop: { width: 528, height: 1174, x: 2, y: 9 } });
+    expect(cropped[cropped.indexOf("-vf") + 1]).toBe("crop=528:1174:2:9,scale=540:-2:flags=fast_bilinear");
+    const badCrop = buildH264ToMjpegArgs({ fps: 20, width: 540, quality: 5, crop: { width: 1, height: 1174, x: 0, y: 0 } });
+    expect(badCrop[badCrop.indexOf("-vf") + 1]).toBe("scale=540:-2:flags=fast_bilinear");
+
+    // The raw screencap encoder is single-threaded too (one poll interval of lag otherwise).
+    const raw = buildRawRgbaToMjpegArgs({ inWidth: 1080, inHeight: 2400, outWidth: 540, quality: 5 });
+    expect(raw[raw.indexOf("-threads") + 1]).toBe("1");
+    expect(raw.indexOf("-threads")).toBeGreaterThan(raw.indexOf("mjpeg"));
   });
 
   it("builds raw RGBA -> MJPEG arguments preserving exact input dimensions", () => {
@@ -655,9 +695,21 @@ describe("FrameHub", () => {
     envs.push(env);
     const serial = "emulator-5554";
     const displayId = "4630946379103915412";
+    const strayFile = path.join(process.cwd(), displayId);
+    const strayBefore = await fs.stat(strayFile).then(() => true, () => false);
     env.setState({
-      devices: [{ serial, kind: "emulator", state: "device", model: "Fold Test" }],
+      devices: [
+        {
+          serial,
+          kind: "emulator",
+          state: "device",
+          model: "Fold Test",
+          displays: [{ id: 0, physicalId: displayId, width: 1080, height: 2520, state: "ON" }],
+        },
+      ],
       display: { physicalWidth: 1080, physicalHeight: 2520, physicalDensity: 420, rotation: 0 },
+      // Frames only come out of ffmpeg for H.264 pictures screenrecord really sent.
+      ffmpegFramesFromInput: true,
     });
     const options = resolvePluginOptions({
       stream: { mode: "auto", width: 540, jpegQuality: 5, localMaxFps: 20, idleFps: 1 },
@@ -675,13 +727,216 @@ describe("FrameHub", () => {
 
     const first = await hub.pollFrame({ viewerId: "viewer-1", waitMs: 5000 });
     expect(first.frame).toBeDefined();
+    // The first frame is screenrecord's own: the display id worked on the first try.
+    await waitFor(() => hub.getLatestFrame()?.backend === "screenrecord", 5000);
+    expect(hub.getState()).toMatchObject({ backend: "screenrecord", active: true });
+    expect(hub.getState().lastError).toBeUndefined();
+
     const srCalls = env
       .getLog()
-      .filter((entry) => entry.tool === "adb" && entry.args.includes("screenrecord"))
+      .filter((entry) => entry.tool === "adb" && entry.args.includes("screenrecord") && !entry.args.includes("--help"))
       .map((entry) => entry.args);
     expect(srCalls.length).toBeGreaterThan(0);
-    expect(srCalls.some((args) => args.includes("--display-id") && args.includes(displayId))).toBe(true);
+    for (const args of srCalls) {
+      // `--display-id <id>` as an option with its value, never a positional output path,
+      // and no retry without it.
+      const at = args.indexOf("--display-id");
+      expect(at, args.join(" ")).toBeGreaterThan(args.indexOf("screenrecord"));
+      expect(args[at + 1]).toBe(displayId);
+      // Unlimited recording (the device's --help documents `--time-limit 0`), streamed to stdout.
+      expect(args[args.indexOf("--time-limit") + 1]).toBe("0");
+      expect(args[args.length - 1]).toBe("-");
+    }
+    // The --time-limit 0 capability was learned from `screenrecord --help` once.
+    expect(
+      env.getLog().filter((entry) => entry.tool === "adb" && entry.args.includes("--help")).length,
+    ).toBeLessThanOrEqual(1);
 
+    await hub.stop();
+    // A misparsed `--display-id` used to write a 48-byte file named after the id into the repo root.
+    if (!strayBefore) await expect(fs.stat(strayFile)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("keeps --display-id for a stale panel and drops it once only for builds without the option", async () => {
+    const env = await createFakeAndroidEnv();
+    envs.push(env);
+    const serial = "SER123456";
+    const panel = "4619827551948147201";
+    env.setState({
+      devices: [
+        {
+          serial,
+          kind: "physical",
+          state: "device",
+          model: "Fold Test",
+          displays: [{ id: 0, physicalId: panel, width: 1080, height: 2400, state: "ON" }],
+        },
+      ],
+      display: { physicalWidth: 1080, physicalHeight: 2400, physicalDensity: 420, rotation: 0 },
+      ffmpegFramesFromInput: true,
+    });
+    const srArgs = () =>
+      env
+        .getLog()
+        .filter((entry) => entry.tool === "adb" && entry.args.includes("screenrecord") && !entry.args.includes("--help"))
+        .map((entry) => entry.args);
+
+    // A stale id (the device folded to another panel): reported as displayLost and
+    // retried with the SAME id; never silently recording whatever panel is default.
+    resetScreenrecordCapabilityCache(serial);
+    const stale = new ScreenrecordSource({
+      adbPath: env.adbPath,
+      serial,
+      ffmpegPath: env.ffmpegPath,
+      width: 540,
+      height: 1200,
+      displayId: "4619827259835644672",
+      restartDelayMs: 20,
+    });
+    const staleErrors: Array<{ err: Error; meta?: FrameSourceErrorMeta }> = [];
+    const staleFrames: SourceFrame[] = [];
+    try {
+      await stale.start(
+        (frame) => staleFrames.push(frame),
+        (err, meta) => staleErrors.push({ err, meta }),
+      );
+      await waitFor(() => staleErrors.length > 0, 8000);
+      // Let the source retry at least once more.
+      await waitFor(() => srArgs().length >= 2, 8000);
+    } finally {
+      await stale.stop();
+    }
+    expect(staleErrors[0]!.meta).toMatchObject({ displayLost: true });
+    expect(staleFrames).toHaveLength(0);
+    expect(srArgs().every((args) => args[args.indexOf("--display-id") + 1] === "4619827259835644672")).toBe(true);
+
+    // A build before Android 10 ("unknown option -- display-id"): one retry without it, then video.
+    env.setState({ screenrecordNoDisplayId: true });
+    const before = srArgs().length;
+    const old = new ScreenrecordSource({
+      adbPath: env.adbPath,
+      serial,
+      ffmpegPath: env.ffmpegPath,
+      width: 540,
+      height: 1200,
+      displayId: panel,
+      restartDelayMs: 20,
+    });
+    const oldFrames: SourceFrame[] = [];
+    const oldErrors: Error[] = [];
+    try {
+      await old.start(
+        (frame) => oldFrames.push(frame),
+        (err) => oldErrors.push(err),
+      );
+      await waitFor(() => oldFrames.length > 0, 8000);
+    } finally {
+      await old.stop();
+    }
+    const attempts = srArgs().slice(before);
+    expect(attempts[0]).toContain("--display-id");
+    expect(attempts.slice(1).every((args) => !args.includes("--display-id"))).toBe(true);
+    expect(attempts.length).toBeGreaterThanOrEqual(2);
+    expect(oldErrors).toEqual([]);
+    expect(old.health()).toMatchObject({ alive: false });
+    expect(old.health().pictures).toBeGreaterThan(0);
+  });
+
+  it("never demotes a quiet-but-healthy screenrecord on a static screen: poster first, live frames when it changes", async () => {
+    const env = await createFakeAndroidEnv();
+    envs.push(env);
+    const serial = "SER123456";
+    env.setState({
+      devices: [{ serial, kind: "physical", state: "device", model: "Static Screen" }],
+      display: { physicalWidth: 1080, physicalHeight: 2400, physicalDensity: 420, rotation: 0 },
+      // Codec configuration, then nothing: the encoder waits for the screen to change.
+      screenrecordFrames: 0,
+      ffmpegFramesFromInput: true,
+      pngWidth: 64,
+      pngHeight: 142,
+    });
+    const options = resolvePluginOptions({
+      stream: { mode: "auto", width: 540, jpegQuality: 5, localMaxFps: 20, idleFps: 1 },
+    });
+    const hub = new FrameHub({
+      deviceId: `server:host:${serial}`,
+      serial,
+      adbPath: env.adbPath,
+      ffmpegPath: env.ffmpegPath,
+      getDisplay: () => ({ width: 1080, height: 2400, rotation: 0 }),
+      checkScreenState: async () => ({ screenOn: true, screenLocked: false }),
+      options,
+    });
+    hubs.push(hub);
+
+    // The poster frame (one screencap -p) is on screen well inside a second or two.
+    const startedAt = Date.now();
+    const first = await hub.pollFrame({ viewerId: "viewer-1", waitMs: 4000 });
+    expect(first.frame).toMatchObject({ mime: "image/jpeg", backend: "screencap-ffmpeg" });
+    expect(Date.now() - startedAt).toBeLessThan(3000);
+    expect(hub.getState().backend).toBe("screenrecord");
+
+    // Past the 5 s first-frame check: still screenrecord, no screencap tier was started.
+    await new Promise((resolve) => setTimeout(resolve, 5800));
+    expect(hub.getState()).toMatchObject({ backend: "screenrecord", active: true });
+    expect(hub.getState().lastError).toBeUndefined();
+    const adbRuns = () => env.getLog().filter((entry) => entry.tool === "adb").map((entry) => entry.args);
+    // Raw screencap (no -p) is only ever run by the screencap-raw tier.
+    expect(adbRuns().some((args) => args.includes("screencap") && !args.includes("-p"))).toBe(false);
+    const recordings = adbRuns().filter((args) => args.includes("screenrecord") && !args.includes("--help"));
+    expect(recordings).toHaveLength(1);
+
+    // The screen changes: the same recording delivers live frames, without a restart.
+    env.setState({ screenrecordFrames: null });
+    await waitFor(() => hub.getLatestFrame()?.backend === "screenrecord", 5000);
+    expect(adbRuns().filter((args) => args.includes("screenrecord") && !args.includes("--help"))).toHaveLength(1);
+    await hub.stop();
+  });
+
+  it("falls back from a silent screenrecord only temporarily and returns to it once it works", async () => {
+    const env = await createFakeAndroidEnv();
+    envs.push(env);
+    const serial = "SER123456";
+    env.setState({
+      devices: [{ serial, kind: "physical", state: "device", model: "Silent Encoder" }],
+      display: { physicalWidth: 1080, physicalHeight: 2400, physicalDensity: 420, rotation: 0 },
+      // Alive but not one byte of video: the recording never started.
+      screenrecordSilent: true,
+      ffmpegFramesFromInput: true,
+      pngWidth: 64,
+      pngHeight: 142,
+    });
+    const options = resolvePluginOptions({
+      stream: { mode: "auto", width: 540, jpegQuality: 5, localMaxFps: 20, idleFps: 1 },
+    });
+    const hub = new FrameHub({
+      deviceId: `server:host:${serial}`,
+      serial,
+      adbPath: env.adbPath,
+      ffmpegPath: env.ffmpegPath,
+      getDisplay: () => ({ width: 1080, height: 2400, rotation: 0 }),
+      checkScreenState: async () => ({ screenOn: true, screenLocked: false }),
+      options,
+    });
+    hubs.push(hub);
+
+    const first = await hub.pollFrame({ viewerId: "viewer-1", waitMs: 4000 });
+    expect(first.frame).toMatchObject({ backend: "screencap-ffmpeg" });
+    // After the 5 s check the dead recording gives way to a screencap tier ...
+    await waitFor(() => hub.getState().backend === "screencap-ffmpeg" && hub.getState().active, 12_000);
+
+    // ... but not for good: once screenrecord works again it takes over (make-before-break).
+    env.setState({ screenrecordSilent: false });
+    hub.notifyDisplayChanged();
+    await waitFor(() => hub.getState().backend === "screenrecord", 12_000);
+    const recordings = env
+      .getLog()
+      .filter((entry) => entry.tool === "adb" && entry.args.includes("screenrecord") && !entry.args.includes("--help"));
+    expect(recordings.length).toBeGreaterThanOrEqual(2);
+    // Keep the viewer alive and check frames keep flowing from screenrecord.
+    const latest = hub.getLatestFrame()!;
+    const next = await hub.pollFrame({ viewerId: "viewer-1", cursor: latest.seq - 1, waitMs: 2000 });
+    expect(next.stream.backend).toBe("screenrecord");
     await hub.stop();
   });
 
@@ -694,6 +949,7 @@ describe("FrameHub", () => {
       display: { physicalWidth: 1080, physicalHeight: 2400, physicalDensity: 420, rotation: 0 },
       screenrecordFrames: 0,
       screenrecordDelayMs: 6000,
+      ffmpegFramesFromInput: true,
       pngWidth: 64,
       pngHeight: 142,
     });
@@ -717,6 +973,8 @@ describe("FrameHub", () => {
     const first = await hub.pollFrame({ viewerId: "viewer-1", waitMs: 3500 });
     expect(first.frame).toBeDefined();
     expect(first.frame!.mime).toBe("image/jpeg");
+    // The poster came from one PNG screencap, not from screenrecord (which sent nothing yet).
+    expect(first.frame!.backend).toBe("screencap-ffmpeg");
     const bytes = Buffer.from(first.frame!.dataBase64, "base64");
     expect([bytes[0], bytes[1]]).toEqual([0xff, 0xd8]);
 

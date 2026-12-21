@@ -14,6 +14,41 @@ export interface FakeDisplayState {
   physicalDensity: number;
   overrideDensity?: number | null;
   rotation?: number;
+  /** SurfaceFlinger ID of the panel (`uniqueId "local:<id>"`); a realistic default when unset. */
+  physicalDisplayId?: string | null;
+}
+
+/**
+ * One logical display listed by `cmd display get-displays` / `dumpsys display`.
+ * `width`/`height` are the panel's natural (rotation 0) size.
+ */
+export interface FakeListedDisplay {
+  id?: number;
+  /** null: no local panel (virtual/overlay display). */
+  physicalId?: string | null;
+  name?: string;
+  type?: "INTERNAL" | "EXTERNAL" | "VIRTUAL" | "OVERLAY" | "WIFI" | string;
+  width?: number;
+  height?: number;
+  density?: number;
+  rotation?: number;
+  state?: "ON" | "OFF" | "DOZE" | "DOZE_SUSPEND" | string;
+}
+
+/** Fake `screenrecord` streaming behaviour (device fields win over state fields). */
+export interface FakeScreenrecordOptions {
+  /** Silence before the first bytes. */
+  screenrecordDelayMs?: number | null;
+  /** Coded pictures sent before going quiet (0: codec configuration only); null: forever. */
+  screenrecordFrames?: number | null;
+  /** Send no bytes at all but stay alive. */
+  screenrecordSilent?: boolean | null;
+  /** Interval between pictures (default 100 ms). */
+  screenrecordIntervalMs?: number | null;
+  /** `screenrecord --help`: "unlimited" (default, documents `--time-limit 0`), "limited" or "binary". */
+  screenrecordHelp?: "unlimited" | "limited" | "binary" | null;
+  /** A build before Android 10: `--display-id` is an unknown option. */
+  screenrecordNoDisplayId?: boolean | null;
 }
 
 export interface FakeBatteryState {
@@ -29,8 +64,13 @@ export interface FakeForegroundState {
   component?: string;
 }
 
-export interface FakeDeviceState {
+export interface FakeDeviceState extends FakeScreenrecordOptions {
   serial: string;
+  /** Replaces the default single built-in display in `cmd display get-displays` / `dumpsys display`. */
+  displays?: FakeListedDisplay[];
+  physicalDisplayId?: string | null;
+  /** `cmd display get-displays` is missing (Android 12 and older). */
+  getDisplaysUnsupported?: boolean | null;
   state?: string;
   kind?: "physical" | "emulator";
   type?: "physical" | "emulator" | string;
@@ -149,8 +189,12 @@ export interface FakeApkOptions extends FakeApkInfo {
   sizeBytes?: number;
 }
 
-export interface FakeAndroidState {
+export interface FakeAndroidState extends FakeScreenrecordOptions {
   devices: FakeDeviceState[];
+  displays?: FakeListedDisplay[];
+  getDisplaysUnsupported?: boolean | null;
+  /** Fake ffmpeg emits one JPEG per H.264 picture on stdin (nothing for config/AUD only) instead of on a timer. */
+  ffmpegFramesFromInput?: boolean | null;
   avds: FakeAvdState[];
   display: FakeDisplayState;
   battery: FakeBatteryState;
@@ -594,6 +638,7 @@ function mergeDisplay(base, over) {
   const overrideHeight = pick("overrideHeight", null);
   const overrideDensity = pick("overrideDensity", null);
   const rotation = pick("rotation", 0);
+  const physicalDisplayId = pick("physicalDisplayId", null);
   return {
     physicalWidth: Number(physicalWidth) || 1080,
     physicalHeight: Number(physicalHeight) || 2400,
@@ -602,7 +647,110 @@ function mergeDisplay(base, over) {
     overrideHeight: overrideHeight == null ? null : Number(overrideHeight),
     overrideDensity: overrideDensity == null ? null : Number(overrideDensity),
     rotation: Number(rotation) || 0,
+    physicalDisplayId: physicalDisplayId == null ? null : String(physicalDisplayId),
   };
+}
+
+/** SurfaceFlinger ID of the built-in panel when a test names none. */
+const DEFAULT_PHYSICAL_DISPLAY_ID = "4619827259835644672";
+
+/**
+ * The logical displays the fake device lists in "cmd display get-displays" and
+ * "dumpsys display". A device or state "displays" array replaces the default:
+ * one built-in display (logical id 0) showing effectiveDisplay().
+ */
+function listedDisplays(state, dev) {
+  const custom = dev && Array.isArray(dev.displays) ? dev.displays : (state && Array.isArray(state.displays) ? state.displays : null);
+  const screenOn = dev && dev.screenOn != null ? dev.screenOn : (state && state.screenOn != null ? state.screenOn : true);
+  if (custom) {
+    return custom.filter(function (d) { return d && typeof d === "object"; }).map(function (d, index) {
+      const rotation = Number(d.rotation) || 0;
+      let width = Number(d.width) || 1080;
+      let height = Number(d.height) || 2400;
+      // width/height are the panel's natural size; DisplayInfo reports the rotated one.
+      if (rotation === 1 || rotation === 3) { const t = width; width = height; height = t; }
+      return {
+        id: d.id != null ? Number(d.id) : index,
+        physicalId: d.physicalId === null ? null : (d.physicalId != null ? String(d.physicalId) : (d.type === "VIRTUAL" ? null : DEFAULT_PHYSICAL_DISPLAY_ID)),
+        name: d.name || (d.type === "VIRTUAL" ? "Virtual Display" : "Built-in Screen"),
+        type: d.type || "INTERNAL",
+        width: width,
+        height: height,
+        naturalWidth: Number(d.width) || 1080,
+        naturalHeight: Number(d.height) || 2400,
+        density: Number(d.density) || 420,
+        rotation: rotation,
+        state: d.state || (screenOn ? "ON" : "OFF"),
+      };
+    });
+  }
+  const disp = effectiveDisplay(state, dev);
+  const naturalWidth = disp.overrideWidth != null ? disp.overrideWidth : disp.physicalWidth;
+  const naturalHeight = disp.overrideHeight != null ? disp.overrideHeight : disp.physicalHeight;
+  const odd = disp.rotation === 1 || disp.rotation === 3;
+  const physicalId = disp.physicalDisplayId != null
+    ? disp.physicalDisplayId
+    : (dev && dev.physicalDisplayId != null ? String(dev.physicalDisplayId) : DEFAULT_PHYSICAL_DISPLAY_ID);
+  return [{
+    id: 0,
+    physicalId: physicalId,
+    name: "Built-in Screen",
+    type: "INTERNAL",
+    width: odd ? naturalHeight : naturalWidth,
+    height: odd ? naturalWidth : naturalHeight,
+    naturalWidth: naturalWidth,
+    naturalHeight: naturalHeight,
+    density: disp.overrideDensity != null ? disp.overrideDensity : disp.physicalDensity,
+    rotation: disp.rotation,
+    state: screenOn ? "ON" : "OFF",
+  }];
+}
+
+/** One DisplayInfo{...} as Android 14 prints it (fields abridged, order kept). */
+function formatDisplayInfo(d, opts) {
+  const natural = opts && opts.natural;
+  const width = natural ? d.naturalWidth : d.width;
+  const height = natural ? d.naturalHeight : d.height;
+  const rotation = natural ? 0 : d.rotation;
+  const fields = [
+    "\"" + d.name + "\"",
+    "displayId " + d.id,
+    "displayGroupId 0",
+    "FLAG_SECURE, FLAG_SUPPORTS_PROTECTED_BUFFERS, FLAG_TRUSTED",
+    "real " + width + " x " + height,
+    "largest app " + Math.max(width, height) + " x " + Math.max(width, height),
+    "smallest app " + Math.min(width, height) + " x " + Math.min(width, height),
+    "appVsyncOff 7500000",
+    "presDeadline 11666666",
+    "mode 1",
+    "defaultMode 1",
+    "modes [{id=1, width=" + d.naturalWidth + ", height=" + d.naturalHeight + ", fps=60.000004, vsync=60.000004, synthetic=false}]",
+    "rotation " + rotation,
+    "state " + d.state,
+    "committedState " + d.state,
+    "type " + d.type,
+  ];
+  if (d.physicalId != null) fields.push("uniqueId \"local:" + d.physicalId + "\"");
+  else fields.push("uniqueId \"virtual:com.example.app," + d.id + "\"");
+  fields.push(
+    "app " + width + " x " + height,
+    "density " + d.density + " (" + d.density + ".0 x " + d.density + ".0) dpi",
+    "layerStack " + d.id,
+    "colorMode 0",
+    "installOrientation ORIENTATION_0"
+  );
+  return "DisplayInfo{" + fields.join(", ") + "}";
+}
+
+function cmdDisplay(state, dev, args) {
+  const unsupported = dev && dev.getDisplaysUnsupported != null ? dev.getDisplaysUnsupported : state.getDisplaysUnsupported;
+  if (args[0] === "get-displays") {
+    if (unsupported) return { code: 255, stderr: "Unknown command: get-displays\n" };
+    const lines = ["Displays:"];
+    for (const d of listedDisplays(state, dev)) lines.push("  Display id " + d.id + ": " + formatDisplayInfo(d));
+    return { code: 0, stdout: lines.join("\n") + "\n" };
+  }
+  return { code: 255, stderr: "Unknown command: " + (args[0] || "") + "\n" };
 }
 
 function effectiveDisplay(state, dev) {
@@ -1237,6 +1385,7 @@ function cmdSettings(state, dev, args) {
 }
 
 function cmdCmd(state, dev, args) {
+  if (args[0] === "display") return cmdDisplay(state, dev, args.slice(1));
   if (args[0] === "uimode" && args[1] === "night") {
     if (args.length <= 2) {
       const dark = dev && dev.darkMode != null ? dev.darkMode : (state.darkMode != null ? state.darkMode : false);
@@ -1336,20 +1485,46 @@ function formatActivity(state, dev) {
   ].join("\n");
 }
 
+/**
+ * "dumpsys window" as a current release prints it, abridged: the display block
+ * of logical display 0 carries a recents TaskSnapshot whose mid-line
+ * "mRotation=0" is the rotation that thumbnail was taken at (a decoy), BEFORE
+ * the window manager's own line-leading "mRotation=N".
+ */
 function formatWindow(state, dev) {
   const fg = effectiveForeground(state, dev);
   const d = effectiveDisplay(state, dev);
+  const w = d.overrideWidth != null ? d.overrideWidth : d.physicalWidth;
+  const h = d.overrideHeight != null ? d.overrideHeight : d.physicalHeight;
+  const odd = d.rotation === 1 || d.rotation === 3;
+  const cur = (odd ? h : w) + "x" + (odd ? w : h);
+  const lines = ["WINDOW MANAGER WINDOWS (dumpsys window windows)"];
   if (!fg || !fg.packageName) {
-    return "WINDOW MANAGER WINDOWS (dumpsys window windows)\n  mCurrentFocus=null\n  mRotation=" + d.rotation + "\n";
+    lines.push("  mCurrentFocus=null");
+  } else {
+    const p = foregroundParts(fg);
+    lines.push(
+      "  mCurrentFocus=Window{1a2b3c u0 " + p.pkg + "/" + p.fullActivity + "}",
+      "  mFocusedApp=ActivityRecord{1a2b3c u0 " + p.pkg + "/" + p.activity + " t1}"
+    );
   }
-  const p = foregroundParts(fg);
-  return [
-    "WINDOW MANAGER WINDOWS (dumpsys window windows)",
-    "  mCurrentFocus=Window{1a2b3c u0 " + p.pkg + "/" + p.fullActivity + "}",
-    "  mFocusedApp=ActivityRecord{1a2b3c u0 " + p.pkg + "/" + p.activity + " t1}",
-    "  mRotation=" + d.rotation,
+  lines.push(
+    "",
+    "WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)",
+    "  Display: mDisplayId=0 rootTasks=2",
+    "    init=" + w + "x" + h + " " + d.physicalDensity + "dpi cur=" + cur + " app=" + cur,
+    "    mLastOrientation=" + (odd ? 0 : 1),
+    "    SnapshotCache",
+    "      Entry taskId=42",
+    "        snapshot=TaskSnapshot{ mId=1734567890123 mTopActivityComponent=com.example.recent/.RecentActivity mSnapshot=HardwareBuffer w=" + w + " h=" + h + " mOrientation=1 mRotation=0 mTaskSize=Point(" + w + ", " + h + ") mIsTranslucent=false}",
+    "    DisplayFrames w=" + (odd ? h : w) + " h=" + (odd ? w : h) + " r=" + d.rotation,
+    "    DisplayRotation",
+    "      mCurrentAppOrientation=SCREEN_ORIENTATION_UNSPECIFIED",
+    "      mRotation=" + d.rotation + " mDeferredRotationPauseCount=0",
+    "      mUserRotationMode=USER_ROTATION_LOCKED mUserRotation=ROTATION_" + (d.rotation * 90),
     ""
-  ].join("\n");
+  );
+  return lines.join("\n");
 }
 
 function formatPower(state, dev) {
@@ -1363,14 +1538,39 @@ function formatPower(state, dev) {
   ].join("\n");
 }
 
+/**
+ * "dumpsys display" abridged: the display device (panel), then per logical
+ * display the natural-orientation mBaseDisplayInfo (always rotation 0, a decoy)
+ * and the current mOverrideDisplayInfo. The legacy orientation lines that old
+ * releases print on their own are kept at the end.
+ */
 function formatDisplayDump(state, dev) {
   const d = effectiveDisplay(state, dev);
-  return [
-    "DISPLAY MANAGER (dumpsys display)",
+  const lines = ["DISPLAY MANAGER (dumpsys display)", "  mOnlyCore=false", "", "Display Devices: size=" + listedDisplays(state, dev).length];
+  for (const disp of listedDisplays(state, dev)) {
+    if (disp.physicalId == null) continue;
+    lines.push(
+      "  DisplayDeviceInfo{\"" + disp.name + "\": uniqueId=\"local:" + disp.physicalId + "\", " + disp.naturalWidth + " x " + disp.naturalHeight + ", modeId 1, renderFrameRate 60.0, defaultModeId 1, density " + disp.density + ", " + disp.density + ".0 x " + disp.density + ".0 dpi, appVsyncOff 7500000, presDeadline 11666666, touch INTERNAL, rotation 0, type " + disp.type + ", address {port=0}, state " + disp.state + ", committedState " + disp.state + ", FLAG_ALLOWED_TO_BE_DEFAULT_DISPLAY, FLAG_ROTATES_WITH_CONTENT, FLAG_SECURE}"
+    );
+  }
+  lines.push("", "Logical Displays: size=" + listedDisplays(state, dev).length);
+  for (const disp of listedDisplays(state, dev)) {
+    lines.push(
+      "  Display " + disp.id + ":",
+      "    mDisplayId=" + disp.id,
+      "    mLayerStack=" + disp.id,
+      "    mHasContent=true",
+      "    mBaseDisplayInfo=" + formatDisplayInfo(disp, { natural: true }),
+      "    mOverrideDisplayInfo=" + formatDisplayInfo(disp)
+    );
+  }
+  lines.push(
+    "",
     "  mCurrentOrientation=" + d.rotation,
     "  SurfaceOrientation: " + d.rotation,
     ""
-  ].join("\n");
+  );
+  return lines.join("\n");
 }
 
 function cmdDumpsys(state, dev, args) {
@@ -1847,48 +2047,181 @@ function runShellCommand(state, dev, tokens, isExecOut) {
 // ADB
 // ---------------------------------------------------------------------------
 
-function runScreenrecord(args) {
-  let timeLimit = 180;
-  let outPath = null;
+const SCREENRECORD_HELP = [
+  "Usage: screenrecord [options] <filename>",
+  "",
+  "Android screenrecord v1.3.  Records the device's display to a .mp4 file.",
+  "",
+  "Options:",
+  "--size WIDTHxHEIGHT",
+  "    Set the video size, e.g. \"1280x720\".  Default is the device's main",
+  "    display resolution (if supported), 1280x720 if not.  For best results,",
+  "    use a size supported by the AVC encoder.",
+  "--bit-rate RATE",
+  "    Set the video bit rate, in bits per second.  Value may be specified as",
+  "    bits or megabits, e.g. '4000000' is equivalent to '4M'.  Default 20Mbps.",
+  "--bugreport",
+  "    Add additional information, such as a timestamp overlay, that is helpful",
+  "    in videos captured to illustrate bugs.",
+  "--time-limit TIME",
+  "    Set the maximum recording time, in seconds.  Default is 180. Set to 0",
+  "    to remove the time limit.",
+  "--display-id ID",
+  "    specify the physical display ID to record. Default is the primary display.",
+  "    see \"dumpsys SurfaceFlinger --display-id\" for valid display IDs.",
+  "--verbose",
+  "    Display interesting information on stdout.",
+  "--help",
+  "    Show this message.",
+  "",
+  "Recording continues until Ctrl-C is hit or the time limit is reached.",
+  ""
+].join("\n");
+
+/** Same text without the "Set to 0 to remove the time limit" sentence (Android 13 and older). */
+const SCREENRECORD_HELP_LIMITED = SCREENRECORD_HELP.replace(" Set to 0\n    to remove the time limit.", "");
+
+/** SPS + PPS (codec configuration, no picture). */
+const H264_CONFIG = Buffer.from([
+  0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1f,
+  0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x3c, 0x80
+]);
+/** One IDR slice (a coded picture). */
+const H264_IDR = Buffer.from([0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00]);
+
+function screenrecordSetting(state, dev, key) {
+  if (dev && dev[key] != null) return dev[key];
+  if (state && state[key] != null) return state[key];
+  return null;
+}
+
+/**
+ * Parses screenrecord's command line the way the real tool does: options that
+ * take a value consume the next argument, "-" (or "/dev/stdout") is stdout and
+ * any other positional argument is the output file.
+ */
+function parseScreenrecordArgs(args) {
+  const out = { timeLimit: 180, outPath: null, displayId: null, help: false, unknown: null, size: null, bitRate: null };
+  const withValue = { "--size": "size", "--bit-rate": "bitRate", "--time-limit": "timeLimit", "--display-id": "displayId", "--output-format": "outputFormat" };
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === "--time-limit" && args[i + 1]) { timeLimit = parseFloat(args[++i]) || 180; continue; }
-    if (a.indexOf("--time-limit=") === 0) { timeLimit = parseFloat(a.split("=")[1]) || 180; continue; }
-    if (a === "--output-format" && args[i + 1]) { i++; continue; }
-    if (a.indexOf("--output-format=") === 0) continue;
-    if ((a === "--size" || a === "--bit-rate" || a === "--rotate" || a === "--verbose") && args[i + 1] && a !== "--verbose") { i++; continue; }
-    if (a.charAt(0) === "-") continue;
-    outPath = a;
+    if (a === "--help" || a === "-h") { out.help = true; continue; }
+    if (a === "--verbose" || a === "--bugreport" || a === "--rotate") continue;
+    let key = null;
+    let value = null;
+    if (hasOwn(withValue, a)) {
+      key = withValue[a];
+      value = args[i + 1] != null ? args[++i] : null;
+    } else if (a.indexOf("--") === 0 && a.indexOf("=") > 0 && hasOwn(withValue, a.slice(0, a.indexOf("=")))) {
+      key = withValue[a.slice(0, a.indexOf("="))];
+      value = a.slice(a.indexOf("=") + 1);
+    }
+    if (key) {
+      if (key === "timeLimit") {
+        const n = parseFloat(value);
+        out.timeLimit = Number.isFinite(n) && n >= 0 ? n : 180;
+      } else if (key !== "outputFormat") {
+        out[key] = value;
+      }
+      continue;
+    }
+    if (a === "-" || a === "/dev/stdout") { out.outPath = "-"; continue; }
+    if (a.charAt(0) === "-") { if (!out.unknown) out.unknown = a; continue; }
+    out.outPath = a;
   }
-  const chunk = Buffer.from([
-    0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1f,
-    0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x3c, 0x80,
-    0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00
-  ]);
-  if (outPath && outPath !== "-") {
-    try { fs.writeFileSync(outPath, Buffer.concat([chunk, chunk])); } catch (err) {}
-    process.exitCode = 0;
-    return;
+  return out;
+}
+
+function runScreenrecord(state, dev, args) {
+  const opts = parseScreenrecordArgs(args);
+  if (opts.help) {
+    const mode = screenrecordSetting(state, dev, "screenrecordHelp");
+    if (mode === "binary") return { code: 0, stdout: Buffer.concat([H264_CONFIG, H264_IDR]) };
+    return { code: 0, stdout: mode === "limited" ? SCREENRECORD_HELP_LIMITED : SCREENRECORD_HELP };
   }
+  // adb exec-out merges stderr into stdout and exits 0 whatever screenrecord did.
+  if (opts.unknown) {
+    return { code: 0, stdout: "screenrecord: unknown option -- " + opts.unknown.replace(/^-+/, "") + "\n" };
+  }
+  if (opts.displayId != null) {
+    // Builds before Android 10 have no --display-id.
+    if (screenrecordSetting(state, dev, "screenrecordNoDisplayId") === true) {
+      return { code: 0, stdout: "screenrecord: unknown option -- display-id\n" + SCREENRECORD_HELP_LIMITED };
+    }
+    if (!/^\d+$/.test(String(opts.displayId))) return { code: 0, stdout: "Invalid physical display ID\n" };
+    const known = listedDisplays(state, dev)
+      .map(function (d) { return d.physicalId; })
+      .filter(function (id) { return id != null; });
+    if (known.indexOf(String(opts.displayId)) < 0) return { code: 0, stdout: "ERROR: no display\n" };
+  }
+  // Output files are written into the fake device's file table, never onto the host.
+  if (opts.outPath && opts.outPath !== "-") {
+    const target = opts.outPath;
+    withState(function (s) {
+      if (!s.filesBase64 || typeof s.filesBase64 !== "object") s.filesBase64 = {};
+      s.filesBase64[target] = Buffer.concat([H264_CONFIG, H264_IDR, H264_IDR]).toString("base64");
+    });
+    return { code: 0, stdout: "" };
+  }
+  // Streaming knobs (device first, then state):
+  //  - screenrecordDelayMs: silence before the first bytes;
+  //  - screenrecordFrames: coded pictures to send, then stay alive silently
+  //    (0: only the codec configuration, like a static screen; null: forever);
+  //  - screenrecordSilent: send nothing at all but stay alive.
+  // Frames/silent are read again on every tick, so a test can make a static
+  // screen start changing under a running recording.
+  const delayMs = Math.max(0, Number(screenrecordSetting(state, dev, "screenrecordDelayMs")) || 0);
+  const intervalMs = Math.max(5, Number(screenrecordSetting(state, dev, "screenrecordIntervalMs")) || 100);
+  const serial = dev ? dev.serial : null;
+  let maxPictures = null;
+  let silent = false;
+  function readKnobs() {
+    let fresh = state;
+    let freshDev = dev;
+    try {
+      fresh = loadState();
+      freshDev = serial ? (findDevice(fresh, serial) || dev) : dev;
+    } catch (err) {}
+    const framesSetting = screenrecordSetting(fresh, freshDev, "screenrecordFrames");
+    maxPictures = framesSetting == null ? null : Math.max(0, Number(framesSetting) || 0);
+    silent = screenrecordSetting(fresh, freshDev, "screenrecordSilent") === true;
+  }
+  readKnobs();
   let stopped = false;
   let timer = null;
+  let pictures = 0;
+  let sentConfig = false;
   function stop() {
     if (stopped) return;
     stopped = true;
     if (timer) { clearInterval(timer); timer = null; }
     process.exitCode = 0;
   }
+  function writeNext() {
+    if (stopped) return;
+    readKnobs();
+    if (silent) return;
+    const parts = [];
+    if (!sentConfig) { parts.push(H264_CONFIG); sentConfig = true; }
+    if (maxPictures == null || pictures < maxPictures) { parts.push(H264_IDR); pictures++; }
+    if (parts.length === 0) return;
+    try { process.stdout.write(Buffer.concat(parts)); } catch (err) { stop(); }
+  }
   process.stdout.on("error", function () { stop(); process.exit(0); });
   process.on("SIGTERM", function () { stop(); process.exit(0); });
   process.on("SIGINT", function () { stop(); process.exit(0); });
-  try { process.stdout.write(chunk); } catch (err) { stop(); return; }
-  timer = setInterval(function () {
+  // Keeps the process alive while it has nothing to send.
+  const keepAlive = setInterval(function () {}, 1000);
+  setTimeout(function () {
     if (stopped) return;
-    try { process.stdout.write(chunk); } catch (err) { stop(); }
-  }, 100);
-  if (Number.isFinite(timeLimit) && timeLimit > 0) {
-    setTimeout(function () { stop(); }, timeLimit * 1000);
+    writeNext();
+    timer = setInterval(writeNext, intervalMs);
+  }, delayMs);
+  // --time-limit 0 removes the limit.
+  if (Number.isFinite(opts.timeLimit) && opts.timeLimit > 0) {
+    setTimeout(function () { stop(); clearInterval(keepAlive); process.exit(0); }, opts.timeLimit * 1000);
   }
+  return undefined;
 }
 
 function adbVersion() {
@@ -1944,8 +2277,7 @@ function runAdb(state, argv) {
     else if (rest.length === 1 && /\s/.test(rest[0])) tokens = tokenizeShell(rest[0]);
     else tokens = rest;
     if (tokens.length > 0 && tokens[0] === "screenrecord") {
-      runScreenrecord(tokens.slice(1));
-      return undefined;
+      return runScreenrecord(state, picked.device, tokens.slice(1));
     }
     return runShellCommand(state, picked.device, tokens, cmd === "exec-out");
   }
@@ -2637,10 +2969,47 @@ function runFfmpeg(state, argv) {
     return;
   }
 
-  const dims = parseFfmpegDims(state, argv);
   const maxFrames = parseFfmpegMaxFrames(state, argv);
+  const joinedArgs = argv.join(" ");
+  const inputAt = argv.indexOf("-i");
+  const outCodecAt = inputAt >= 0 ? argv.indexOf("-c:v", inputAt) : -1;
+  // One-shot conversions to PNG (scaled screenshots) really produce a PNG.
+  const encodeImage = function (width, height) {
+    return maxFrames != null && outCodecAt >= 0 && argv[outCodecAt + 1] === "png"
+      ? makePng(width, height)
+      : makeJpeg(width, height);
+  };
+  // A one-shot PNG conversion with no scale filter keeps the PNG's own size, like
+  // real ffmpeg: read the whole PNG from stdin first and take IHDR's dimensions.
+  if (
+    maxFrames != null &&
+    /-c:v png -i pipe:0/.test(joinedArgs) &&
+    !/scale=/.test(joinedArgs) &&
+    state.ffmpegWidth == null &&
+    state.ffmpegHeight == null &&
+    !parseFfmpegOutputPath(argv)
+  ) {
+    const chunks = [];
+    process.stdin.on("data", function (chunk) { chunks.push(chunk); });
+    process.stdin.on("error", function () {});
+    process.stdin.on("end", function () {
+      const input = Buffer.concat(chunks);
+      const sig = input.indexOf(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+      let width = 8;
+      let height = 8;
+      if (sig >= 0 && input.length >= sig + 24 && input.toString("ascii", sig + 12, sig + 16) === "IHDR") {
+        width = input.readUInt32BE(sig + 16) || 8;
+        height = input.readUInt32BE(sig + 20) || 8;
+      }
+      process.stdout.write(encodeImage(width, height));
+      process.exitCode = 0;
+    });
+    process.stdin.resume();
+    return;
+  }
+  const dims = parseFfmpegDims(state, argv);
   const intervalMs = Math.max(1, Number(state.ffmpegIntervalMs != null ? state.ffmpegIntervalMs : 50) || 50);
-  const jpeg = makeJpeg(dims.width, dims.height);
+  const jpeg = encodeImage(dims.width, dims.height);
   const outputPath = parseFfmpegOutputPath(argv);
   if (outputPath) {
     try {
@@ -2677,6 +3046,32 @@ function runFfmpeg(state, argv) {
   process.on("SIGTERM", function () { stop(0); process.exit(0); });
   process.on("SIGINT", function () { stop(0); process.exit(0); });
   let stdinBytes = 0;
+  const inputFormat = argv.indexOf("-f") >= 0 ? argv[argv.indexOf("-f") + 1] : null;
+  if (state.ffmpegFramesFromInput === true && inputFormat === "h264") {
+    // Decoder-faithful mode: one JPEG per coded picture (IDR or non-IDR slice
+    // NAL) received on stdin; codec configuration and access unit delimiters
+    // alone produce nothing, exactly like a real decoder on a static screen.
+    const keepAlive = setInterval(function () {}, 1000);
+    let tail = Buffer.alloc(0);
+    process.stdin.on("data", function (chunk) {
+      stdinBytes += chunk.length;
+      const data = Buffer.concat([tail, chunk]);
+      let pictures = 0;
+      for (let i = 0; i + 3 < data.length; i++) {
+        if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1) {
+          const type = data[i + 3] & 0x1f;
+          if (type === 1 || type === 5) pictures++;
+          i += 2;
+        }
+      }
+      tail = data.subarray(Math.max(0, data.length - 3));
+      for (let n = 0; n < pictures; n++) writeFrame();
+    });
+    process.stdin.on("end", function () { stop(0); clearInterval(keepAlive); });
+    process.stdin.on("error", function () {});
+    process.stdin.resume();
+    return;
+  }
   try {
     if (process.stdin && !process.stdin.destroyed) {
       process.stdin.on("data", function (chunk) { stdinBytes += chunk.length; });
