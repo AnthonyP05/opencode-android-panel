@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -1127,15 +1128,28 @@ function syncAvdFilesInShim(state) {
 
 function lookupInMap(map, apkPath) {
   if (!map || typeof map !== "object" || Array.isArray(map)) return undefined;
-  const base = path.basename(apkPath || "");
-  const keys = [apkPath, base, String(apkPath || "").replace(/\\/g, "/")];
-  for (const key of keys) {
+  const raw = String(apkPath || "");
+  const base = path.basename(raw);
+  const normalized = raw.replace(/\\/g, "/");
+  let real = raw;
+  try {
+    if (raw && fs.existsSync(raw)) real = fs.realpathSync(raw);
+  } catch (err) {}
+  const realNormalized = real.replace(/\\/g, "/");
+  const exactKeys = [raw, real, normalized, realNormalized];
+  for (const key of exactKeys) {
     if (key && hasOwn(map, key)) return map[key];
   }
   for (const key of Object.keys(map)) {
+    if (key === base) continue;
+    const kn = key.replace(/\\/g, "/");
+    if (kn && normalized && (normalized === kn || normalized.endsWith("/" + kn))) return map[key];
+  }
+  if (base && hasOwn(map, base)) return map[base];
+  for (const key of Object.keys(map)) {
     if (key === base) return map[key];
-    if (apkPath && (apkPath === key || apkPath.endsWith("/" + key) || apkPath.endsWith("\\" + key))) return map[key];
-    if (key && base && (key.endsWith("/" + base) || key.endsWith("\\" + base))) return map[key];
+    const kn = key.replace(/\\/g, "/");
+    if (kn && base && (kn.endsWith("/" + base))) return map[key];
   }
   return undefined;
 }
@@ -3368,6 +3382,121 @@ function makeMinimalZip(entries: Array<{ name: string; data: Buffer }>): Buffer 
   return Buffer.concat([...chunks, centralBuf, eocd]);
 }
 
+let windowsShimExeCache: string | null = null;
+
+// C# 5 compatible launcher compiled once per machine with the .NET Framework 4
+// csc.exe built into Windows. A native .exe is required because Node's
+// child_process.spawn with shell:false rejects .bat/.cmd files with EINVAL.
+const WINDOWS_SHIM_CS = [
+  "using System;",
+  "using System.Diagnostics;",
+  "using System.IO;",
+  "using System.Text;",
+  "",
+  "class Program",
+  "{",
+  "    static string QuoteArg(string arg)",
+  "    {",
+  "        if (arg.Length > 0 && arg.IndexOfAny(new char[] { ' ', '\\t', '\"', '\\n', '\\v' }) < 0)",
+  "            return arg;",
+  "        StringBuilder sb = new StringBuilder();",
+  "        sb.Append('\"');",
+  "        int backslashes = 0;",
+  "        for (int i = 0; i < arg.Length; i++)",
+  "        {",
+  "            char c = arg[i];",
+  "            if (c == '\\\\')",
+  "            {",
+  "                backslashes++;",
+  "            }",
+  "            else if (c == '\"')",
+  "            {",
+  "                sb.Append('\\\\', backslashes * 2 + 1);",
+  "                sb.Append('\"');",
+  "                backslashes = 0;",
+  "            }",
+  "            else",
+  "            {",
+  "                if (backslashes > 0)",
+  "                {",
+  "                    sb.Append('\\\\', backslashes);",
+  "                    backslashes = 0;",
+  "                }",
+  "                sb.Append(c);",
+  "            }",
+  "        }",
+  "        if (backslashes > 0)",
+  "            sb.Append('\\\\', backslashes * 2);",
+  "        sb.Append('\"');",
+  "        return sb.ToString();",
+  "    }",
+  "",
+  "    static int Main(string[] args)",
+  "    {",
+  "        string exePath = System.Reflection.Assembly.GetExecutingAssembly().Location;",
+  "        string[] lines = File.ReadAllLines(exePath + \".shim\", Encoding.UTF8);",
+  "        string nodePath = lines.Length > 0 ? lines[0] : \"node\";",
+  "        string entryPath = lines.Length > 1 ? lines[1] : \"\";",
+  "        StringBuilder arguments = new StringBuilder();",
+  "        arguments.Append(QuoteArg(entryPath));",
+  "        for (int i = 0; i < args.Length; i++)",
+  "        {",
+  "            arguments.Append(' ');",
+  "            arguments.Append(QuoteArg(args[i]));",
+  "        }",
+  "        ProcessStartInfo psi = new ProcessStartInfo();",
+  "        psi.FileName = nodePath;",
+  "        psi.Arguments = arguments.ToString();",
+  "        psi.UseShellExecute = false;",
+  "        psi.WorkingDirectory = Environment.CurrentDirectory;",
+  "        Process p = Process.Start(psi);",
+  "        p.WaitForExit();",
+  "        return p.ExitCode;",
+  "    }",
+  "}",
+  "",
+].join("\r\n");
+
+function ensureWindowsShimExe(): string {
+  if (windowsShimExeCache && fs.existsSync(windowsShimExeCache)) return windowsShimExeCache;
+  const cacheDir = path.join(os.tmpdir(), "android-panel-fake-shim-cache");
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const exePath = path.join(cacheDir, "android-panel-shim.exe");
+  if (fs.existsSync(exePath)) {
+    windowsShimExeCache = exePath;
+    return exePath;
+  }
+  const csName = "android-panel-shim.cs";
+  fs.writeFileSync(path.join(cacheDir, csName), WINDOWS_SHIM_CS, "utf8");
+  const systemRoot = process.env.SystemRoot || process.env.windir || "C:\\Windows";
+  const cscCandidates = [
+    path.join(systemRoot, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe"),
+    path.join(systemRoot, "Microsoft.NET", "Framework", "v4.0.30319", "csc.exe"),
+  ];
+  const csc = cscCandidates.find((candidate) => fs.existsSync(candidate));
+  if (!csc) {
+    throw new Error("fake-adb: .NET Framework 4 csc.exe is required to compile the Windows fake tool launcher");
+  }
+  const tmpName = `android-panel-shim.${process.pid}.${Date.now()}.tmp.exe`;
+  execFileSync(csc, ["/nologo", "/optimize+", "/target:exe", `/out:${tmpName}`, csName], {
+    cwd: cacheDir,
+    stdio: "pipe",
+  });
+  const tmpExe = path.join(cacheDir, tmpName);
+  try {
+    fs.renameSync(tmpExe, exePath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpExe);
+    } catch {
+      // Ignore cleanup failure.
+    }
+    if (!fs.existsSync(exePath)) throw err;
+  }
+  windowsShimExeCache = exePath;
+  return exePath;
+}
+
 function writeShimFiles(tool: string, basePath: string, shimsDir: string, runtimePath: string): void {
   const entryPath = path.join(shimsDir, `${tool}.cjs`);
   fs.writeFileSync(
@@ -3375,8 +3504,18 @@ function writeShimFiles(tool: string, basePath: string, shimsDir: string, runtim
     `"use strict";\nrequire(${JSON.stringify(runtimePath)}).run(${JSON.stringify(tool)});\n`,
     "utf8",
   );
-  const posixScript = `#!/usr/bin/env node\n"use strict";\nrequire(${JSON.stringify(entryPath)});\n`;
   fs.mkdirSync(path.dirname(basePath), { recursive: true });
+  if (process.platform === "win32") {
+    const launcher = ensureWindowsShimExe();
+    const exePath = `${basePath}.exe`;
+    fs.copyFileSync(launcher, exePath);
+    fs.writeFileSync(`${exePath}.shim`, `${process.execPath}\n${entryPath}\n`, "utf8");
+    const bat = `@echo off\r\n"${process.execPath}" "${entryPath}" %*\r\n`;
+    fs.writeFileSync(`${basePath}.bat`, bat, "utf8");
+    fs.writeFileSync(`${basePath}.cmd`, bat, "utf8");
+    return;
+  }
+  const posixScript = `#!/usr/bin/env node\n"use strict";\nrequire(${JSON.stringify(entryPath)});\n`;
   fs.writeFileSync(basePath, posixScript, "utf8");
   try {
     fs.chmodSync(basePath, 0o755);
@@ -3389,7 +3528,7 @@ function writeShimFiles(tool: string, basePath: string, shimsDir: string, runtim
 }
 
 function exposedPath(basePath: string): string {
-  return process.platform === "win32" ? `${basePath}.bat` : basePath;
+  return process.platform === "win32" ? `${basePath}.exe` : basePath;
 }
 
 // ---------------------------------------------------------------------------
@@ -3551,8 +3690,27 @@ export async function createFakeAndroidEnv(): Promise<FakeAndroidEnv> {
     if (Object.keys(metaFields).length > 0) {
       const current = readState();
       const metadata: Record<string, FakeApkInfo> = { ...(current.apkMetadata ?? {}) };
-      metadata[absPath] = { ...(metadata[absPath] ?? {}), ...metaFields };
-      metadata[path.basename(absPath)] = { ...(metadata[path.basename(absPath)] ?? {}), ...metaFields };
+      let realAbsPath = absPath;
+      try {
+        realAbsPath = fs.realpathSync(absPath);
+      } catch {
+        realAbsPath = absPath;
+      }
+      const fullKeys = [
+        absPath,
+        realAbsPath,
+        absPath.replace(/\\/g, "/"),
+        realAbsPath.replace(/\\/g, "/"),
+      ];
+      for (const key of fullKeys) {
+        metadata[key] = { ...(metadata[key] ?? {}), ...metaFields };
+      }
+      // Keep a basename fallback only when unambiguous (two APKs named
+      // app-release.apk must resolve by full path, never by basename).
+      const base = path.basename(absPath);
+      if (metadata[base] === undefined) {
+        metadata[base] = { ...metaFields };
+      }
       writeStateFile(statePath, { ...current, apkMetadata: metadata });
     }
     return absPath;
